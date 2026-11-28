@@ -1,0 +1,204 @@
+---
+summary: "A decode step launches dozens of small kernels, and each one costs CPU time to launch: Python, the PyTorch dispatcher, the CUDA driver. When the GPU work per kernel is tiny, the CPU becomes the bottleneck. torch.compile removes Python and fuses kernels; CUDA Graphs replay a whole step with one launch. This chapter measures both on the 7.4 model at two sizes — 1.1× where the GPU is the limit, 4.8× where the CPU is — and shows the one-line mistake that silently turns the graphs off."
+duration: 30 min
+objectives:
+  - Explain what torch.compile does (Dynamo, Inductor, guards) and what it costs on the first call
+  - Explain what a CUDA Graph captures, and the rules a captured step must follow (static shapes, static addresses, no syncs)
+  - Predict from a profile whether a step will benefit — GPU-bound or launch-bound — and confirm it by measurement
+  - Recognize when mode="reduce-overhead" silently skips graphs, and fix it
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+In [7.4](/learn/m07/pytorch-profiler) a decode step of a small GPT stack took 1.26 ms in the laptop's performance profile, and 2.8 ms in
+power-saver, where the GPU sat idle three-quarters of the time waiting for the CPU to launch kernels. Each kernel launch costs a few
+microseconds of CPU work ([4.6](/learn/m04/launch-async-streams)): Python executes the op, PyTorch's dispatcher picks an implementation,
+the CUDA driver queues the launch. A decode step of that model launches 78 kernels. When the kernels themselves are short, those
+microseconds are the step.
+
+There are two ways to spend less of them: **launch fewer kernels** (fuse them), and **launch them more cheaply** (record the step once,
+replay it as a unit). PyTorch has a tool for each.
+
+## torch.compile
+
+`torch.compile(model)` returns a callable that, on its first call:
+
+1. **Dynamo** traces the Python bytecode of `forward` into a graph of PyTorch ops. Python control flow is evaluated during tracing; what
+   it decided is recorded as **guards** (tensor shapes, dtypes, the value of an integer argument...).
+2. **Inductor** compiles the graph: it fuses chains of element-wise and reduction ops into generated **Triton** kernels
+   ([8.6](/learn/m08/triton)), and keeps library calls (cuBLAS for matmuls, FlashAttention for attention) where they are faster.
+3. Later calls check the guards and run the compiled code. If a guard fails, for instance a new sequence length, it compiles again.
+
+The output is the same math with fewer kernels and no per-op Python. The cost is the first call.
+
+## CUDA Graphs
+
+A **CUDA Graph** is a recording of the work a stream did: every kernel, with its arguments, in order. Capture it once, then `replay()`
+launches the whole recording with one call. The replay skips Python, the dispatcher and per-kernel driver work.
+
+The recording stores pointers and launch sizes, not tensors. So a captured step must:
+
+- use **the same shapes** every time (one graph per shape; engines capture one per batch size),
+- read and write **the same memory addresses**: inputs are copied into static buffers before replay, outputs read from static buffers after,
+- contain **no CPU synchronization** (no `.item()`, no printing a tensor) and no CPU-side decisions that depend on GPU values.
+
+This is the pre-allocated, static-buffer decode step [4.6](/learn/m04/launch-async-streams) described. By hand:
+
+```python
+# labs/m08/8.7/compile_graphs.py
+static_x = x.clone()                       # the step will always read this buffer
+s = torch.cuda.Stream()
+s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s):                 # warm up on a side stream: allocations, cuBLAS workspaces
+    for _ in range(3):
+        model(static_x, pos)
+torch.cuda.current_stream().wait_stream(s)
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g):                  # record, don't run
+    static_y = model(static_x, pos)
+
+# each step: static_x.copy_(new_x); g.replay(); use static_y
+```
+
+`torch.compile(model, mode="reduce-overhead")` does the same automatically, on top of Inductor's fusion.
+
+## Measured
+
+The model of [7.4](/learn/m07/pytorch-profiler) (6 layers, FP16, KV cache, attention through SDPA), at its own size, $d = 1024$, and at
+$d = 256$, where the GPU work per kernel is 16 times smaller. The KV caches are registered buffers of the module, except in the row marked
+"args", where they are plain tensors passed into `forward`, as 7.4 did.
+
+```text title="output (RTX 3050 6GB Laptop, PyTorch 2.15, performance profile)"
+                  version                   ms/step  kernels   1st call max |y-eager| speedup
+  d=1024 decode   eager                        1.27       78                 0.0e+00    1.0x
+                  compile                      1.22       67      3.4 s      7.8e-03    1.0x
+                  compile + graphs, args       1.23       67      2.2 s      7.8e-03    1.0x
+                  compile + graphs             1.17       68      2.4 s      7.8e-03    1.1x
+                  eager + graph                1.19       78                 0.0e+00    1.1x
+
+  d=1024 prefill  eager                        6.86       72                 0.0e+00    1.0x
+                  compile                      6.83       61      2.1 s      1.2e-02    1.0x
+                  compile + graphs, args       6.83       61      2.3 s      1.2e-02    1.0x
+                  compile + graphs             6.80       62      2.0 s      1.2e-02    1.0x
+                  eager + graph                6.87       72                 0.0e+00    1.0x
+
+  d=256 decode    eager                        1.22       78                 0.0e+00    1.0x
+                  compile                      0.58       67      2.2 s      3.9e-03    2.1x
+                  compile + graphs, args       0.58       67      2.2 s      3.9e-03    2.1x
+                  compile + graphs             0.25       68      2.7 s      3.9e-03    4.8x
+                  eager + graph                0.24       78                 0.0e+00    5.2x
+```
+
+**At $d = 1024$, almost nothing helps.** The decode step reads 151 MB of weights, about 0.95 ms at this GPU's bandwidth; 7.4 found it
+memory-bound. In the performance profile the CPU launches 78 kernels faster than the GPU runs them, so the launches are already hidden
+behind the GPU work, and removing them saves only the gaps: 1.27 → 1.17 ms. Prefill is a few big kernels and gains nothing.
+
+**At $d = 256$ the picture flips.** Eager takes 1.22 ms, almost the same as the model 16 times bigger: the step time is set by the CPU
+issuing 78 launches, not by the GPU. Now:
+
+- `compile` alone gives **2.1×**: no per-op Python, no dispatcher, and 11 fewer kernels (78 → 67) where Inductor fused chains of
+  element-wise ops into generated kernels.
+- Graphs give **4.8× to 5.2×**: the whole step is one launch. Graphing the eager model by hand does as well as compile plus graphs,
+  because once launches are free, the remaining GPU time is about the same.
+
+**The `max |y - eager|` column** is FP16 rounding in a different order: fused kernels compute in FP32 registers and round once, where
+eager rounds after every op.
+
+<Callout type="warning" title="The silent fallback">
+  In the "args" rows, `mode="reduce-overhead"` gave exactly the speed of plain `compile`: no graphs at all. The only sign was a log line:
+
+  ```text
+  [__cudagraphs] skipping cudagraphs due to mutated inputs (12 instances)
+  ```
+
+  The step writes the new token's K and V into the caches, and the caches arrived as arguments. Inductor will not graph a step that mutates
+  tensors it was handed, so it quietly ran without graphs. Registering the caches as module buffers (state the module owns) fixed it,
+  0.58 → 0.25 ms. Always measure that the graphs are on: a profiler trace of a graphed step shows `cudaGraphLaunch` instead of 68 launches.
+</Callout>
+
+## What engines do
+
+Serving engines combine both. vLLM, for example, compiles the model with `torch.compile` and captures CUDA Graphs for decode at a list
+of batch sizes; a batch of 13 requests is padded to the next captured size and replayed. Positions, slot mappings and block tables
+([9.3](/learn/m09/paged-attention)) live in static buffers that are rewritten before each replay. Steps with large prefills, whose shapes
+vary, get at most "piecewise" graphs that leave attention outside the capture. The table above says why that split is right: graphs matter exactly where the GPU work per step is small, which is decode.
+
+<Callout type="insight" title="Know which regime you are in before you optimize">
+  The same two tools gave 1.1× on one model and 4.8× on another. A profile tells you in advance: if the GPU is busy most of the step
+  ([7.4](/learn/m07/pytorch-profiler)'s "GPU busy"), launches are hidden and the work itself must shrink (quantization, batching). If the GPU
+  waits between kernels, fuse and graph. A slow CPU, a power-saving laptop, a small model or a small batch all push decode toward the second regime.
+</Callout>
+
+## Lab: torch.compile and CUDA Graphs 🔴
+
+```bash
+cd labs/m08/8.7 && python compile_graphs.py
+```
+
+The script disables Inductor's on-disk cache so "1st call" is a cold compile each run.
+
+<Callout type="note" title="Exercises">
+  1. Switch the laptop to its power-saver profile (or any slower CPU) and rerun. Which rows change, and which do not?
+  2. Make `pos` change every step, as real decode does. What happens to `torch.compile` (count recompilations with `TORCH_LOGS=recompiles`)?
+     How do engines avoid this? (Hint: pass positions as a tensor.)
+  3. Profile the graphed step with `torch.profiler` and find `cudaGraphLaunch`. How many CPU-side launches are left?
+  4. Capture graphs for batch sizes 1, 2, 4 and 8, and serve a batch of 3 by padding. What does the padding cost?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="The torch.compile chapter: Dynamo, Inductor, guards and recompilation, and CUDA Graphs." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'At d = 256, eager decode took 1.22 ms, about the same as at d = 1024. What does that tell you?',
+      options: [
+        'The GPU is memory-bound',
+        'The step is limited by the CPU launching kernels, not by the GPU work',
+        'The model is too small to run on a GPU',
+        'Attention dominates',
+      ],
+      answer: 1,
+      explain: '16× less GPU work and the same time: the time is set by 78 launches. That is where graphs gave 4.8×.',
+    },
+    {
+      q: 'Which of these breaks a CUDA Graph capture or replay?',
+      options: [
+        'Using cuBLAS inside the step',
+        'Calling .item() inside the step, or feeding inputs at a new memory address without copying them into the static buffer',
+        'Using FP16',
+        'Running more than 50 kernels',
+      ],
+      answer: 1,
+      explain: 'A graph replays fixed pointers and launch sizes and cannot wait for the CPU.',
+    },
+    {
+      q: 'mode="reduce-overhead" ran at the speed of plain compile when the KV caches were passed as arguments. Why?',
+      options: [
+        'The caches were too big',
+        'The step writes into tensors it was handed; Inductor skips graphs for steps that mutate their inputs, and only logs it',
+        'Graphs need FP32',
+        'Dynamo failed to trace attention',
+      ],
+      answer: 1,
+      explain: 'Making the caches module buffers let the graph own them; the step went from 0.58 to 0.25 ms.',
+    },
+    {
+      q: 'Why do serving engines capture graphs for decode but generally not for prefill?',
+      options: [
+        'Prefill cannot run on GPUs',
+        'Decode has small, repeatable shapes where launch overhead matters; prefill shapes change and its big kernels hide launch costs',
+        'Graphs are slower for prefill',
+        'Prefill uses the CPU',
+      ],
+      answer: 1,
+      explain: 'Measured here: graphs gave 1.0× on prefill and up to 5× on a launch-bound decode step.',
+    },
+  ]}
+/>

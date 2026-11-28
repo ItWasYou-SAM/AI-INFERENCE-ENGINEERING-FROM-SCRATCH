@@ -136,7 +136,7 @@ _Nsight, the PyTorch profiler, and a top-down profiling discipline._
 
 _The kernels an LLM actually runs, plus Triton and torch.compile._
 
-**Sources:** `CUDA100` (Days 14, 20, 26–28, 31, 34, 38–41, 77), `FREGLY` (torch.compile / Triton chapter)
+**Sources:** `CUDA100` (Days 6, 14, 20, 26–28, 31, 33, 34, 40, 41, 77, 86), `FREGLY` (torch.compile / Triton chapter)
 
 - **8.1** RMSNorm, LayerNorm and fused residual add 🔴
 - **8.2** RoPE and ALiBi 🔴 ✨
