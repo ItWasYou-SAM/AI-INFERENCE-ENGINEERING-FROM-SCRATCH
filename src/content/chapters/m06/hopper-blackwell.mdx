@@ -1,0 +1,242 @@
+---
+summary: "The kernels in 6.1–6.8 are Ampere kernels: every warp computes its own addresses, issues its own loads and then does its own math. On an H100 that design can't keep the tensor cores fed, and Hopper added three pieces of hardware to fix it: TMA, which copies whole tiles; WGMMA, an asynchronous matrix multiply for four warps at once; and the mbarriers that connect them. Blackwell goes further and moves the accumulators out of registers. This chapter explains what each piece is for, using a pipeline you can tune in the browser."
+duration: 30 min
+objectives:
+  - Explain why the Ampere GEMM structure stops scaling once tensor cores get twice as fast per SM
+  - Describe what TMA, WGMMA and mbarriers each do, and how a multi-stage pipeline connects them
+  - Explain warp specialization (producer and consumer warpgroups) and why it raises tensor-core utilization
+  - Name what Blackwell's tcgen05 and Tensor Memory change, and which GPUs actually have them
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import PipelineStages from '../../../components/viz/PipelineStages.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+<Callout type="note" title="No lab in this chapter">
+  Everything here needs an H100 (sm_90) or a datacenter Blackwell GPU (sm_100). Our RTX 3050 is sm_86, so the labs from
+  6.1–6.8 stay the hands-on part of the module. This chapter is about reading the kernels that run on bigger GPUs: CUTLASS,
+  FlashAttention 3 and the cuBLAS kernels you met in [7.5](/learn/m07/missing-tflops). The reading list at the end includes worklogs if
+  you rent an H100 and want to write one.
+</Callout>
+
+## The Ampere kernel, one more time
+
+The tiled GEMM you built in [6.1](/learn/m06/tiled-matmul)–[6.7](/learn/m06/tensor-cores-mixed-precision) has a main loop shaped like
+this, run by every warp in the block:
+
+```cpp
+for (int k = 0; k < K; k += BK) {
+    // 1. every thread computes addresses and copies its share of the next A and B tiles
+    cp_async(smem_A[next], &A[...]);    cp_async(smem_B[next], &B[...]);
+    cp_async_wait();  __syncthreads();
+    // 2. every warp loads fragments from shared memory into registers, then issues mma.sync
+    for (int kk = 0; kk < BK; kk += 16) {
+        load_fragments(a_frag, b_frag, smem_A[cur], smem_B[cur]);
+        mma_sync(acc, a_frag, b_frag, acc);
+    }
+    __syncthreads();
+}
+```
+
+The same warps do everything: address arithmetic, copy issue, waiting, fragment loads and MMAs. With `cp.async` and two or three
+shared-memory stages, the copies for tile $k+1$ overlap with the math on tile $k$, and a well-tuned kernel reaches most of an A100's
+peak.
+
+On an H100 the arithmetic changes. Per SM per clock, Hopper's tensor cores do about **twice** the dense FP16 math of Ampere's. The H100
+SXM peaks at 989 TFLOP/s on 132 SMs, against 312 TFLOP/s on 108 SMs for the A100. The instruction slots, registers and shared-memory
+bandwidth that warps use to *feed* the tensor cores did not double. If the warps spend 20–30% of their issue slots on addresses and
+copies, that time now shows up directly as idle tensor cores.
+
+Hopper's answer is to take the feeding off the warps and give it to dedicated hardware.
+
+## Three new pieces
+
+### TMA: one thread copies a whole tile
+
+The **Tensor Memory Accelerator** is a copy engine in each SM. The host describes a tensor once: its base address, shape, strides,
+tile size and swizzle pattern ([6.4](/learn/m06/bank-conflicts)). That description is a *tensor map*, a 128-byte descriptor. In the
+kernel, **one thread** issues one instruction to copy a tile:
+
+```cpp
+// one thread: "copy the (m, k) tile of A into smem_A[stage]"
+cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes
+    [smem_A + stage_offset], [tensor_map_A, {k, m}], [full_barrier[stage]];
+```
+
+The TMA unit generates every address, handles out-of-bounds tiles by filling them with zeros, and writes into shared memory already
+swizzled. The other 127 threads in the warpgroup issued nothing. With **thread block clusters**, another Hopper feature, one TMA
+load can also be *multicast* into the shared memory of several SMs that need the same tile, which saves L2 bandwidth.
+
+### mbarriers: the copy says when it's done
+
+A TMA copy is asynchronous, so the consumer needs to know when the bytes have landed. Hopper uses **mbarriers**, barrier objects
+that live in shared memory. The consumer declares that it expects $N$ bytes on barrier `full[stage]`. The TMA unit counts the bytes as
+they arrive and completes the barrier when all $N$ have landed (the `complete_tx::bytes` in the instruction above). Consumers wait on
+the barrier, not on a `__syncthreads()` across the whole block.
+
+A pipeline uses two barriers per stage:
+
+- `full[s]`: tile $s$ has landed, so consumers may read it.
+- `empty[s]`: consumers are finished with tile $s$, so the producer may overwrite it.
+
+### WGMMA: an asynchronous MMA for four warps
+
+`mma.sync` is a warp-level instruction. It reads its operands from registers, so every warp first has to load fragments from shared
+memory, and it blocks until the result is ready. Hopper's `wgmma.mma_async` is different on all three counts:
+
+| | `mma.sync` (Ampere, 6.7) | `wgmma.mma_async` (Hopper) |
+|---|---|---|
+| Issued by | one warp (32 threads) | one **warpgroup** (4 warps, 128 threads) |
+| Operands | registers | B from shared memory, A from shared memory or registers |
+| Largest shape (FP16) | m16n8k16 | m64n256k16 |
+| Completion | synchronous | asynchronous: issue several, then `wgmma.wait_group` |
+
+Shared-memory operands mean no fragment loads: the tensor cores read the swizzled tile that TMA wrote. Asynchrony means a warpgroup can
+issue a batch of MMAs and then do something else, such as signalling `empty[s]`, while they run.
+
+## Warp specialization
+
+With TMA and WGMMA, the warps no longer need to do the same job. A Hopper GEMM usually splits them by role:
+
+- **One producer warpgroup.** In practice, one elected thread in it loops over $k$: wait on `empty[s]`, issue the TMA copies for A and
+  B into stage $s$, move to the next stage. It needs very few registers.
+- **One or two consumer warpgroups.** Each loops over $k$: wait on `full[s]`, issue WGMMAs on stage $s$, release `empty[s]`. Their
+  accumulators hold a 64×256 or larger tile of C, so they need many registers.
+
+Hopper can rebalance registers between them at run time with `setmaxnreg`: the producer gives most of its registers back, and the
+consumers take them for bigger accumulator tiles. The stages form a ring buffer in shared memory, typically 3 to 7 deep, depending
+on tile size and the 227 KB of shared memory one block can use.
+
+<Figure label="fig. 6.9" caption="A toy model of a GEMM main loop over 16 K-tiles. Each load takes 1.5 MMA-times to land. Compare the two styles at 1, 2 and 4 stages.">
+  <PipelineStages client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. In the **Ampere** style with **1 stage**, the tensor cores are busy about 28% of the time: load, wait for latency, compute,
+     repeat.
+  2. Go to **2** and then **3** stages. Each stage lets one more tile be in flight, and utilization climbs to about 70%.
+  3. Add a **4th** stage in the Ampere style: almost nothing changes. The red hatching, the issue work done by the compute warps,
+     is now the limit.
+  4. Switch to **Hopper** at 4 stages. The same pipeline with the issue work moved to a producer reaches about 87%.
+</Callout>
+
+The model is crude: it has no epilogue, no L2 and no clock changes. It does show the two separate reasons the Hopper design wins.
+Deeper pipelines hide **latency**, and specialization removes the **issue overhead** that deeper pipelines can't.
+
+<Callout type="insight">
+  Look at warp specialization as a change of programming model. In 6.1–6.7 the GPU was SIMT: every thread runs the same code on
+  different data. A Hopper GEMM is closer to a small dataflow machine, with roles, queues and explicit signals. That is why
+  hand-writing one is hard, and why libraries (CUTLASS/CuTe) and DSLs ([8.9](/learn/m08/beyond-triton)) carry so much of the work.
+</Callout>
+
+Two refinements show up in CUTLASS kernel names and in profiles:
+
+- **Persistent kernels.** Launch one block per SM, and have each block loop over output tiles instead of exiting. This takes block
+  launch overhead off the critical path, lets the epilogue of tile $i$ overlap with the main loop of tile $i+1$, and turns the wave
+  quantization of [6.5](/learn/m06/wave-quantization) into a scheduling problem the kernel solves itself.
+- **Ping-pong vs cooperative.** With two consumer warpgroups, they can either split one output tile (*cooperative*) or work on two
+  different tiles and take turns, so one runs its epilogue while the other runs MMAs (*ping-pong*).
+
+## Blackwell: the accumulators move out
+
+Datacenter Blackwell (B200 and GB200, sm_100) keeps TMA and mbarriers and replaces WGMMA with a fifth-generation tensor core
+instruction family, `tcgen05`. Three things change.
+
+1. **Tensor Memory (TMEM).** Each SM gets 256 KB of new on-chip memory just for MMA accumulators, organised as 128 lanes × 512
+   columns of 32-bit cells. `tcgen05.mma` writes its results there instead of into registers. On Hopper, the accumulator tile was the
+   main reason consumer warps needed so many registers. Now registers are only needed when the epilogue reads the result out.
+2. **One thread issues the MMA.** A `tcgen05.mma` is issued by a single thread for the whole CTA, the way TMA already was. The
+   consumer "warpgroup" shrinks to an issuing thread, and the other warps are free for the epilogue.
+3. **Pairs of SMs.** With `cta_group::2`, two SMs in a cluster cooperate on one MMA with a 256-row tile, each holding half the operands
+   in its own shared memory. That halves the shared-memory traffic per FLOP for large tiles.
+
+The tensor cores also natively consume **block-scaled** low-precision formats, MXFP8, MXFP6, MXFP4 and NVFP4, with the per-block
+scale factors applied inside the MMA. [12.7](/learn/m12/microscaling-mxfp8-nvfp4) explains those formats.
+
+<Callout type="warning" title="Not every Blackwell is the same Blackwell">
+  `tcgen05` and Tensor Memory are in the **datacenter** parts (sm_100: B200, GB200). Consumer Blackwell (sm_120: the RTX 50 series)
+  doesn't have them. Its tensor cores are driven with warp-level `mma.sync`-style instructions, extended to the new low-precision
+  formats. A kernel written for a B200 will not run on an RTX 5090. Check the compute capability, not the generation name.
+</Callout>
+
+## What this means for an inference engineer
+
+You will rarely write these kernels. You will run them, choose between them and profile them, so three habits pay off:
+
+- **Read kernel names.** `sm90_xmma_gemm_..._warpspecialized_pingpong` or `cutlass3x_sm100_..._2sm_...` tells you the architecture,
+  schedule and tile shape. [7.5](/learn/m07/missing-tflops) used names like these to find a slow GEMM.
+- **Expect peak to need big tiles.** A 64×256 WGMMA or a 256-row 2-SM MMA only pays off when M and N are large. Decode GEMMs with a
+  batch of 8 are memory-bound anyway ([3.4](/learn/m03/prefill-vs-decode)), and they often use different, split-K or GEMV-style kernels.
+- **Know which features a library needs.** FlashAttention 3 is written for Hopper. On Blackwell, engines use FlashAttention 4 (written in CuTe DSL) or vendor kernels.
+  NVFP4 GEMMs need sm_100 or sm_120. That determines what you can deploy where.
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 5: the Colfax WGMMA tutorial, the H100 cuBLAS worklog, warp specialization, Blackwell pipelining in CuTe DSL, and the Gordić matmul post." />
+  <SourceCard id="FREGLY" note="GPU architecture chapters: Hopper and Blackwell memory and tensor-core features." />
+  <SourceCard id="BGE" note="Phase 3 (Ch 36–51) builds the Ampere-style kernel this chapter starts from." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'An Ampere-style GEMM is well tuned on an A100. Why does the same design leave tensor cores idle on an H100?',
+      options: [
+        'H100 has less shared memory',
+        'Tensor-core math per SM per clock roughly doubled, but the issue slots warps use for addresses, copies and fragment loads did not',
+        'cp.async does not exist on Hopper',
+        'H100 has fewer SMs',
+      ],
+      answer: 1,
+      explain: 'The feeding work stays the same while the math gets twice as fast, so the fraction of time spent feeding grows and shows up as idle tensor cores.',
+    },
+    {
+      q: 'What does a TMA copy replace?',
+      options: [
+        'The MMA instruction',
+        'Every thread computing addresses and issuing its own share of the tile copy',
+        'The L2 cache',
+        'The epilogue',
+      ],
+      answer: 1,
+      explain: 'One thread issues one bulk copy described by a tensor map. The TMA unit generates addresses, handles bounds and writes the tile swizzled.',
+    },
+    {
+      q: 'In a warp-specialized pipeline, what does the barrier empty[s] mean?',
+      options: [
+        'Tile s has arrived in shared memory',
+        'The consumers have finished with stage s, so the producer may load the next tile into it',
+        'The kernel has finished',
+        'Stage s has no data and must be skipped',
+      ],
+      answer: 1,
+      explain: 'full[s] signals producer → consumer (the data landed), and empty[s] signals consumer → producer (the slot can be reused).',
+    },
+    {
+      q: 'In fig. 6.9, going from 3 to 4 stages barely helps the Ampere style but helps the Hopper style. Why?',
+      options: [
+        'Hopper has more shared memory',
+        'With enough stages to hide latency, the Ampere style is limited by issue work on the compute warps, which more stages cannot remove',
+        'Ampere cannot have 4 stages',
+        'The Hopper MMA is shorter',
+      ],
+      answer: 1,
+      explain: 'Stages hide latency. Once latency is hidden, the remaining stall in the Ampere style is the compute warps doing their own copies. A producer warpgroup removes it.',
+    },
+    {
+      q: 'What does Blackwell\'s Tensor Memory change for GEMM kernels?',
+      options: [
+        'It replaces HBM',
+        'MMA accumulators live in a dedicated 256 KB per SM instead of in registers, which frees registers and lets one thread issue the MMA',
+        'It makes shared memory unnecessary',
+        'It is available on every Blackwell GPU, including the RTX 50 series',
+      ],
+      answer: 1,
+      explain: 'TMEM holds the accumulator tile. It exists on sm_100 datacenter parts, not on consumer sm_120 GPUs.',
+    },
+  ]}
+/>

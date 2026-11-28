@@ -1,0 +1,225 @@
+---
+summary: "HBM holds tens of gigabytes of KV cache. The CPU's DRAM next to it holds a terabyte, and the SSDs and network behind that hold far more. This chapter asks one question: when a request's prefix is already cached somewhere slower than HBM, is it faster to copy it back or to compute it again? The answer is almost always \"copy\", and working out why tells you how tiered KV caches like vLLM's offloading connector and LMCache are built."
+duration: 25 min
+objectives:
+  - Compare the cost of loading a cached prefix with the cost of recomputing it, for any model and link
+  - Explain why the answer depends on parameters per KV byte, and why it favours MLA and large models
+  - Describe the three jobs a lower KV tier does (prefix reuse, preemption, capacity) and the engineering that makes it pay off
+  - Explain why vLLM's offload got about ten times faster when it changed the physical block layout
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import KVTierCalculator from '../../../components/viz/KVTierCalculator.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[9.1](/learn/m09/kv-cache-size) ended on the capacity equation. An H100 serving Llama 3.1 8B has roughly 60 GB left for KV cache after
+the weights, which at 128 KiB per token is about 450,000 tokens. That is a lot of tokens for one request, but very few for a fleet: a
+chat product with long system prompts, multi-turn history and agent loops sees the same prefixes again and again, and HBM can't hold
+them all.
+
+The server that GPU sits in has more memory: typically 1–2 TB of DRAM attached to the CPU, several NVMe drives, and a network card that
+reaches every other server's memory. This chapter is about using those as **lower tiers of the KV cache**. Before the engineering,
+there is one question that decides whether any of it is worth doing.
+
+## Copy it back, or compute it again?
+
+Say request B arrives with an 8,192-token prefix that request A already processed. A's KV cache for those tokens has been evicted
+from HBM, but a copy sits in CPU DRAM. The engine has two options:
+
+- **Recompute**: run prefill on the 8,192 tokens again. That costs the FLOPs from [3.4](/learn/m03/prefill-vs-decode).
+- **Load**: copy the KV bytes back over PCIe. That costs bytes ÷ bandwidth.
+
+Both are easy to write down. Recomputing a prefix of $L$ tokens costs about
+
+$$
+T_{\text{recompute}} \;\approx\; \frac{2 P L \;+\; a L^2}{F \cdot \text{MFU}}
+$$
+
+where $P$ is the active parameter count, $F$ the GPU's peak FLOP/s, and $a L^2$ the attention term. For causal attention,
+$a = n_{\text{layers}} (d_{qk} + d_v)$, where $d_{qk}$ and $d_v$ are the total query/key and value widths across all heads. Loading it costs
+
+$$
+T_{\text{load}} \;\approx\; \frac{\text{KV}_{\text{token}} \cdot L}{B_{\text{link}}} \;+\; \text{latency}
+$$
+
+For Llama 3.1 8B on one H100 (989 TFLOP/s dense BF16, assume 50% MFU) with CPU DRAM over PCIe 5 at about 50 GB/s:
+
+| | Formula | 8,192 tokens |
+|---|---|---|
+| Recompute | $(2 \cdot 8.03\text{B} \cdot 8192 + 262{,}144 \cdot 8192^2) \,/\, 494\ \text{TFLOP/s}$ | **302 ms** |
+| Load from CPU DRAM | $131{,}072\ \text{B} \cdot 8192 \,/\, 50\ \text{GB/s}$ | **21 ms** |
+| Load from one NVMe SSD (7 GB/s) | $1.07\ \text{GB} \,/\, 7\ \text{GB/s}$ | **154 ms** |
+
+Loading from DRAM is **14× faster** than recomputing. Even a single SSD wins by 2×. vLLM measured the same thing on an H100 with this
+model: serving a prompt's KV from CPU memory cut time to first token by 2× to 22×, depending on prompt length.
+
+## Why loading wins: parameters per KV byte
+
+Ignore the attention term for a moment and divide the two costs:
+
+$$
+\frac{T_{\text{recompute}}}{T_{\text{load}}} \;\approx\; \frac{2P}{\text{KV}_{\text{token}}} \cdot \frac{B_{\text{link}}}{F \cdot \text{MFU}}
+$$
+
+The second factor is a property of the hardware: link bandwidth divided by compute. For an H100 and PCIe 5 it is about
+$50\text{e}9 / 494\text{e}12 \approx 10^{-4}$ bytes per FLOP. The first factor is a property of the model: **how many FLOPs each token's
+KV bytes stand for**. Every byte of KV cache is the residue of computing a full forward pass through the model's weights, so it is
+expensive to make and cheap to store.
+
+| Model | KV per token (BF16) | $2P$ per token | FLOPs per KV byte | Load vs recompute (DRAM, 8K) |
+|---|---|---|---|---|
+| Llama 3.2 1B | 32 KiB | 2.5 GFLOP | 76,000 | 9× |
+| Llama 3.1 8B | 128 KiB | 16 GFLOP | 123,000 | 14× |
+| Llama 3.1 70B | 320 KiB | 141 GFLOP | 431,000 | 47× |
+| DeepSeek-V3 (MLA, 37B active) | 69 KiB | 74 GFLOP | 1,050,000 | 136× |
+
+Two things push the ratio up:
+
+- **Bigger models.** FLOPs per token grow with every parameter, but GQA keeps the KV cache from growing as fast.
+- **Smaller KV per token.** MLA compresses each token's keys and values into a 576-value latent ([9.2](/learn/m09/mqa-gqa-mla)),
+  which makes DeepSeek's cache very expensive to recompute and very cheap to move. FP8 KV ([9.6](/learn/m09/kv-cache-quantization))
+  halves the bytes again.
+
+The attention term pushes it up further for long prefixes. Loading grows linearly with $L$, but recomputing grows with $L^2$. At 128K
+tokens, attention is two thirds of an 8B model's prefill and loading wins by almost 40×.
+
+<Figure label="fig. 9.8" caption="Restore a cached prefix from each tier, or recompute it on one H100. Bars use a log scale. Blue bars beat recomputing; red is the recompute itself.">
+  <KVTierCalculator client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. On **Llama 3.1 8B** at 8K tokens, compare the SSD bar with recompute. Drop MFU to 30%, which is realistic for a busy server
+     interleaving prefill with decode. The SSD now wins by more than 3×.
+  2. Switch to **DeepSeek-V3**. Even the SSD is about 20× faster than recomputing an 8K prefix.
+  3. Pick **Llama 3.2 1B** at 1K tokens and raise MFU to 80%. This is the one corner where the SSD stops being worth it: a small
+     model, a short prefix and fast compute.
+</Callout>
+
+<Callout type="insight">
+  For almost any model worth serving, **a KV byte is cheaper to move than to make**. The caveat is "almost": the figure leaves out
+  queueing on the PCIe link, the CPU cost of finding the blocks, and the time a prefill would have overlapped with other work.
+  Real gains are smaller than the bars, but they point the same way.
+</Callout>
+
+## What a lower tier is for
+
+Once loading beats recomputing, a lower tier earns its place in three situations.
+
+1. **Prefix reuse across time.** GPU prefix caching ([10.4](/learn/m10/prefix-caching-radix)) only helps while the prefix is still
+   in HBM. Multi-turn chat, agents and shared system prompts come back minutes later, long after HBM has evicted them. DRAM holds
+   several times more tokens than HBM's free space, and it is not needed for anything else in the meantime.
+2. **Preemption.** When the scheduler runs out of KV blocks it preempts a running request ([10.2](/learn/m10/scheduler)). With
+   recompute-mode preemption, everything that request has computed is thrown away. Offloading its blocks to DRAM first turns that
+   loss into a copy. [10.9](/learn/m10/requests-take-hours) shows how bad the loss can get.
+3. **Moving KV between engines.** With prefill/decode disaggregation ([15.1](/learn/m15/why-disaggregate)), KV has to move from one
+   GPU to another anyway. Once it moves, a shared tier that any engine can read (LMCache's design) is a small step further.
+
+The hierarchy looks like this, for one 8-GPU H100 server:
+
+| Tier | Capacity (server) | Bandwidth to one GPU | 8B-model tokens it holds |
+|---|---|---|---|
+| HBM (free part) | ~8 × 60 GB | 3.35 TB/s | ~3.7 M |
+| CPU DRAM | 1–2 TB | ~50 GB/s (PCIe 5) | ~8–16 M |
+| Local NVMe | 10–60 TB | ~7 GB/s per drive | ~80–450 M |
+| Another server, RDMA | the whole cluster | ~45 GB/s (400 Gb/s NIC) | unbounded |
+
+## Making the copies fast
+
+The arithmetic above assumes the link runs at full speed. Reaching it takes some engineering, and vLLM's offloading connector shows
+what matters.
+
+**Copy in big pieces.** A DMA engine reaches full PCIe bandwidth only on large, contiguous transfers. vLLM's KV cache used to be laid
+out per layer: one 16-token block of Llama 3.1 8B was 64 separate 32 KB pieces, one for each layer's K and V. vLLM 0.12 changed the
+physical layout so that one block holds all layers contiguously, which made each piece 2 MB. The post reports that offload
+throughput went up by about **an order of magnitude**. Nothing about the data changed, only its shape in memory. This is
+[4.7](/learn/m04/coalesced-vs-strided) again, at the scale of PCIe transfers.
+
+**Use the copy engine, not the SMs.** There are two ways to move the bytes:
+
+- `cudaMemcpyAsync` runs on the GPU's DMA (copy) engines. It costs no SM time and overlaps with model compute.
+- A custom copy kernel runs on the SMs. It can be faster for small, scattered blocks, but it competes with the model for SMs.
+
+vLLM measured both. With 2 MB blocks, DMA reached 83.4 GB/s bidirectional against 68.5 GB/s for the kernel, and up to 32% more
+serving throughput on Llama 3.1 8B. With small blocks the kernel's TTFT was slightly better, but at a 0% hit rate it made serving 6%
+slower than no offloading at all, because it stole SM time for copies that were never reused.
+
+**Store asynchronously, so misses are free.** Writing KV out to DRAM happens on a separate stream while the next step computes. If a
+prefix is never requested again, the only cost was some PCIe bandwidth nobody else was using. vLLM reports almost no effect on TTFT
+for cache misses.
+
+**Pin the host memory.** A copy from pageable memory goes through a staging buffer ([4.3](/learn/m04/host-device-memory)). The CPU tier
+is allocated once, as pinned memory, so every transfer is a direct DMA.
+
+## Beyond one server
+
+The same idea scales out. Several systems in the reading list below build on it:
+
+- **LMCache** treats KV as a storage layer outside the engine, shared across requests and across engines, with DRAM, disk and
+  remote backends.
+- **NVIDIA Dynamo** and **AIBrix's PrisKV** build tiered KV stores into the serving stack, and pair them with routers that send a
+  request to whichever server already holds its prefix ([15.3](/learn/m15/load-balancing-policies)).
+- **kvcached** goes the other way: it makes the HBM tier itself elastic with CUDA virtual memory, so several models can share one
+  GPU's KV space.
+
+All of them rely on the same arithmetic as fig. 9.8: a cached prefix is worth keeping as long as some tier can return it faster than
+the GPU can recompute it.
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Sections 2–3 and 14 (KV offloading, LMCache, Dynamo, PrisKV, kvcached). The vLLM offloading post provides this chapter's measurements." />
+  <SourceCard id="MOHITH" note="The KV-size arithmetic this chapter starts from." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Llama 3.1 8B stores 128 KiB of KV per token. Roughly how long does it take to copy a 4,096-token prefix back from CPU DRAM at 50 GB/s?',
+      options: ['about 1 ms', 'about 11 ms', 'about 110 ms', 'about 1 s'],
+      answer: 1,
+      explain: '131,072 B × 4,096 ≈ 537 MB, and 537 MB ÷ 50 GB/s ≈ 10.7 ms. Recomputing the same prefix on an H100 at 50% MFU takes about 140 ms.',
+    },
+    {
+      q: 'Why does loading beat recomputing by a much larger factor for DeepSeek-V3 than for Llama 3.1 8B?',
+      options: [
+        'DeepSeek-V3 uses FP8 weights',
+        'MLA makes its KV per token small while its active parameters, and so its FLOPs per token, are large',
+        'DeepSeek-V3 has fewer layers',
+        'MoE models cannot do prefill',
+      ],
+      answer: 1,
+      explain: 'The ratio scales with FLOPs per KV byte. DeepSeek-V3 computes about 74 GFLOP per token but stores only about 69 KiB of KV, roughly 8× more FLOPs per byte than the 8B model.',
+    },
+    {
+      q: 'As the cached prefix grows from 8K to 128K tokens, the advantage of loading over recomputing…',
+      options: ['shrinks, because there are more bytes to move', 'stays the same', 'grows, because recompute includes attention, which is quadratic in length', 'disappears above 32K'],
+      answer: 2,
+      explain: 'Bytes grow linearly with length, but prefill FLOPs grow faster than linearly because of the attention term. For the 8B model the advantage goes from 14× at 8K to about 39× at 128K.',
+    },
+    {
+      q: 'vLLM 0.12 made the CPU offload about 10× faster without changing the amount of data moved. What changed?',
+      options: [
+        'It compressed the KV cache before copying',
+        'It switched from PCIe 4 to PCIe 5',
+        'It laid each block out contiguously across all layers, turning many 32 KB copies into a few 2 MB copies',
+        'It moved the copies onto the SMs',
+      ],
+      answer: 2,
+      explain: 'DMA engines reach full bandwidth only on large contiguous transfers. Making each physical block hold all layers raised the piece size by 2 × num_layers.',
+    },
+    {
+      q: 'Why does vLLM prefer cudaMemcpyAsync (the DMA engines) over a custom copy kernel for offloading, even though the kernel is faster for small blocks?',
+      options: [
+        'The kernel cannot reach pinned memory',
+        'DMA copies do not use SMs, so they overlap with model compute instead of competing with it',
+        'DMA copies are always lossless and kernels are not',
+        'The kernel only works on AMD GPUs',
+      ],
+      answer: 1,
+      explain: 'A copy kernel takes SM time from the model. At a 0% hit rate that made serving 6% slower than no offloading at all, while DMA stores were nearly free.',
+    },
+  ]}
+/>

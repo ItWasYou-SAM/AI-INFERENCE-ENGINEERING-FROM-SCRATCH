@@ -227,7 +227,7 @@ export const levels: Level[] = [
           c('9.6', 'kv-cache-quantization', 'KV-cache quantization', { lab: 'gpu-optional' }),
           c('9.7', 'sinks-sliding-window-eviction', 'Sliding windows, attention sinks and eviction', { interactive: true }),
           c('9.8', 'kv-offloading-tiers', 'KV beyond HBM: offloading and tiered caches', { interactive: true }),
-          c('9.9', 'linear-attention-ssm-hybrids', 'No KV cache to grow: linear attention, SSMs and hybrids'),
+          c('9.9', 'linear-attention-ssm-hybrids', 'No KV cache to grow: linear attention, SSMs and hybrids', { lab: 'cpu' }),
         ],
       },
       {

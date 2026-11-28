@@ -1,0 +1,254 @@
+---
+summary: "Everything in Module 9 so far assumes each token leaves keys and values behind that grow with the context. Linear attention, state-space models and DeltaNet replace that with a fixed-size state per sequence. Decode then costs the same at token 100 and at token 100,000. This chapter shows where the state comes from, why prefill still runs on tensor cores, and what a fixed state breaks in a serving engine: paging, prefix caching and speculative decoding."
+duration: 30 min
+objectives:
+  - Derive the recurrent state of linear attention from the attention formula, and explain why it has a fixed size
+  - Explain how the same layer runs as a recurrence for decode and as chunked matmuls for prefill
+  - Compute the memory of a hybrid model and find where it overtakes a full-attention model
+  - Name the three serving features a fixed state breaks, and how engines work around each
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Every chapter in this module so far fights the same quantity: KV bytes per token, multiplied by tokens. GQA and MLA shrink the first
+factor ([9.2](/learn/m09/mqa-gqa-mla)), quantization shrinks it again ([9.6](/learn/m09/kv-cache-quantization)), and eviction caps
+the second ([9.7](/learn/m09/sinks-sliding-window-eviction)). None of them change the shape of the problem, which is that softmax
+attention has to look at every earlier token.
+
+A family of architectures changes the shape: linear attention, state-space models (Mamba), and the delta-rule layers (DeltaNet, Gated
+DeltaNet). Each keeps a **fixed-size state** per sequence instead of a cache that grows. Several production models now mix them with
+ordinary attention. Qwen3-Next, for example, uses three Gated DeltaNet layers for every full-attention layer. To serve them you need to
+know what that state is and what it breaks.
+
+## From attention to a state
+
+Causal attention for token $t$, without the softmax, is a weighted sum over earlier tokens:
+
+$$
+o_t \;=\; \sum_{s \le t} (q_t \cdot k_s)\, v_s \;=\; q_t \underbrace{\sum_{s \le t} k_s v_s^{\top}}_{S_t}
+$$
+
+Moving the sum inside is the whole trick. $S_t$ is a $d_k \times d_v$ matrix, and it can be updated one token at a time:
+
+$$
+S_t = S_{t-1} + k_t v_t^{\top}, \qquad o_t = q_t S_t
+$$
+
+That is a recurrence, the same shape as an RNN. Each decode step reads $S$, adds one outer product, and multiplies by $q$. It never
+looks at token 1 again, so the cost per step doesn't depend on how long the sequence is.
+
+Softmax is what stops this working for ordinary attention. $\exp(q_t \cdot k_s)$ doesn't factor into a part that depends only on $q$
+and a part that depends only on $k$, so you can't pull $q_t$ out of the sum. Linear attention drops the softmax, often replacing it
+with a positive feature map $\phi(q) \cdot \phi(k)$, and gets the factorisation in return.
+
+Plain summation forgets nothing, so the state fills up with old information. Modern variants control what the state keeps:
+
+| Layer | Update | What it adds |
+|---|---|---|
+| Linear attention | $S_t = S_{t-1} + k_t v_t^\top$ | the basic recurrence |
+| Gated (GLA, Mamba-2, RetNet) | $S_t = \alpha_t S_{t-1} + k_t v_t^\top$ | a decay $\alpha_t \in (0,1)$ that fades old tokens, learned per token in GLA and Mamba-2 |
+| DeltaNet | $S_t = S_{t-1}(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$ | overwrites what key $k_t$ used to map to, instead of adding on top |
+| Gated DeltaNet | both | decay and overwrite |
+
+For serving, all four look the same: a fixed-size matrix per head per layer, updated once per token.
+
+## Prefill still runs on tensor cores
+
+A recurrence is a bad fit for prefill. Processing 8,192 prompt tokens one outer product at a time is a long chain of small dependent
+steps, which is exactly what [Module 2](/learn/m02/what-parallelizable-means) said GPUs are bad at.
+
+The same layer has a second form. Unroll the recurrence and the outputs for a whole sequence are one masked matrix product,
+
+$$
+O = \big( (Q K^{\top}) \odot D \big)\, V
+$$
+
+where $D$ is the causal mask with the decays folded in. That is attention without the softmax: parallel, made of matmuls, and
+quadratic in length.
+
+Real kernels use a third, **chunked** form that sits between the two. Split the sequence into chunks of 64 tokens or so:
+
+- **Inside a chunk**, use the parallel form: a small $64 \times 64$ masked matmul, which runs on tensor cores.
+- **Between chunks**, carry the state: one $d_k \times d_v$ update per chunk instead of one per token.
+
+The cost is linear in length, and almost all of it is matmuls. This is what the kernels in the `flash-linear-attention` library do, and
+it is where most of the engineering effort in these models goes. DeltaNet's update is harder to chunk than a plain decay, because each
+step multiplies the state by a matrix that depends on the token. Songlin Yang's DeltaNet post in the reading list shows how it is done.
+
+The lab below runs all three forms and checks that they agree to within $10^{-12}$.
+
+## Memory: large but fixed
+
+The state is not small. Take an illustrative hybrid with the shape of an 8B model:
+
+- 32 layers: 8 full-attention layers (8 KV heads × 128) and 24 linear layers.
+- Each linear layer has 32 heads with a $128 \times 128$ state, kept in FP32 as most kernels do.
+
+| | Full attention (32 layers, Llama 3.1 8B shape) | Hybrid (8 attention + 24 linear) |
+|---|---|---|
+| KV per token | 128 KiB | 32 KiB |
+| Fixed state per sequence | none | 24 × 32 × 128 × 128 × 4 B = **50 MB** |
+| One sequence at 1K tokens | 0.13 GB | 0.08 GB |
+| One sequence at 32K tokens | 4.3 GB | 1.1 GB |
+| One sequence at 128K tokens | 17.2 GB | 4.3 GB |
+
+The state is worth about 400 tokens of full attention. Past roughly 500 tokens, where the 96 KiB saved per token has paid for the
+50 MB, the hybrid uses less memory, and the gap grows with every token. Decode traffic follows the same curve, because each step reads
+the whole state plus the remaining KV cache. That is why hybrids report their biggest speedups at long context: MIT's Jet-Nemotron
+reports 47× higher generation throughput than full-attention baselines at 64K tokens.
+
+<Callout type="insight">
+  A fixed state trades **recall** for memory. Softmax attention can retrieve any earlier token exactly, because it is still in the
+  cache. A $128 \times 128$ state can only hold a compressed summary. That is why production models keep some full-attention
+  layers rather than going fully linear: the hybrid ratio is a quality knob as much as a speed knob.
+</Callout>
+
+## What a fixed state breaks
+
+Module 9's machinery assumes **per-token** state. Three serving features rely on that assumption, and each needs rethinking.
+
+### 1. Paging
+
+PagedAttention ([9.3](/learn/m09/paged-attention)) exists because KV grows a token at a time and fragments memory. A fixed-size state
+has no such problem: allocate one slot per sequence when it starts, free it when it ends. A hybrid model needs both at once, a block
+table for its attention layers and a state slot for its linear layers. Engines manage these as two separate pools with different
+allocation rules. That is more bookkeeping, and the kind of place where bugs live: AI21's write-up in the reading list traces a vLLM
+state-corruption bug in Mamba-style serving through the scheduler and memory manager.
+
+### 2. Prefix caching
+
+With a KV cache, a shared prefix is shared bytes: request B points its block table at A's blocks for the first 8,192 tokens
+([10.4](/learn/m10/prefix-caching-radix)). A state can't be split that way. $S_{8192}$ mixes all 8,192 tokens into one matrix, and the
+state for the first 4,000 tokens is not inside it anywhere.
+
+The workaround is to **snapshot** the state at block boundaries and cache the snapshots. That has two costs:
+
+- **Every snapshot is a full state.** In the hybrid above, that is 50 MB whether the block added 16 tokens or 1,024. Snapshots are
+  taken coarsely, every few hundred tokens or more.
+- **A hit is only as good as the last snapshot.** A request that shares 8,200 tokens resumes from the snapshot at 8,192, or the
+  nearest earlier one, and recomputes the rest.
+
+### 3. Speculative decoding
+
+Speculative decoding ([11.3](/learn/m11/speculative-decoding)) runs several draft tokens through the target model, then accepts some
+and rejects the rest. With a KV cache, rejecting is free: drop the last few entries. With a state, the rejected tokens have already
+been folded into $S$ and can't be subtracted out. The lab shows this: the state after 5 drafts is not the state after the 2 that were
+accepted.
+
+So the engine has to keep the state from *before* the drafts, and then either replay the accepted tokens or keep one state per draft
+position, which multiplies state memory by the speculation depth. Both work. Neither is free, and both change speculation's cost model
+for these architectures.
+
+## Lab: one layer, three forms 🟢
+
+`labs/m09/9.9/linear_attention.py` builds a gated linear-attention head in NumPy and checks each claim in this chapter.
+
+```python title="labs/m09/9.9/linear_attention.py (excerpt)"
+def recurrent(q, k, v, g, S=None):
+    S = np.zeros((q.shape[1], v.shape[1])) if S is None else S.copy()
+    out = np.empty((len(q), v.shape[1]))
+    for t in range(len(q)):
+        S = g[t] * S + np.outer(k[t], v[t])   # fold token t into the state
+        out[t] = q[t] @ S                     # read it with the query
+    return out, S
+```
+
+```bash
+pip install numpy
+python labs/m09/9.9/linear_attention.py
+```
+
+```text title="output"
+Three forms of the same layer
+  max |recurrent - parallel| = 3.07e-12
+  max |recurrent - chunked|  = 5.68e-13
+  final state equal          = True
+
+Per-sequence memory, one head, FP32
+       64 tokens: KV cache        32 KiB   state   16 KiB
+     8192 tokens: KV cache      4096 KiB   state   16 KiB
+   131072 tokens: KV cache     65536 KiB   state   16 KiB
+  crossover at 32 tokens: beyond it the state is smaller
+
+Prefix cache from state snapshots
+  resume at token 192 from a snapshot: matches full run = True
+  each snapshot costs a full state (16 KiB), however few tokens the block added
+
+Speculative decoding rollback
+  state after 5 drafts equals state after 2 accepted: False
+```
+
+The single-head crossover is only 32 tokens because the lab's head is small and has no attention layers alongside it. In the
+hybrid table above, the 50 MB state is shared across 24 layers and 32 heads, which is why its crossover is near 500.
+
+<Callout type="note" title="Exercises">
+  1. Replace the gated update with the delta rule, $S_t = S_{t-1}(I - \beta k_t k_t^\top) + \beta\, v_t k_t^\top$, in the recurrent
+     form. Why doesn't the chunked function work for it unchanged?
+  2. Time `recurrent` and `chunked` at $L = 8192$. Which is faster in NumPy, and why does the gap get much larger on a GPU?
+  3. Change `BLOCK` to 16 and count the snapshot bytes for the 256-token sequence. Compare them with a KV cache for the same tokens.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Sections 3 and 10: flash-linear-attention, DeltaNet, Jet-Nemotron, and AI21's vLLM Mamba debugging tale." />
+  <SourceCard id="MOHITH" note="The KV-cache arithmetic this chapter compares against." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why can linear attention keep a fixed-size state when softmax attention cannot?',
+      options: [
+        'Linear attention uses fewer heads',
+        'Without the softmax, q_t can be pulled out of the sum over earlier tokens, leaving a running d_k × d_v matrix',
+        'Linear attention only attends to the last few tokens',
+        'Softmax attention stores its state in FP32',
+      ],
+      answer: 1,
+      explain: 'Σ (q_t·k_s) v_s = q_t Σ k_s v_sᵀ. exp(q_t·k_s) does not factor into separate q and k parts, so softmax attention must keep every k_s and v_s.',
+    },
+    {
+      q: 'Prefill on a linear-attention layer is usually computed…',
+      options: [
+        'token by token with the recurrence, like decode',
+        'with the full L × L parallel form',
+        'in chunks: masked matmuls inside each chunk, and the state carried between chunks',
+        'on the CPU',
+      ],
+      answer: 2,
+      explain: 'The chunked form is linear in length and runs mostly on tensor cores. The recurrence is too sequential, and the full parallel form is quadratic.',
+    },
+    {
+      q: 'In the chapter\'s hybrid, the linear layers hold 50 MB of state per sequence and save 96 KiB of KV per token. Roughly where does the hybrid start using less memory than full attention?',
+      options: ['about 50 tokens', 'about 500 tokens', 'about 5,000 tokens', 'never'],
+      answer: 1,
+      explain: '50.3 MB ÷ 96 KiB ≈ 512 tokens. Beyond that, the hybrid saves 96 KiB on every additional token.',
+    },
+    {
+      q: 'A request shares its first 8,200 tokens with a cached request. The engine snapshots linear-layer states every 1,024 tokens. What can it reuse?',
+      options: [
+        'All 8,200 tokens, like a KV cache',
+        'The state at token 8,192, then it recomputes the last 8 tokens',
+        'Nothing, because states cannot be cached',
+        'Only the attention layers\' KV, never the state',
+      ],
+      answer: 1,
+      explain: '8,192 = 8 × 1,024 is a snapshot boundary. The state cannot be cut at an arbitrary token, so the engine resumes from the last snapshot and recomputes from there.',
+    },
+    {
+      q: 'Why is rejecting draft tokens harder for a linear-attention model than for a transformer?',
+      options: [
+        'Draft models cannot be linear',
+        'The rejected tokens are already folded into the state and cannot be subtracted, so the engine must keep or rebuild the pre-draft state',
+        'Linear attention cannot verify several tokens at once',
+        'The state is too small to hold draft tokens',
+      ],
+      answer: 1,
+      explain: 'A KV cache just drops its last entries. A state has to be restored from a copy made before the drafts, with the accepted tokens replayed, or one state must be kept per draft position.',
+    },
+  ]}
+/>
