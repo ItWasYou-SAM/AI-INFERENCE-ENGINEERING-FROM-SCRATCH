@@ -1,0 +1,230 @@
+---
+summary: "When a program reads the model's output, one wrong token breaks the parse. Structured output fixes this at the sampler: before each token is chosen, every token that would make the output unparseable gets its logit set to −∞. This chapter builds that mask from a grammar, shows why tokens make it harder than characters do, and follows the engineering that brings the cost from milliseconds per step down to almost nothing: precomputed masks, XGrammar's split between context-independent and context-dependent tokens, and jump-forward decoding."
+duration: 30 min
+objectives:
+  - Explain how a grammar becomes a per-step token mask, and where in sampling the mask is applied
+  - Compute a token mask by walking each token's characters through a DFA, and explain why tokens that cross grammar boundaries make this necessary
+  - Compare computing masks per step, precomputing them per state, and XGrammar's context-independent and context-dependent split
+  - Describe how structured output interacts with batching, speculative decoding and jump-forward decoding
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import GrammarMask from '../../../components/viz/GrammarMask.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A tool call, a JSON API response and a database query share one property: a program reads them. A program has no tolerance for "almost
+right". A missing quote, a trailing comma or a sentence of explanation before the `{` is a failed request. Prompting gets you most of
+the way, and putting the schema in the prompt helps more, but a model that is right 99% of the time still breaks one request in a
+hundred, and in an agent loop that makes thousands of calls, that adds up.
+
+**Structured output**, also called guided or constrained decoding, makes invalid output impossible instead of unlikely. It changes
+nothing in the model. It changes one line of the sampler.
+
+## The mask
+
+[11.1](/learn/m11/sampling-strategies) turned logits into a token in a few steps: temperature, top-k or top-p, then sample. Structured
+output adds one step first:
+
+$$
+\ell_i \;\leftarrow\; \begin{cases} \ell_i & \text{if token } i \text{ keeps the output completable} \\ -\infty & \text{otherwise} \end{cases}
+$$
+
+"Completable" means some continuation of the text so far, plus this token, is valid under the grammar. After the softmax, masked tokens
+have probability zero, so whichever sampling method follows can only pick an allowed token. By induction, the finished output is valid.
+
+The engine needs three things for this:
+
+1. **A grammar.** A JSON schema, a regular expression, or a context-free grammar written in EBNF/GBNF.
+2. **An automaton that tracks where in the grammar the output is.** A regex compiles to a finite automaton (a DFA). A grammar with
+   nesting, like JSON objects inside arrays inside objects, needs a **pushdown automaton**, a DFA plus a stack.
+3. **A mask per step**: the set of vocabulary tokens that are allowed from the automaton's current state.
+
+<Figure label="fig. 11.6" caption='Decoding {"name":"…","age":…} with a stand-in model that knows nothing about JSON. Blue tokens are allowed in the current grammar state, and the filled one is the model choice. Turn the mask off to see the same model fail.'>
+  <GrammarMask client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. With the mask on, press **next token** a few times. The allowed set changes with the grammar state: two or three tokens inside a
+     literal, a dozen inside the name.
+  2. Press **run to end**. The output parses every time, though the name the model writes is nonsense. The mask guarantees the
+     format, not the content.
+  3. Switch the mask **off** and run again. The model's taste for capitals and spaces breaks the format within a few tokens.
+</Callout>
+
+## Tokens are not characters
+
+Grammars are written over characters, but models produce tokens. A BPE vocabulary of 128K–256K entries contains tokens like `","`,
+`": "` and `"}` that **cross grammar boundaries**: one token closes a string, adds a comma and opens the next key. It also contains
+tokens that are valid only partway, like ` Lovelace` when names must be lowercase.
+
+So the only safe way to decide whether a token is allowed is to **walk its characters** through the automaton from the current state.
+If no character falls into the dead state, the token is allowed:
+
+```python title="labs/m11/11.6/grammar_mask.py (excerpt)"
+def walk(state: int, text: str) -> int:
+    for ch in text:
+        state = trans[state].get(ch, -1)
+        if state < 0:
+            return -1          # dead: no continuation can ever parse
+    return state
+
+def mask_naive(state: int) -> list[bool]:
+    ok = [walk(state, t) >= 0 for t in vocab]
+    ok[0] = state in ACCEPT    # end-of-sequence only once the output is complete
+    return ok
+```
+
+That is $|V|$ walks per step, for every sequence in the batch that uses a grammar.
+
+## Lab: build the mask 🟢
+
+The lab compiles a JSON schema into a regular expression and then into a DFA, builds a BPE-like vocabulary of 23,000 tokens, and
+measures both ways of getting the mask:
+
+```bash
+python labs/m11/11.6/grammar_mask.py
+```
+
+```text title="output"
+Schema regex compiles to a DFA with 48 states; vocabulary has 23,083 tokens
+
+Naive mask for one step: 5.3 ms in Python (2 of 23,083 tokens allowed in the start state)
+Precompute masks for all 48 states: 355 ms once; then a lookup per step. Memory: 48 × 23,083 bits = 135 KiB
+Allowed tokens per state: min 1, median 3, max 8070
+
+Constrained outputs:
+  {"name": "falseo", "age": 9035467, "tags": ["adhisortaartwiwdisisengceisririmiagenull"]}
+  {"name": "age", "age": 82030789791363720243443187, "tags": ["vpnvf"]}
+  ...
+5/5 constrained outputs parse with json.loads
+```
+
+Three things to notice:
+
+- **Per-step masking is too slow.** 5 ms per sequence per step is as long as a whole decode step of a small model on a GPU. It is
+  Python, but even compiled code over a 128K vocabulary at batch 64 is a large CPU cost in the middle of every step, the kind of
+  host overhead [7.1](/learn/m07/top-down-profiling) warns about.
+- **Precomputing works for regular grammars.** A DFA has finitely many states, so all its masks can be computed once, when the
+  schema is first seen, and cached. Each step then costs one lookup. This is the approach the Outlines library made popular.
+- **Most states allow almost nothing.** The median state allows 3 tokens. Inside the name string, where any lowercase run is legal,
+  8,070 are allowed. The mask is sparse in some states and dense in others, and good implementations store it in whichever form is
+  smaller.
+
+The outputs also show what the mask can't do. `"name": "age"` is valid JSON and is nonsense. A real model, prompted with the schema,
+writes sensible values. The mask only ensures the format.
+
+## Grammars with a stack: XGrammar
+
+Precomputing breaks down for context-free grammars. Arbitrary JSON nests objects inside arrays inside objects. The automaton's state
+now includes a stack of unclosed brackets, there are infinitely many possible states, and a cache per state no longer fits.
+
+XGrammar, the default structured-output backend in vLLM and SGLang, rests on one observation: **for most tokens, the answer doesn't
+depend on the stack.** Given the position inside the current grammar rule, a token like `abc` inside a string or `, "` after a value is
+allowed or not regardless of what is further down the stack. XGrammar splits the vocabulary at each grammar position:
+
+- **Context-independent tokens** are decided by the position alone. They are precomputed per position, like the DFA case.
+- **Context-dependent tokens** need the stack, usually because they would close the current rule and continue in the parent. They
+  are checked at run time, and they are a small fraction of the vocabulary.
+
+Two more techniques keep the cost off the critical path:
+
+- The mask for step $t+1$ is computed on the CPU **while the GPU runs the forward pass for step $t$**, so it adds little to the step
+  time ([4.6](/learn/m04/launch-async-streams) explains this kind of overlap).
+- The parser keeps its stack in a persistent structure, so going back a few tokens is cheap. That matters for speculative decoding,
+  below.
+
+LLGuidance, the other common backend, takes a different route: it doesn't precompute, and instead computes masks on demand with a fast
+lexer and parser written in Rust. SqueezeBits' benchmark in the reading list compares the two on vLLM and SGLang, with setup
+recommendations. Measure on your own schemas before choosing: grammar compile time and very large or deeply recursive schemas are
+where backends differ.
+
+## Interactions with the rest of the engine
+
+**Jump-forward decoding.** Grammars often force long stretches of text. After `"age": 36`, the only legal continuation of this schema
+is `, "tags": [`. A plain engine spends one forward pass per token on text it already knows. SGLang's **jump-forward** detects these
+forced stretches and appends them in one step, then runs a single prefill over the new tokens. It has to retokenize carefully, because
+the model would have tokenized the forced text in its own way, and feeding it unusual token boundaries hurts quality.
+
+**Speculative decoding** ([11.3](/learn/m11/speculative-decoding)). Draft tokens have to be checked against the grammar too, and
+rejecting some of them means rolling the grammar state back, the same problem [9.9](/learn/m09/linear-attention-ssm-hybrids) met
+with recurrent states. TensorRT-LLM's write-up in the reading list covers how the grammar state is kept per draft position.
+
+**Batching.** Every sequence in a batch can have a different grammar, or none. Masks are applied per row on the GPU as a bitmask over
+the vocabulary, so a mixed batch costs one extra kernel, not one per grammar.
+
+**Tool calling.** Many "tool calls failed" reports are parser problems rather than model problems: the engine's tool-call parser and
+chat template don't match what the model was trained to emit. Baseten's post in the reading list explains why the same model can
+call tools reliably on one provider and not on another.
+
+<Callout type="insight">
+  Structured output is one line in the sampler and a compiler problem everywhere else. The mask is trivial to apply. The work is in
+  getting it for a vocabulary of 128K tokens with crossing boundaries, for grammars with a stack, at batch 256, without adding
+  milliseconds to every decode step.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Add a `"score": <float>` field to `SCHEMA` and watch the DFA's state count. Which part of the regex adds the most states?
+  2. Implement jump-forward in `generate`: when a state allows exactly one token and that token is not EOS, append it without calling
+     `fake_logits`. Count how many model calls you save per output.
+  3. The `[a-z]+( [a-z]+)*` name pattern lets the model write forever. Limit names to 20 lowercase letters. The lab's regex has no
+     `{m,n}`, so write it out as one `[a-z]` followed by 19 `[a-z]?`. How many DFA states does that cost, and why?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 6: the SqueezeBits guided-decoding benchmark, TensorRT-LLM on guided plus speculative decoding, and Baseten on tool calling." />
+  <SourceCard id="TTFT" note="Week 7: decoding features of a real vLLM service." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Where does a structured-output mask act?',
+      options: [
+        'On the model weights, before the forward pass',
+        'On the logits, before sampling: disallowed tokens get −∞',
+        'On the output text, after generation, by retrying until it parses',
+        'On the KV cache',
+      ],
+      answer: 1,
+      explain: 'The forward pass is unchanged. Setting logits to −∞ gives disallowed tokens zero probability under any sampling method that follows.',
+    },
+    {
+      q: 'Why must the mask be computed by walking each token\'s characters, rather than by checking only its first character?',
+      options: [
+        'To make it faster',
+        'Tokens can cross grammar boundaries (like ",") or become invalid partway through, so every character matters',
+        'Because tokens are always one character',
+        'Because the DFA only accepts whole words',
+      ],
+      answer: 1,
+      explain: 'A token like "," closes a string, adds a comma and opens a new key. Its last character can be the one that breaks the grammar.',
+    },
+    {
+      q: 'Why can masks be fully precomputed for a regex but not for arbitrary JSON?',
+      options: [
+        'JSON has a larger vocabulary',
+        'A regex compiles to a DFA with finitely many states. Nested JSON needs a stack, so the number of states is unbounded',
+        'Regexes are shorter',
+        'JSON needs floating point',
+      ],
+      answer: 1,
+      explain: 'A finite set of states means a finite set of masks. With a stack, XGrammar precomputes only the stack-independent part and checks the rest at run time.',
+    },
+    {
+      q: 'After "age": 36 the schema allows only ", "tags": [ to follow. What does jump-forward decoding do here?',
+      options: [
+        'Skips the tags field',
+        'Appends the forced text without a forward pass per token, then continues decoding',
+        'Raises the temperature',
+        'Masks the whole vocabulary',
+      ],
+      answer: 1,
+      explain: 'Forced text costs no model decisions, so it doesn\'t need one forward pass per token. It still needs care with tokenization.',
+    },
+  ]}
+/>

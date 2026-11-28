@@ -1,0 +1,237 @@
+---
+summary: "A production vLLM deployment saw requests take 3.5 hours end to end, while the GPU generated tokens at a normal pace the whole time. This chapter rebuilds the failure in a 300-line scheduler simulator, then tries the fixes people usually reach for. Most of them barely help. The one idea that does help is about the workload, not the scheduler: once the queue grows faster than the engine can drain it, every request waits behind every other request."
+duration: 30 min
+objectives:
+  - Explain how KV-block exhaustion, recompute preemption and FCFS admission combine into hours of queueing
+  - Use the arrival rate and the service rate (Little's law) to tell an overloaded engine from a slow one
+  - Measure, in a simulator, what offloading, watermarks, skip-ahead admission, context caps and load shedding each fix
+  - Read the queue and KV metrics that would have shown this incident early
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+## The incident
+
+The source for this chapter is a post titled *vLLM: why requests take hours under load*, linked in the reading list. Over two days a
+production deployment serving a Qwen3 model recorded:
+
+| Metric | Normal | At peak |
+|---|---|---|
+| End-to-end latency | seconds | **3.47 hours** |
+| Time to first token | under a second | **2.78 hours** |
+| Time in the queue (per wait) | ~0 | **2,000+ s** |
+| Time per output token | ~50 ms | 2+ s |
+
+Prompts ranged from 100 to 50,000 tokens, and long ones of 20K–50K tokens arrived during the incident. The post's key observation is
+that the GPU was not the problem. In its words, the problem "was entirely about WAITING for blocks."
+
+The post walks through the mechanism from vLLM's scheduler code, with a toy reproduction: 15 KV blocks and 50 concurrent requests.
+It doesn't publish the production configuration, logs, a fix or before-and-after numbers. So in this chapter we build the mechanism
+ourselves, in a simulator small enough to read, and use it to test fixes.
+
+## The mechanism, in four steps
+
+Each step comes from the scheduler you met in [10.2](/learn/m10/scheduler). Here they are, in the order they bite.
+
+**1. KV blocks are the real concurrency limit.** A running request holds one 16-token block for every 16 tokens of prompt plus output
+([9.3](/learn/m09/paged-attention)). A 16K-token document needs 1,000 blocks. On a pool of 2,400 blocks, two of them leave room for
+almost nothing else. `max_num_seqs` might say 48, but the KV pool says 3.
+
+**2. Running out mid-decode triggers preemption.** Every 16 generated tokens, a request needs one more block. If none are free, the
+scheduler preempts the most recently admitted running request: in vLLM V1, `self.running.pop()`. In recompute mode the victim's
+KV is discarded and its progress reset, so all of its prompt and generated tokens must be prefilled again.
+
+**3. Preempted requests go to the front.** The victim is put back at the *head* of the waiting queue (`prepend_request`), ahead of
+everything that arrived after it. That is fair to the victim, but if the victim is a long request it becomes the head of the queue
+again.
+
+**4. FCFS admission stops at the first request that doesn't fit.** The scheduler admits from the head of the queue. If the head needs
+1,000 blocks and 400 are free, admission stops, and the short requests behind it wait even though they would fit. This is
+**head-of-line blocking**.
+
+None of these is a bug. Each rule is reasonable on its own, and together they produce the incident.
+
+## Lab: rebuild it 🟢
+
+`labs/m10/10.9/scheduler_sim.py` is a discrete-event model of exactly those four rules:
+
+- A pool of 2,400 KV blocks (38,400 tokens).
+- `max_num_seqs = 48` and chunked prefill with a 4,096-token budget per step.
+- FCFS admission, and recompute preemption of the last-admitted request, which goes back to the front of the queue.
+- Each step costs 12 ms, plus 0.06 ms per prefill token and 0.25 ms per decoding sequence.
+
+The workload is 30 minutes of traffic. Mostly it is short chats at 1.6 requests/s. Between minutes 8 and 14 there is a burst: 2.6
+requests/s, of which 35% are 6K–16K-token documents.
+
+```bash
+python labs/m10/10.9/scheduler_sim.py --trace
+```
+
+```text title="output: queue over time, baseline policy"
+minute  waiting  running  KV used
+     4        0       15     66%
+     8        0        5     10%
+    10      211        4     92%      ← burst starts at minute 8
+    14      678        4     86%      ← burst ends
+    20      949        4     87%
+    26     1249        4     69%
+    30     1533        2     65%      ← arrivals stop
+    34      816       35     99%
+    36      346       29     93%
+```
+
+Before the burst, the engine keeps up easily with no queue. When the long documents arrive, KV use jumps to 90% and the running batch
+shrinks to **2–4 requests**. The queue then keeps growing for 16 minutes **after the burst ends**, with only the ordinary traffic
+arriving, and drains only once arrivals stop. The slowest requests take about 17 minutes end to end, almost all of it in the queue. Stretch
+the workload from 30 minutes to two days of uneven traffic and you get the post's hours.
+
+### Why it doesn't recover: Little's law
+
+A queue grows at the rate requests arrive minus the rate they finish:
+
+$$
+\frac{d(\text{queue})}{dt} \;=\; \lambda_{\text{arrive}} - \mu_{\text{finish}}, \qquad \text{wait} \;\approx\; \frac{\text{queue}}{\mu_{\text{finish}}}
+$$
+
+Read $\mu$ off the trace. Between minutes 14 and 30, with 1.6 requests/s arriving, the queue grew by about 850, so the engine
+finished only **0.7 requests/s**. Before the burst it finished all 1.6 requests/s with room to spare.
+
+The engine didn't get slower per token. It got **narrower**. The long documents at the head of the queue hold most of the KV pool for
+their whole lifetime, so the decode batch drops from about 15 to about 3. Decode is memory-bound ([3.4](/learn/m03/prefill-vs-decode)),
+so a step with 3 sequences takes almost as long as a step with 15, but produces a fifth of the tokens. Once $\mu$ falls below $\lambda$, the queue grows without bound, and the wait grows with it.
+
+<Callout type="insight">
+  The hours in the incident aren't the GPU being slow. They're **queueing**. The post's own arithmetic splits the 3.47 hours into
+  0.69 hours of generating at 2 s per token and **2.78 hours before the first token**: requests waiting behind other requests. That
+  wait keeps growing for as long as arrivals outpace completions.
+</Callout>
+
+## Trying the fixes
+
+The simulator runs the same workload under seven policies:
+
+```bash
+python labs/m10/10.9/scheduler_sim.py
+```
+
+```text title="output"
+3171 requests over 30 min, 6.1 M prompt tokens; KV pool 2400 blocks = 38,400 tokens
+
+policy      served  shed   p50 e2e   p99 e2e   max e2e  p99 queue  preempt  recomputed
+recompute     3171     0    550.4s     1011s     1035s      1002s      520         11%
+offload       3171     0    520.7s      990s     1014s       982s      522          0%
+watermark     3171     0    698.8s     1165s     1190s      1157s        0          0%
+skip          3171     0    273.6s     1402s     1435s      1391s     1040         25%
+cap8k         2909   262      3.5s       27s       60s         5s       46          3%
+shed          2597   574      5.0s      175s      196s       164s      128          5%
+fcfs-light    2378     0    230.8s      671s      700s       663s      388          9%
+```
+
+Taking them in order:
+
+- **`offload`: keep the victim's KV in CPU memory instead of discarding it** ([9.8](/learn/m09/kv-offloading-tiers)). Wasted prefill
+  goes from 11% to zero, and p99 barely moves (1,011 → 990 s). Preemption was real, but it wasn't the main cost. The post's
+  explanation puts preemption first. In this model, the narrow batch matters far more.
+- **`watermark`: keep 15% of blocks free as headroom**, so running requests rarely need preempting. Preemptions drop to zero and
+  latency gets *worse*, because headroom is KV that no request can use, which narrows the batch further.
+- **`skip`: let short requests jump past a head that doesn't fit.** The median halves, since short chats no longer wait behind
+  documents. The tail gets worse (1,402 s), because long requests now starve, and preemptions double as short requests fill the gaps
+  long ones were waiting for. This trades fairness for throughput and doesn't remove the overload.
+- **`fcfs-light`: the same engine with 25% less traffic.** It is still overloaded (p99 671 s). The total request count isn't the
+  problem; the long documents are.
+- **`cap8k`: reject prompts over 8K tokens** (`--max-model-len 8192`) and send them to a separate long-context pool. Only 8% of
+  requests leave, and p99 falls from 1,011 s to **27 s**.
+- **`shed`: reject new requests with HTTP 429 when the estimated wait exceeds a minute.** Latency stays bounded (p50 5 s), at the cost
+  of turning away 18% of requests during the overload. Clients retry on another replica or later.
+
+Every fix that worked changes **what reaches the engine**: either the long requests go somewhere else, or the excess load is refused
+early. No admission rule inside one engine fixes an arrival rate it can't serve.
+
+<Callout type="warning" title="What this model leaves out">
+  The simulator has a single replica, no attention cost that grows with context, no CPU overhead and no retries. Real clients that
+  time out and retry make overload *worse*, because each retry adds a new request to the queue while the abandoned one may still be
+  running. That is a reason to shed load at the router ([15.5](/learn/m15/resiliency)) rather than let clients time out.
+</Callout>
+
+## The metrics that would have caught it
+
+vLLM exports all the signals the trace above uses ([13.3](/learn/m13/prometheus-grafana)). Alert on these and an incident like this
+shows up in minutes, not after a day:
+
+| Metric | What it shows here |
+|---|---|
+| `vllm:num_requests_waiting` | grows steadily, without leveling off: the queue equation above |
+| `vllm:num_requests_running` | falls while waiting rises: the batch is getting narrower |
+| `vllm:kv_cache_usage_perc` | stays near 90–100%: KV, not compute, is the bottleneck |
+| `vllm:num_preemptions_total` | rising: the scheduler is evicting running requests |
+| prompt length distribution | a shift toward long prompts: the cause |
+
+A useful rule: **waiting rising while running falls means the KV pool is the bottleneck.** The fix is capacity or routing, not tuning.
+
+<Callout type="note" title="Exercises">
+  1. Double `KV_BLOCKS`, which models FP8 KV or a GPU with twice the memory. Does the baseline still blow up? What happens to the running
+     batch during the burst?
+  2. Implement a "long-request lane": allow at most one request over 4K tokens to run at a time, and admit short requests around it.
+     Compare it with `skip` on both p50 and max latency.
+  3. Add client retries: any request whose queue wait passes 120 s re-enters the queue as a new request, and the old one isn't
+     cancelled. Run the baseline again and look at the served count.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 2: the dotieuthien post on vLLM requests taking hours under load, the source of the incident numbers and the scheduler walkthrough." />
+  <SourceCard id="TTFT" note="Weeks 2 and 4: serving and observing a real vLLM deployment, which is where you would see these metrics." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the simulator, why does the queue keep growing for 16 minutes after the burst has ended?',
+      options: [
+        'The GPU slows down as it heats up',
+        'Long requests left over from the burst hold most of the KV pool, so the running batch stays narrow and the engine finishes fewer requests per second than arrive',
+        'The arrival rate increases after the burst',
+        'Chunked prefill is turned off',
+      ],
+      answer: 1,
+      explain: 'The engine finished about 0.7 req/s while 1.6 req/s arrived. With μ < λ, the queue grows no matter how fast each token is generated.',
+    },
+    {
+      q: 'Offloading preempted KV to CPU removed all wasted recomputation, but p99 latency barely improved. What does that tell you?',
+      options: [
+        'Offloading is broken',
+        'Recompute waste was a real cost but not the main one. The narrow batch caused by KV exhaustion was',
+        'The CPU is too slow',
+        'Preemption never happened',
+      ],
+      answer: 1,
+      explain: 'Recompute was 11% of prefill work. Removing it raises μ a little, but μ stays below λ, so the queue still grows.',
+    },
+    {
+      q: 'Why did reserving 15% of KV blocks as a watermark make latency worse?',
+      options: [
+        'It caused more preemptions',
+        'Reserved blocks hold no requests, so fewer requests run at once and throughput drops further',
+        'It disabled chunked prefill',
+        'It rejected long requests',
+      ],
+      answer: 1,
+      explain: 'Preemptions went to zero, but when KV is the bottleneck, any block that holds no request reduces concurrency.',
+    },
+    {
+      q: 'Your dashboard shows vllm:num_requests_waiting rising steadily, num_requests_running falling, and KV usage at 95%. The best first action is to…',
+      options: [
+        'Raise max_num_seqs',
+        'Add capacity, or route or shed the requests that consume KV (long prompts) before they reach this engine',
+        'Lower the temperature',
+        'Restart the engine',
+      ],
+      answer: 1,
+      explain: 'KV, not max_num_seqs, limits concurrency here, so raising max_num_seqs does nothing. A restart drops all in-flight work and the queue rebuilds.',
+    },
+  ]}
+/>
