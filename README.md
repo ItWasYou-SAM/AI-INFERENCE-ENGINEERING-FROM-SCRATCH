@@ -11,6 +11,10 @@
 
 <p align="center"><i>Why does a chatbot write one word at a time, and why is that the whole engineering problem?</i><br/>This course answers that, starting from zero.</p>
 
+## License
+
+[MIT](./LICENSE). Each chapter credits the open resources it builds on.
+
 <p align="center">❦</p>
 
 ## ✎ See it
