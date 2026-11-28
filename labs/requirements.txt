@@ -4,3 +4,7 @@ numpy>=1.26
 # torch>=2.4
 # triton
 # vllm
+# 8.9 (kernel DSLs, NVIDIA GPU sm_80+)
+# helion
+# cuda-tile
+# nvidia-cutlass-dsl

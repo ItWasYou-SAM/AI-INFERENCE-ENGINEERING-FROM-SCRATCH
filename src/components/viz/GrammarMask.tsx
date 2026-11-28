@@ -148,7 +148,7 @@ export default function GrammarMask() {
             <span key={i}
               className={`rounded border px-1.5 py-0.5 font-mono text-[0.7rem] transition-colors ${isChoice ? 'border-blue bg-blue text-paper' : ok ? 'border-blue/50 text-ink' : masked ? 'border-rule text-ink-faint line-through opacity-50' : 'border-red/40 text-red/80'}`}
               title={`score ${sc[i].toFixed(2)}`}>
-              {JSON.stringify(t).slice(1, -1).replace(/ /g, '·')}
+              {t.replace(/\n/g, '⏎').replace(/ /g, '·')}
             </span>
           );
         })}

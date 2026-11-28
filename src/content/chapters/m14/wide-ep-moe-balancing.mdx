@@ -1,0 +1,192 @@
+---
+summary: "DeepSeek-V3 has 671 billion parameters, of which only 37 billion work on any given token. Serving it well means spreading 256 experts across dozens of GPUs, so that each expert sees enough tokens per step to stop being memory-bound. That is wide expert parallelism. It introduces two problems: the all-to-all that moves tokens to their experts, and load imbalance, where the whole cluster waits for the GPU holding the most popular experts. This chapter works through the arithmetic for both, and the fixes vLLM and DeepSeek use."
+duration: 30 min
+objectives:
+  - Explain why wide expert parallelism raises the arithmetic intensity of expert GEMMs, and compute tokens per expert per step
+  - Describe the Wide-EP layout (data-parallel attention plus expert-parallel MoE) and why MLA favours it over tensor parallelism
+  - Explain why load imbalance grows with the EP degree, and how redundant experts and repacking (EPLB) fix it
+  - Describe what DeepEP's two all-to-all modes and dual-batch overlap each do
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import ExpertBalance from '../../../components/viz/ExpertBalance.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[14.5](/learn/m14/moe-expert-parallelism) introduced mixture-of-experts layers: a router sends each token to $k$ of $E$ experts, and
+only those experts' weights do any work for it. DeepSeek-V3 is the reference design at scale:
+
+- 61 layers, 58 of them MoE.
+- In each MoE layer: **256 routed experts** plus one shared expert, with each token routed to **8**.
+- **671 B parameters in total, 37 B active per token.**
+
+That ratio is the whole appeal: the model has the capacity of 671 B parameters and the per-token compute of 37 B. This chapter is
+about serving it so that both numbers hold up in practice.
+
+## Why one GPU's batch isn't enough
+
+Start with the decode GEMMs inside one expert. Each routed expert is a gated MLP with three 7168 × 2048 matrices, about **44 M
+parameters**, or 44 MB in FP8. Suppose a server runs a full copy of the model on each group of GPUs (tensor parallelism inside the
+group, data parallelism across groups), with 128 decode tokens per step. The router spreads those 128 tokens × 8 choices over 256
+experts:
+
+$$
+\text{tokens per expert per step} \;=\; \frac{B \cdot k}{E} \;=\; \frac{128 \times 8}{256} \;=\; 4
+$$
+
+Each expert reads 44 MB of weights to do the work of 4 tokens. Its arithmetic intensity is $2 \times 44\text{M} \times 4 \,/\, 44\ \text{MB}
+= 8$ FLOP/byte. That is about 50× below an H200's FP8 ridge point of roughly 410 FLOP/byte ([3.3](/learn/m03/roofline)). The
+experts are deep in memory-bound territory, and the sparsity that makes MoE cheap in FLOPs makes it expensive in bytes.
+
+**Wide expert parallelism** fixes this by changing who sends tokens to whom. Spread the experts across $G$ GPUs, one copy of each
+expert in the whole deployment. Every GPU's tokens are then routed to whichever GPU holds their experts, so each expert receives tokens
+from **every** GPU's batch:
+
+$$
+\text{tokens per expert per step} \;=\; \frac{G \cdot B \cdot k}{E} \;=\; \frac{32 \times 128 \times 8}{256} \;=\; 128
+$$
+
+That is 32 times more rows per expert GEMM: 256 FLOP/byte, close to the ridge. And each GPU holds only $256 / 32 = 8$ experts' weights
+per layer, which leaves much more HBM for KV cache, and so for batch.
+
+## The Wide-EP layout
+
+Experts are one half of each layer. The other half is attention, and for DeepSeek's MLA attention ([9.2](/learn/m09/mqa-gqa-mla)),
+tensor parallelism is a poor fit. The compressed KV latent is shared by all heads, so splitting heads across GPUs duplicates the latent
+projections and the latent cache on every shard. vLLM's write-up of its DeepSeek deployment makes this point directly.
+
+So Wide-EP runs the two halves differently:
+
+| Part of the layer | Parallelism | Each GPU holds |
+|---|---|---|
+| Attention (MLA) | **data parallel** | a full copy of the attention weights, and its own requests' KV cache |
+| Routed experts | **expert parallel** across all $G$ GPUs | $E/G$ experts (plus any redundant copies) |
+| Between them | **all-to-all** | sends each token to its 8 experts' GPUs (*dispatch*), then gathers the results back (*combine*) |
+
+Every MoE layer costs two all-to-alls: dispatch and combine. Across 58 MoE layers, that is **116 all-to-alls per decode step**, which
+is why the communication kernels matter as much as the GEMMs.
+
+### DeepEP and dual-batch overlap
+
+**DeepEP**, DeepSeek's open-source all-to-all library, which vLLM integrates, has two modes for the two phases:
+
+- **High-throughput** kernels for prefill, where batches are large. They use NVLink within a node and RDMA between nodes, and
+  aggregate traffic to use the links fully.
+- **Low-latency** kernels for decode, where batches are small and every microsecond is on the critical path. They use pure RDMA, with
+  small messages and minimal synchronization.
+
+**Dual-batch overlap (DBO)** hides the remaining communication behind compute. The step's batch is split into two micro-batches. While
+micro-batch A waits on its dispatch or combine, micro-batch B runs its attention or expert GEMMs, and then they swap. In vLLM it is
+`--enable-dbo`, with a token threshold below which it is skipped, because splitting a tiny batch costs more than it hides.
+
+vLLM reports **2.2k output tokens per second per H200** on a multi-node CoreWeave H200 cluster with InfiniBand, up from about 1.5k
+in its earlier benchmarks. It credits the gain to kernel work (fused SiLU-multiply-quantize, CUTLASS QKV kernels) and to DBO.
+
+## The whole cluster waits for the busiest GPU
+
+All-to-all is a barrier. The combine for layer $\ell$ can't finish until every GPU's experts have finished. If GPU 7 holds the three
+most popular experts, every other GPU idles until it is done. The step time of the MoE layer is set by the **most loaded GPU**, and
+efficiency is
+
+$$
+\text{MoE efficiency} \;=\; \frac{\text{average GPU load}}{\text{maximum GPU load}}
+$$
+
+Routers are trained with balancing losses or bias terms (DeepSeek-V3 uses an auxiliary-loss-free bias), but real traffic is still
+skewed. Some experts are popular for code, others for a particular language, and the mix shifts with the workload.
+
+<Figure label="fig. 14.7" caption="One decode step of one MoE layer: 256 experts, top-8, expert popularity drawn from a lognormal. Bars are each GPU's token load relative to the average. Toggle EPLB to add one redundant expert per GPU and repack.">
+  <ExpertBalance client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. At skew σ = 0.6, go from **8** to **64** GPUs with EPLB off. The busiest GPU goes from about 1.16× to about 1.67× the average.
+     With 64 GPUs each holds only 4 experts, so one popular expert dominates its GPU's load. Fewer experts per GPU means less averaging.
+  2. Turn **EPLB on** at 64 GPUs. Hot experts get a second copy, replicas are repacked, and the imbalance drops to about 1.06×.
+  3. Set σ = 0 (perfectly uniform routing) and drop the batch to 16. Even now the busiest GPU is 1.1–1.2× the average, because each
+     step's tokens pick experts at random. A larger batch averages that out.
+  4. Watch the right-hand tile as you move the batch: tokens per expert grows with $G \times B$, the whole point of going wide.
+</Callout>
+
+<Callout type="insight">
+  Wide EP and load imbalance come together. The wider you spread experts, the more tokens each one sees, which is good for its GEMM, and
+  the fewer experts each GPU holds, which is bad for balance. Going wide only pays if you also balance.
+</Callout>
+
+## EPLB: redundant experts, repacked
+
+The standard fix, from DeepSeek and adopted in vLLM as **expert-parallel load balancing (EPLB)**, has two parts:
+
+1. **Replicate hot experts.** Reserve some extra expert slots, for example one per GPU. Fill them with copies of the experts that have
+   the highest load per copy, and split each such expert's tokens across its copies.
+2. **Repack.** Assign all experts and copies to GPUs so per-GPU load is even: heaviest first, each onto the least-loaded GPU that has a
+   free slot. The figure does exactly this.
+
+Both steps need load statistics, and popularity drifts, so EPLB runs continuously. vLLM records per-expert token counts in every MoE
+forward pass, aggregates them over a sliding window across all EP ranks, and at a configurable interval computes a new placement and
+**moves the expert weights while serving**, without a restart (`--enable-eplb`, with options for window size, rebalance interval and
+the number of redundant experts). DeepSeek's own deployment, described in its V3 technical report, likewise adds redundant copies of
+high-load experts and updates them periodically from observed load.
+
+Redundant slots cost HBM: each copy is another 44 MB per layer. The greedy algorithm is a heuristic. DeepSeek's **LPLB**, in the reading
+list, is early research that formulates placement as a linear program instead.
+
+## Prefill and decode pull apart
+
+One more consequence: because every MoE layer synchronizes the whole EP group, a GPU running a long, compute-bound prefill delays
+**every** GPU's decode at the next all-to-all, and idle GPUs must run dummy steps to stay in sync. Large MoE deployments therefore split
+prefill and decode onto separate GPU pools ([15.1](/learn/m15/why-disaggregate)), each with its own EP degree and DeepEP mode.
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Sections 2 and 7: vLLM's Wide-EP DeepSeek deployment at 2.2k tok/s/H200, the AMD vLLM MoE playbook, DeepSeek LPLB, Epoch AI on MoE vs dense inference, NVSHMEM and UCCL." />
+  <SourceCard id="FREGLY" note="Distributed networking and multinode chapters: all-to-all, NVLink and RDMA." />
+  <SourceCard id="CUDA100" note="Days 67 and 92: the MoE and communication kernels underneath." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A model has 256 experts with top-8 routing. Each GPU runs 64 decode tokens per step. With EP across 16 GPUs, how many tokens does each expert see per step on average?',
+      options: ['2', '8', '32', '256'],
+      answer: 2,
+      explain: '16 × 64 × 8 / 256 = 32. A single replica on its own would see 64 × 8 / 256 = 2 tokens per expert.',
+    },
+    {
+      q: 'Why does wide EP run attention data-parallel instead of tensor-parallel for MLA models?',
+      options: [
+        'Attention cannot be parallelized',
+        'MLA\'s compressed latent is shared by all heads, so splitting heads duplicates the latent projections and cache on every shard',
+        'Data parallelism uses less communication than expert parallelism',
+        'Tensor parallelism requires FP32',
+      ],
+      answer: 1,
+      explain: 'With DP attention, each GPU keeps its own requests\' latent cache once, and only the MoE layers exchange tokens.',
+    },
+    {
+      q: 'With EPLB off, why does load imbalance get worse as the EP degree grows from 8 to 64 GPUs?',
+      options: [
+        'The network is slower with more GPUs',
+        'Each GPU holds fewer experts, so one popular expert dominates that GPU\'s load with less averaging',
+        'The router changes with more GPUs',
+        'Larger clusters use smaller batches',
+      ],
+      answer: 1,
+      explain: 'At 64 GPUs each holds 4 of 256 experts. A hot expert is a quarter of its GPU\'s work, not 1/32 as it would be on 8 GPUs.',
+    },
+    {
+      q: 'What does dual-batch overlap hide?',
+      options: [
+        'Prefill behind decode',
+        'The all-to-all communication of one micro-batch behind the compute of the other',
+        'Weight loading behind the KV cache',
+        'CPU scheduling behind the GPU',
+      ],
+      answer: 1,
+      explain: 'Splitting the batch in two lets one half compute while the other waits on dispatch or combine.',
+    },
+  ]}
+/>

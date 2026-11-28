@@ -1,0 +1,164 @@
+---
+summary: "Most of this course ran on NVIDIA GPUs, but a growing share of inference doesn't: Google's TPUs, AMD's Instinct GPUs, AWS's Trainium, Microsoft's Maia, and SRAM-based chips from Groq and Cerebras. This chapter compares them using the same three numbers we've used all along: memory bandwidth, memory capacity, and FLOPs per byte. It finds that the HBM chips have converged on almost the same balance, explains why the SRAM chips are a different bet, and lists what actually decides a migration: the software."
+duration: 25 min
+objectives:
+  - Compare accelerators by bandwidth, capacity and ridge point, and turn those into a decode ceiling and a KV budget for a given model
+  - Explain why every current HBM accelerator sits at about 400–630 FLOP/byte, and what that implies for batch size
+  - Explain the SRAM-chip trade-off (very high bandwidth, very low capacity) and the deployments it favours
+  - List the software questions that decide whether a model can actually move to a non-NVIDIA chip
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Every performance argument in this course came down to a few numbers: bytes moved per token, FLOPs per token, and the hardware's
+bandwidth, capacity and peak FLOP/s ([Module 3](/learn/m03/compute-vs-memory-bound)). None of that is specific to NVIDIA. This
+chapter applies the same lens to the other accelerators that now serve a large share of the world's tokens.
+
+## The datasheet, through the roofline
+
+Peak numbers per accelerator, from each vendor's published specifications (dense, without sparsity):
+
+| Accelerator | HBM | Bandwidth | FP8 dense | Ridge (FP8 FLOP/byte) |
+|---|---|---|---|---|
+| NVIDIA H200 | 141 GB | 4.8 TB/s | 1.98 PFLOP/s | **412** |
+| NVIDIA B200 | 180 GB usable (192 raw) | 8 TB/s | 4.5 PFLOP/s | **562** |
+| AMD Instinct MI355X | 288 GB | 8 TB/s | 5.0 PFLOP/s | **629** |
+| Google TPU v7 (Ironwood) | 192 GB | 7.37 TB/s | 4.6 PFLOP/s | **626** |
+| AWS Trainium3 | 144 GB | 4.9 TB/s | 2.5 PFLOP/s | **514** |
+| Microsoft Maia 200 | 216 GB, plus 272 MB on-chip SRAM | 7 TB/s | (FP8 and FP4 tensor units) | — |
+
+The ridge point is peak FLOP/s divided by bandwidth: the arithmetic intensity at which a kernel stops being memory-bound
+([3.3](/learn/m03/roofline)). Look at that column. Five different companies, with different architectures and design teams, ended up
+within a factor of 1.5 of each other, at **roughly 400–630 FLOP per byte**.
+
+<Callout type="insight">
+  The HBM accelerators have converged. They all need decode batches of a few hundred tokens per step to keep their compute busy
+  ([3.4](/learn/m03/prefill-vs-decode)), and they are all limited by bandwidth below that. So the serving techniques in this course
+  carry over almost unchanged: continuous batching, paged KV, quantization, speculative decoding, disaggregation. What differs is how
+  much of each resource you get per dollar.
+</Callout>
+
+## Turning specs into serving numbers
+
+Take Llama 3.1 70B in FP8: 70 GB of weights and 320 KiB of KV per token ([9.1](/learn/m09/kv-cache-size)). Two derived numbers matter
+for decode:
+
+- **Single-stream ceiling.** At batch 1, every step reads all the weights, so tokens/s ≤ bandwidth ÷ 70 GB.
+- **KV budget.** Memory left after the weights (minus about 8 GB of overhead) ÷ KV per user gives the number of concurrent users at a
+  given context length.
+
+| Accelerator | Batch-1 ceiling | Memory after weights | Users at 8K context |
+|---|---|---|---|
+| H200 | 69 tok/s | 71 GB | ~23 |
+| B200 | 114 tok/s | 110 GB | ~38 |
+| MI355X | 114 tok/s | 218 GB | **~78** |
+| TPU v7 | 105 tok/s | 122 GB | ~42 |
+| Trainium3 | 70 tok/s | 74 GB | ~25 |
+
+Bandwidth sets per-user speed, and capacity sets how many users share it. The MI355X and the B200 have the same bandwidth, but the
+MI355X's extra 108 GB of HBM means about twice the concurrent users at 8K for a 70B model, which is exactly the capacity equation of
+9.1. Real throughput depends on kernels, interconnect and software, but these two numbers bound what any software can achieve.
+
+## A different bet: SRAM
+
+Two companies chose a different point in the design space: keep the weights in **on-chip SRAM** instead of HBM.
+
+- **Groq's LPU** puts 230 MB of SRAM on each chip, with no HBM at all.
+- **Cerebras' WSE-3** is a whole wafer acting as one chip, with 44 GB of SRAM and about 21 PB/s of internal bandwidth. That is more than
+  4,000× an H200's HBM bandwidth.
+
+SRAM is far faster per byte than HBM and far denser in bandwidth, but much less dense in capacity ([2.6](/learn/m02/memory-wall-hbm),
+and Vik's SRAM article in the reading list). The arithmetic follows directly:
+
+- **The model has to be spread across many chips.** 70 GB of FP8 weights needs about 300 Groq chips, or two Cerebras wafers.
+- **Per-user decode is extremely fast,** because every chip's slice of the weights is read from SRAM in parallel. That is the market
+  these systems target: interactive and agentic workloads where tokens per second per user matter more than tokens per dollar.
+- **The KV cache has nowhere cheap to live.** With little memory per chip, long contexts and large batches compete with the weights for
+  space, so the capacity equation is harsher than on HBM chips.
+
+Microsoft's Maia 200 sits in between: HBM for capacity, plus a large 272 MB SRAM for data that is reused often. NVIDIA's
+Rubin CPX, aimed at long-context prefill, goes the other way: high FP4 compute paired with cheaper GDDR7 memory instead of HBM.
+Prefill is compute-bound, so it needs FLOPs more than bandwidth. Both are signs that chips are starting to specialize by phase, the way
+serving systems did in [15.1](/learn/m15/why-disaggregate).
+
+## What actually decides a move: software
+
+The datasheet is the easy half. The questions that decide whether you can move a model off NVIDIA are all about software:
+
+| Question | Why it matters | Where to look |
+|---|---|---|
+| Does your engine run on it? | vLLM supports ROCm (AMD) and has TPU and Gaudi backends. SGLang supports ROCm. TPUs also run JAX-native servers. Trainium uses AWS's Neuron SDK. | The engine's hardware plugins and recipes |
+| Do the critical kernels exist? | Paged attention, MLA, MoE all-to-all, FP8/FP4 GEMMs. A missing kernel falls back to something slow. | Engine release notes. AMD's MoE playbook in the reading list is a good example of what to check. |
+| Which number formats run natively? | FP8 is everywhere. MXFP4 and NVFP4 support differs by chip ([12.7](/learn/m12/microscaling-mxfp8-nvfp4)). | Vendor ISA docs |
+| How do you profile it? | Module 7's tools are NVIDIA's. ROCm has `rocprof` and Omniperf. TPUs have the XLA profiler. | Before you commit, not after |
+| How does it scale out? | NVLink vs Infinity Fabric vs ICI vs NeuronLink: all-to-all and tensor-parallel performance ([14.6](/learn/m14/interconnects)) | Published multi-node benchmarks, such as Moreh's DeepSeek-R1 on MI300X in the reading list |
+
+<Callout type="warning" title="Benchmark what you'll run">
+  Vendor benchmarks pick the model, batch, sequence length and precision that suit the chip. Use the method of
+  [13.5](/learn/m13/benchmark-pitfalls): your model, your traffic shape, your latency SLO, and cost per million tokens at that SLO
+  ([16.1](/learn/m16/cost-per-million-tokens)). A chip with 20% less peak bandwidth and 40% lower price can win, and so can the reverse.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Redo the serving table for Llama 3.1 405B in FP8 (405 GB). How many of each accelerator does it take just to hold the weights,
+     and what happens to the batch-1 ceiling when the weights are split across 8 chips with tensor parallelism?
+  2. For DeepSeek-V3 with MLA (about 69 KiB of KV per token), compute the 8K-context user count on one MI355X and one B200, ignoring
+     whether the weights fit. Why does MLA shrink the gap between them?
+  3. Using public cloud prices for two of these accelerators, compute the cost per million output tokens at the batch-1 ceiling and at a
+     batch of 64. Which one wins at each point?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 9: Maia 200, the NVIDIA Rubin platform, SRAM for inference, the Google TPU deep dive, TinyTPU; and Section 7: Moreh on heterogeneous and AMD deployments." />
+  <SourceCard id="ICP" note="Treats hardware as one more resource the control plane allocates." />
+  <SourceCard id="FREGLY" note="GPU architecture chapters, for comparing the NVIDIA side in depth." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'An accelerator has 8 TB/s of HBM bandwidth and 5 PFLOP/s of dense FP8 compute. What is its ridge point?',
+      options: ['about 62 FLOP/byte', 'about 625 FLOP/byte', 'about 6,250 FLOP/byte', 'about 1.6 FLOP/byte'],
+      answer: 1,
+      explain: '5e15 / 8e12 = 625. Kernels below that arithmetic intensity are memory-bound on this chip.',
+    },
+    {
+      q: 'Two accelerators have the same 8 TB/s bandwidth, but one has 288 GB of HBM and the other 180 GB. For a 70B FP8 model at 8K context, what differs most?',
+      options: [
+        'The batch-1 decode speed',
+        'How many users fit at once, because the larger one has much more memory left for KV cache after the weights',
+        'The ridge point',
+        'Nothing',
+      ],
+      answer: 1,
+      explain: 'Bandwidth sets the per-user ceiling, which is the same for both. Capacity after weights sets concurrency, which is about 78 users vs 38.',
+    },
+    {
+      q: 'Why do SRAM-based chips such as Groq\'s LPU need hundreds of chips to serve a 70B model?',
+      options: [
+        'SRAM is slower than HBM',
+        'Each chip holds only a few hundred MB, so the weights must be spread across many chips',
+        'They only support FP32',
+        'They have no compute units',
+      ],
+      answer: 1,
+      explain: '70 GB ÷ 230 MB ≈ 300 chips. The payoff is that every slice is read from SRAM in parallel, which gives very fast per-user decode.',
+    },
+    {
+      q: 'Which is usually the deciding factor in moving an inference workload off NVIDIA?',
+      options: [
+        'Peak FLOP/s',
+        'Software: engine support, critical kernels, native number formats, profilers and scale-out performance',
+        'The chip\'s process node',
+        'The number of SMs',
+      ],
+      answer: 1,
+      explain: 'The HBM chips are close on paper. A missing paged-attention or MoE kernel can cost more than any datasheet difference.',
+    },
+  ]}
+/>
