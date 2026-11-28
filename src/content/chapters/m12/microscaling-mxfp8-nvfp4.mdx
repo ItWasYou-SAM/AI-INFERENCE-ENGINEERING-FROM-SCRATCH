@@ -1,0 +1,222 @@
+---
+summary: "FP4 has eight magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4 and 6. With one scale for a whole tensor, a single outlier stretches that grid so far that most values round to zero. Microscaling formats give every block of 16 or 32 values its own scale, and Blackwell's tensor cores apply those scales inside the matrix multiply. This chapter builds MXFP8, MXFP4 and NVFP4 bit by bit, measures what each one costs in error and bits, and explains why NVFP4's smaller blocks and finer scales are worth a quarter of a bit."
+duration: 30 min
+objectives:
+  - Describe the MX and NVFP4 formats exactly (element type, block size, scale type) and compute their bits per value
+  - Explain why block scaling matters little at 8 bits and a great deal at 4 bits
+  - Explain the clipping caused by power-of-two (E8M0) scales and how NVFP4's E4M3 scales avoid it
+  - Explain why scale blocks run along the reduction dimension, and what that lets the tensor cores do
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import MicroscalingViz from '../../../components/viz/MicroscalingViz.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[12.1](/learn/m12/number-formats) went from FP32 down to INT4, and [12.2](/learn/m12/weight-only-vs-wa) showed that every
+quantization scheme has two parts: the **element format** (how each value is stored) and the **scale** (what the stored values are
+multiplied by). Most of this module so far picked one scale per tensor or per channel. This chapter is about the formats that pick a
+scale for every **small block** of values, and about why hardware now supports them directly.
+
+## Eight magnitudes
+
+FP4 in E2M1 layout has 1 sign bit, 2 exponent bits and 1 mantissa bit. Counting every bit pattern gives its whole positive range:
+
+$$
+\{\,0,\; 0.5,\; 1,\; 1.5,\; 2,\; 3,\; 4,\; 6\,\}
+$$
+
+That is eight magnitudes spread over about 3.6 binades, from 0.5 to 6. Quantizing a tensor $x$ means choosing a scale $s$, storing
+$\text{round}(x/s)$ to one of those values, and multiplying back by $s$ when computing. With **one scale per tensor**, $s$ must make the
+largest value fit, $s = \max|x| / 6$. If that maximum is an outlier 20× larger than a typical value, then a typical value divided by
+$s$ is about 0.3, which rounds to 0 or 0.5. Most of the tensor becomes zeros.
+
+LLM activations have exactly this shape: a handful of channels carry values 10–100× larger than the rest (the outlier channels that
+motivated SmoothQuant and LLM.int8). That is why per-tensor 4-bit activations don't work.
+
+## Give each block its own scale
+
+The fix is to give each block of $B$ consecutive values its own scale. An outlier then only stretches the grid for its own block.
+Two families of formats standardize this:
+
+| Format | Element | Block | Scale | Bits per value |
+|---|---|---|---|---|
+| **MXFP8** (OCP) | FP8 (E4M3 or E5M2) | 32 | E8M0: a power of two | 8 + 8/32 = **8.25** |
+| **MXFP6** (OCP) | FP6 (E3M2 or E2M3) | 32 | E8M0 | 6.25 |
+| **MXFP4** (OCP) | FP4 (E2M1) | 32 | E8M0 | 4 + 8/32 = **4.25** |
+| **NVFP4** (NVIDIA) | FP4 (E2M1) | 16 | FP8 E4M3, plus one FP32 scale per tensor | 4 + 8/16 = **4.5** |
+
+The MX formats come from the Open Compute Project's Microscaling specification, which AMD, Arm, Intel, Meta, Microsoft, NVIDIA and
+Qualcomm agreed on. NVFP4 is NVIDIA's variant with two differences: half the block size, and a scale that is itself a small float
+instead of a pure power of two.
+
+<Figure label="fig. 12.7" caption="64 values with one outlier, quantized to FP4 with one scale, MXFP4 (two blocks of 32) and NVFP4 (four blocks of 16). Red dots rounded to zero, amber dots were clipped.">
+  <MicroscalingViz client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. With **one scale** and the outlier at 20×, more than half of the ordinary values round to zero. Drag the outlier to 60× and
+     almost all of them do.
+  2. Switch to **MXFP4**. The outlier's block still suffers, but the other block of 32 keeps its values. At 20×, 22 values go to
+     zero instead of 34.
+  3. Look at the outlier itself under MXFP4: 20 becomes 16, and at 60× it becomes 48. That is clipping, explained below.
+  4. Switch to **NVFP4**. Blocks of 16 confine the damage to 16 values, the outlier is represented exactly, and only 10 values go
+     to zero.
+</Callout>
+
+## The power-of-two scale and its clipping
+
+An E8M0 scale is just an exponent, $2^e$. The OCP specification sets it from the exponent of the block's largest value:
+
+$$
+e = \lfloor \log_2 \max_{\text{block}} |x| \rfloor - e_{\max,\text{elem}}
+$$
+
+where $e_{\max,\text{elem}} = 2$ for E2M1, whose largest value is $6 = 1.5 \times 2^2$. After dividing by $2^e$, the block's maximum lands
+somewhere in $[4, 8)$, but E2M1 stops at 6. Any block whose maximum lands in $(6, 8)$ has that maximum **clipped to 6**. On the lab's
+activation tensor this happens in 42% of blocks.
+
+The same thing happens to MXFP8, where E4M3 saturates at 448 and the rule puts block maxima in $[256, 512)$. Some libraries offer a
+round-up alternative that picks the next power of two above $\max / 6$, so nothing clips, at the cost of leaving the top of the grid
+partly unused. The lab measures both.
+
+NVFP4 sidesteps the problem. Its block scale is an E4M3 number, so it can be almost exactly $\max_{\text{block}} / 6$. Each block's
+largest value maps to 6, up to the scale's own rounding. E4M3 only reaches 448, though, which isn't enough range to hold every
+block's scale for a large tensor. So NVFP4 adds one FP32 scale per tensor that brings the block scales into E4M3's range:
+
+$$
+x \;\approx\; \underbrace{s_{\text{tensor}}}_{\text{FP32}} \cdot \underbrace{s_{\text{block}}}_{\text{E4M3, per 16}} \cdot \underbrace{q}_{\text{E2M1}}
+$$
+
+## Lab: measure it 🟢
+
+`labs/m12/12.7/microscaling.py` emulates each format bit-exactly in NumPy: the E2M1 and E4M3 value grids, the scale rules, rounding
+and saturation. It measures each format's error on two 512 × 1024 tensors. One is weight-like (Gaussian). The other is activation-like:
+heavy-tailed, with four outlier channels at 50×.
+
+```bash
+pip install numpy
+python labs/m12/12.7/microscaling.py
+```
+
+```text title="output (SQNR: signal-to-quantization-noise ratio, higher is better)"
+format                     bits/value  weights SQNR  activations SQNR
+INT8, per tensor                 8.00        39.4 dB            12.8 dB
+FP8 E4M3, per tensor             8.00        31.6 dB            31.7 dB
+MXFP8, floor scale               8.25        30.7 dB            27.4 dB
+MXFP8, ceil scale                8.25        31.5 dB            31.0 dB
+FP4 E2M1, per tensor             4.00        17.7 dB             8.9 dB
+MXFP4, floor scale               4.25        18.9 dB            16.6 dB
+MXFP4, ceil scale                4.25        18.5 dB            17.8 dB
+NVFP4 (E2M1, E4M3 / 16)          4.50        20.4 dB            24.9 dB
+
+MXFP4: 42% of blocks have their max scaled into (6, 8) and clipped to 6
+```
+
+Reading the table from the top:
+
+- **INT8 collapses on the outlier channels** (12.8 dB). Its 255 evenly spaced levels are all stretched to cover the outliers. This
+  is the classic reason LLM.int8 handles outlier channels separately.
+- **At 8 bits, block scaling buys almost no accuracy.** FP8's own exponent already spans about 18 binades, which is enough for one
+  scale per tensor. With the floor rule, MXFP8 is slightly *worse*, because of the clipping above. The case for MXFP8 is a systems
+  one: per-tensor scaling needs the whole tensor's maximum before it can quantize any value, which costs an extra pass or a stale
+  estimate. A block scale needs only its 32 values, so a kernel can quantize on the fly.
+- **At 4 bits, block scaling is what makes it work.** Per-tensor FP4 activations are useless at 8.9 dB. MXFP4 nearly doubles that.
+  NVFP4 gets another **7 dB, about 5× less noise power**, for a quarter of a bit more per value. Smaller blocks catch outliers more
+  narrowly, and E4M3 scales waste none of the grid.
+
+<Callout type="warning" title="What SQNR hides">
+  SQNR weights errors by energy. On the activation tensor most of the energy is in the four outlier channels, so SQNR mostly measures
+  how well the outliers survive. The figure above reports error on the ordinary values separately for this reason. To judge a format
+  for a real model, measure the model: perplexity, or task accuracy, as in [12.6](/learn/m12/quantization-shootout).
+</Callout>
+
+## Why the blocks run along K
+
+Look at where a GEMM uses the scales. One output element is a dot product along the reduction dimension $K$. If the scale blocks of A
+and B both run along $K$, then for each block of 16 or 32 the scales factor out of the partial sum:
+
+$$
+\sum_{k \in \text{block}} a_k b_k \;=\; s^{A} s^{B} \sum_{k \in \text{block}} q^{A}_k\, q^{B}_k
+$$
+
+The inner sum is a pure FP4×FP4 (or FP8×FP8) dot product, which is cheap in silicon. The tensor core multiplies it by two scales and
+adds it to an FP32 accumulator. Blackwell's tensor cores do exactly this: block-scaled MMA instructions take the FP4 or FP8 tiles
+plus their scale factors, and apply the scales inside the instruction ([6.9](/learn/m06/hopper-blackwell)). A kernel never dequantizes
+to BF16, and FP4 math runs at twice Blackwell's FP8 rate, which is itself twice BF16.
+
+That is also why a weight is scaled per block of its **input** dimension, and an activation per block of its hidden dimension. Both
+are $K$ in the GEMM that consumes them.
+
+## Where these formats show up
+
+- **Weights and activations for serving.** NVFP4 checkpoints and MXFP4 models (OpenAI's gpt-oss ships its MoE weights in MXFP4) run
+  natively on Blackwell. On Hopper, which has FP8 but no FP4 tensor cores, engines dequantize FP4 weights inside the kernel, the way
+  the W4A16 kernel of [12.4](/learn/m12/w4a16-kernel) does.
+- **The KV cache.** NVIDIA's NVFP4 KV cache roughly halves KV memory relative to FP8 for long context and large batches
+  ([9.6](/learn/m09/kv-cache-quantization)). Attention is where block scaling needs the most care: MatX's write-up in the reading
+  list shows that if a block's scale is computed across positions on both sides of the causal mask, a token's quantization can depend
+  on future tokens.
+- **Training.** DeepSeek-V3 trained in FP8 with fine-grained scaling (1×128 tiles for activations, 128×128 blocks for weights)
+  before MX hardware support existed. Block scaling is how low-precision training stays stable.
+
+<Callout type="note" title="Exercises">
+  1. Add an **MXINT8** row: INT8 elements with an E8M0 scale per 32. How close does it get to FP8 on the activation tensor, and why?
+  2. Change NVFP4's block size to 32 while keeping its E4M3 scales. How much of NVFP4's advantage over MXFP4 comes from the smaller
+     block, and how much from the finer scale?
+  3. Quantize only the weights to NVFP4, keeping activations in BF16 (W4A16), and compare the error of $XW$ with full NVFP4 (W4A4).
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 4: the survey of quantization formats, the torchao MX kernels, the NVFP4 KV-cache post, Gemlite, MatX on block-quantized attention, and INT vs FP." />
+  <SourceCard id="FREGLY" note="Low-precision arithmetic on Hopper and Blackwell tensor cores." />
+  <SourceCard id="CUDA100" note="Days 29, 51 and 53: quantized kernels, for the dequantize-in-the-kernel path." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'How many bits per value does NVFP4 use, counting its block scales?',
+      options: ['4', '4.25', '4.5', '8'],
+      answer: 2,
+      explain: '4-bit elements plus one 8-bit E4M3 scale per 16 values: 4 + 8/16 = 4.5. The per-tensor FP32 scale is negligible.',
+    },
+    {
+      q: 'Why does block scaling help much more at 4 bits than at 8 bits?',
+      options: [
+        '4-bit hardware is faster',
+        'E2M1 has only eight magnitudes over about 3.6 binades, so one scale cannot cover an outlier and small values at once. FP8 spans about 18 binades',
+        'Block scaling only works for integers',
+        '8-bit formats have no exponent',
+      ],
+      answer: 1,
+      explain: 'FP8\'s own exponent absorbs most of the dynamic range. FP4\'s cannot, so the scale has to adapt locally.',
+    },
+    {
+      q: 'Under MXFP4\'s power-of-two scale rule, a block whose maximum is 7 × 2^e after scaling…',
+      options: [
+        'is stored exactly',
+        'has its maximum clipped to 6, because the rule puts the maximum in [4, 8) and E2M1 tops out at 6',
+        'is rounded to zero',
+        'gets a second scale',
+      ],
+      answer: 1,
+      explain: 'floor(log2(max)) − 2 leaves the scaled maximum anywhere in [4, 8). NVFP4\'s E4M3 scale can be max/6, which avoids this.',
+    },
+    {
+      q: 'Why do the scale blocks run along the GEMM\'s reduction dimension K?',
+      options: [
+        'Because memory is contiguous along K',
+        'So each block\'s partial dot product can be computed in low precision and multiplied by one scale for A and one for B inside the tensor core',
+        'Because K is always a multiple of 32',
+        'So that rows of the output have the same scale',
+      ],
+      answer: 1,
+      explain: 'Σ a_k b_k over a block = s_A s_B Σ q_A q_B. The scales factor out only if they are constant over the block being summed.',
+    },
+  ]}
+/>

@@ -281,7 +281,7 @@ export const levels: Level[] = [
           c('12.4', 'w4a16-kernel', 'A W4A16 matmul kernel', { lab: 'gpu-required' }),
           c('12.5', 'fp8-serving', 'Serving in FP8', { lab: 'gpu-required' }),
           c('12.6', 'quantization-shootout', 'Lab: FP16 vs FP8 vs INT4 throughput and quality', { lab: 'gpu-required' }),
-          c('12.7', 'microscaling-mxfp8-nvfp4', 'Microscaling: MXFP8 and NVFP4', { interactive: true }),
+          c('12.7', 'microscaling-mxfp8-nvfp4', 'Microscaling: MXFP8 and NVFP4', { interactive: true, lab: 'cpu' }),
         ],
       },
       {
