@@ -190,7 +190,7 @@ export const levels: Level[] = [
         title: 'Transformer kernels and compilers',
         tagline: 'The kernels an LLM actually runs, plus Triton and torch.compile.',
         sources: [
-          { id: 'CUDA100', note: 'Days 14, 20, 26–28, 31, 34, 38–41, 77' },
+          { id: 'CUDA100', note: 'Days 6, 14, 20, 26–28, 31, 33, 34, 40, 41, 77, 86' },
           { id: 'FREGLY', note: 'torch.compile / Triton chapter' },
         ],
         chapters: [

@@ -1,0 +1,188 @@
+---
+summary: "Attention is the one part of a transformer whose cost grows with the square of the sequence. This chapter builds it the standard way, two batched GEMMs around a causal softmax, and measures where the time and memory go as the sequence grows: the softmax costs a third of the time, and the score matrix stops fitting at 16K tokens. Then a decode-attention kernel that reads the KV cache at 95% of the DRAM bandwidth, which is all a decode step can ask for."
+duration: 35 min
+objectives:
+  - Lay out multi-head attention as batched GEMMs over heads, and write the causal softmax kernel between them
+  - Measure how time and memory grow with sequence length, and explain why the softmax costs as much as a GEMM
+  - Write a decode-attention kernel that reads each cached key and value once, and measure it against the bandwidth
+  - Say what limits each kernel, as the setup for FlashAttention (8.5) and split-KV (9.5)
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+For each head, attention computes ([1.3](/learn/m01/attention-step-by-step))
+
+$$
+O = \operatorname{softmax}\!\Big(\frac{QK^\top}{\sqrt{d}} + \text{mask}\Big)\, V
+$$
+
+with $Q, K, V$ of shape $T \times d$ for a sequence of $T$ tokens and head dimension $d = 128$. Heads are independent, so there are 32
+copies of the problem side by side. This chapter's shape is Llama-2-7B's: 32 heads × 128, FP16, one sequence.
+
+## Prefill: three steps, one of them $T \times T$
+
+The standard implementation, the one a framework runs without a fused kernel, is three steps per layer:
+
+1. **Scores.** $S = QK^\top / \sqrt{d}$ for every head: one **strided batched GEMM**, `cublasGemmStridedBatchedEx`, with a batch of 32
+   heads, each head's matrices a fixed stride apart. $S$ is $32 \times T \times T$.
+2. **Causal softmax.** Row $i$ keeps keys $0..i$ and zeroes the rest. One block per row, the reduction pattern of
+   [5.7](/learn/m05/softmax-kernels): a block-wide max, a block-wide sum of exponentials, then write the probabilities in place.
+3. **Output.** $O = PV$: another batched GEMM.
+
+```cpp
+// labs/m08/8.4/attention.cu
+__global__ void causal_softmax(__half* S, int T) {
+    size_t r = blockIdx.x;                       // head * T + i
+    int i = r % T;
+    __half* row = S + r * T;
+    float m = -FLT_MAX;
+    for (int j = threadIdx.x; j <= i; j += THREADS) m = fmaxf(m, __half2float(row[j]));
+    m = block_reduce<true>(m);
+    float s = 0.0f;
+    for (int j = threadIdx.x; j <= i; j += THREADS) s += __expf(__half2float(row[j]) - m);
+    float inv = 1.0f / block_reduce<false>(s);
+    for (int j = threadIdx.x; j < T; j += THREADS)
+        row[j] = j <= i ? __float2half(__expf(__half2float(row[j]) - m) * inv) : __float2half(0.0f);
+}
+```
+
+The masking is in the softmax, not in the GEMM: the scores GEMM computes all $T^2$ entries, including the half the mask throws away.
+
+```text title="output (RTX 3050 6GB Laptop, cuBLAS 13.10)"
+Prefill: standard causal attention, 32 heads x head_dim 128, FP16 (one sequence)
+       T  scores MB    QK^T us softmax us      PV us   total us softmax %
+     512         17        171        314        184        669       47%
+  (T = 1024, head 0, rows 0, 1, 100, 1023: max |O - reference| = 4.4e-04)
+    1024         67        666        789        581       2036       39%
+    2048        268       2633       2571       2107       7312       35%
+    4096       1074      10560      10356       8174      29090       36%
+    8192       4295      55791      44280      30914     130985       34%
+   16384      17180   does not fit: the scores alone need 17.2 GB, 6.0 GB is free
+```
+
+- **Time grows about 4× per doubling of T** (3.6× to 4.5× here). Every column does: the work is $O(T^2)$.
+- **The softmax costs as much as a GEMM.** It does almost no math, but it reads $S$ three times (for the max, for the sum, and to
+  write $P$) and writes $P$ once: at $T = 4096$, four passes over a gigabyte. It is a memory-bound kernel between two compute-bound ones,
+  and it takes a third or more of the time at every length.
+- **Memory grows 4× per doubling too.** At $T = 8192$ the FP16 scores take 4.3 GB of a 6 GB GPU, for one layer of one sequence. At 16K they
+  would take 17 GB. The model's weights and KV cache would also need to fit. This, more than speed, is what made long contexts impossible
+  with standard attention.
+
+<Callout type="insight" title="The score matrix is the problem">
+  Every pain in the table comes from materializing $S$: writing it, reading it back for the softmax, writing $P$, reading $P$ for the second
+  GEMM, and holding all of it in memory. Nothing downstream needs $S$; only $O$ is used. A kernel that computes $O$ without ever storing $S$
+  removes the softmax's memory traffic and the $T^2$ memory at once. That kernel is FlashAttention ([8.5](/learn/m08/flashattention)).
+</Callout>
+
+## Decode: one query against the cache
+
+In decode, each sequence brings one new token. Its query, one row per head, attends to every cached key and value: $L$ tokens of
+context ([1.5](/learn/m01/why-kv-cache)). The scores are a vector, not a matrix, so there is nothing quadratic left. What is left is
+reading the cache: $2 \times 32 \times L \times 128$ FP16 values, and almost no arithmetic per byte. The kernel should do nothing but read
+$K$ and $V$ once, at the bandwidth.
+
+One block per head, 8 warps. Lane $l$ of every warp owns dimensions $4l..4l+3$ of the 128, so a warp reads one key row, 256 bytes, as one
+coalesced request:
+
+```cpp
+// scores: warp w takes keys w, w + 8, w + 16, ...
+for (int j = warp; j < L; j += NW) {
+    float2 kk = reinterpret_cast<const float2*>(Kh + (size_t)j * HD)[lane];      // 4 halves of key j
+    float d = warp_sum(/* q . k over this lane's 4 dims */);
+    if (lane == 0) sc[j] = d * scale;                                            // L scores in shared memory
+}
+// softmax over sc[] (block max, block sum), then the output:
+for (int j = warp; j < L; j += NW) {                 // the same split over keys, reading V
+    float p = sc[j];
+    /* acc[0..3] += p * V[j][4 lane .. 4 lane + 3] */
+}
+// the 8 warps' partial outputs are added in shared memory, divided by the sum, written out
+```
+
+```text title="output (RTX 3050 6GB Laptop)"
+Decode: 1 query per head against a KV cache of L tokens (32 heads x 128, FP16)
+       L      KV MB   us/call      GB/s  of peak  max error
+     512        8.4      77.8     107.8      64%    2.3e-05
+    2048       33.6     212.9     157.6      94%    9.5e-06
+    4096       67.1     423.0     158.6      94%    7.5e-06
+    8192      134.2     842.5     159.3      95%    7.1e-06
+  (one block per head: 32 blocks for 20 SMs x up to 6 resident blocks each)
+```
+
+From 2K tokens on, the kernel reads the cache at **94–95% of peak**: decode attention is bound by the size of the KV cache, which is why
+Module 9 is about making the cache smaller. At $L = 512$ the cache is only 8 MB and fixed costs per call show.
+
+<Callout type="warning" title="32 blocks is not many">
+  One block per head works here because 32 heads give 32 blocks, enough to keep 20 SMs reading. With grouped-query attention
+  ([9.2](/learn/m09/mqa-gqa-mla)) a model may have 8 KV heads; with batch 1 that is 8 blocks for 20 SMs, and most of the GPU idles. The fix
+  is to split each head's $L$ keys across several blocks and combine their partial softmaxes, the same rescaling trick as FlashAttention:
+  split-KV, or FlashDecoding ([9.5](/learn/m09/split-kv-flash-decoding)).
+</Callout>
+
+## Lab: standard attention and decode attention 🔴
+
+```bash
+cd labs/m08/8.4 && nvcc -O2 -arch=native -DUSE_CUBLAS attention.cu -o attention -lcublas && ./attention
+```
+
+<Callout type="note" title="Exercises">
+  1. The scores GEMM computes all $T^2$ entries. Launch it per block of rows so it skips keys after each row's block. How much does
+     `QK^T us` drop at $T = 4096$?
+  2. Fuse the softmax's first two passes with the online softmax of [5.7](/learn/m05/softmax-kernels). What happens to `softmax us`?
+  3. Store $S$ in FP32 instead of FP16. Which $T$ stops fitting, and what does the softmax cost now?
+  4. Run the decode kernel with 8 heads and $L = 8192$. What fraction of the bandwidth does it reach?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Day 14 (softmax attention as three kernels), Day 27 (batched matrix multiplication) and Day 34 (multi-head attention)." />
+  <SourceCard id="MOHITH" note="Attention cost in prefill and decode, and the memory the score matrix takes." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'How much memory do FP16 attention scores take for one layer, 32 heads, T = 8192?',
+      options: ['134 MB', '537 MB', '4.3 GB', '17.2 GB'],
+      answer: 2,
+      explain: '32 × 8192 × 8192 × 2 bytes = 4.3 GB. Doubling T quadruples it: 17.2 GB at 16K.',
+    },
+    {
+      q: 'The causal softmax does almost no arithmetic, yet costs as much as a GEMM. Why?',
+      options: [
+        'exp is slow',
+        'It reads and writes the whole T × T score matrix, which is memory-bound work on gigabytes of data',
+        'It uses atomics',
+        'It runs on one SM',
+      ],
+      answer: 1,
+      explain: 'At T = 4096 the scores are 1.07 GB. The softmax reads them and writes the probabilities; the GEMMs around it are compute-bound.',
+    },
+    {
+      q: 'The decode kernel reached 95% of peak bandwidth. What does that make its limit?',
+      options: [
+        'Tensor-core throughput',
+        'The size of the KV cache it must read: to go faster, read fewer bytes',
+        'Kernel launch overhead',
+        'Shared-memory capacity',
+      ],
+      answer: 1,
+      explain: 'At L = 8192 it reads 134 MB per step. GQA, MLA and KV quantization (Module 9) all make that number smaller.',
+    },
+    {
+      q: 'Why would one block per head be a problem with grouped-query attention at batch 1?',
+      options: [
+        'GQA needs more shared memory',
+        'With 8 KV heads there are only 8 blocks for 20 SMs, so most of the GPU idles',
+        'GQA cannot use FP16',
+        'The softmax is different',
+      ],
+      answer: 1,
+      explain: 'Split each head\'s keys across blocks and merge the partial softmaxes: split-KV, or FlashDecoding (9.5).',
+    },
+  ]}
+/>

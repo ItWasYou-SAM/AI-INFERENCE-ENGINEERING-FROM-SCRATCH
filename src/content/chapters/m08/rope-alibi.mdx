@@ -1,0 +1,209 @@
+---
+summary: "Attention has no idea where tokens are. Position has to be put in somewhere, and modern models do it at the last possible moment: RoPE rotates q and k so that their dot product depends on the distance between them, and ALiBi adds a penalty to the score. This chapter derives both, writes the kernels, and measures the one decision that matters for a RoPE kernel: where cos and sin come from."
+duration: 30 min
+objectives:
+  - Explain why rotating q and k by position-dependent angles makes attention depend only on relative position
+  - Write a RoPE kernel for the half-split (Llama) layout, and say how it differs from the interleaved one
+  - Measure the accuracy of sincosf, __sincosf and a precomputed table at long positions, and pick one
+  - Explain why ALiBi should be computed inside the attention kernel, never stored
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import RopeAlibi from '../../../components/viz/RopeAlibi.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Attention compares every query with every key through a dot product ([1.3](/learn/m01/attention-step-by-step)). Shuffle the tokens and
+each score is unchanged: attention by itself is blind to order. GPT-2 fixed this by adding a learned position vector to each embedding
+at the start. Today's models inject position where it is used, in the scores, in one of two ways.
+
+## RoPE: rotate, so only the distance survives
+
+Split each head's $d$ dimensions into $d/2$ pairs and treat each pair as a point in a plane. **Rotary position embedding** (RoPE)
+rotates pair $i$ of a token at position $m$ by the angle $m\theta_i$, with
+
+$$
+\theta_i = 10000^{-2i/d}, \qquad i = 0, \dots, d/2 - 1 .
+$$
+
+Rotate a query at position $m$ by $m\theta_i$ and a key at position $n$ by $n\theta_i$. A dot product only sees the angle *between* two
+vectors, so for each pair
+
+$$
+\langle R(m\theta_i)\, q,\; R(n\theta_i)\, k \rangle = \langle q,\; R\big((n - m)\theta_i\big)\, k \rangle ,
+$$
+
+which depends on $m - n$ and not on $m$ or $n$ alone. The score between two tokens depends on how far apart they are, which is what
+language needs. Pair 0 has $\theta_0 = 1$ and turns once every 6.3 tokens; pair 63 of a 128-dimensional head turns once every
+54,000 tokens. Fast pairs separate neighbours, slow pairs carry long-range position. Try it:
+
+<Figure label="fig. 8.2" caption="RoPE: drag the query and key positions. The dot product depends only on the distance m − n: shift both and it does not change. Fast pairs oscillate every few tokens, slow ones barely move. ALiBi: each head adds −slope · (i − j) to the score; steep heads look only at recent tokens.">
+  <RopeAlibi client:visible />
+</Figure>
+
+### Two layouts
+
+Which dimensions form a pair is a convention, and getting it wrong breaks a model silently:
+
+- **Interleaved** (GPT-J, the original paper): pairs are $(0, 1), (2, 3), \dots$
+- **Half-split** (GPT-NeoX, and Llama as implemented in Hugging Face): pair $i$ is $(i, i + d/2)$.
+
+The kernel below is half-split. One thread rotates one pair of one head of one token:
+
+```cpp
+// labs/m08/8.2/rope.cu
+__half* v = x + th * HD;                          // this head of this token, 128 values
+float a = __half2float(v[pair]), b = __half2float(v[pair + HALF]);
+v[pair]        = __float2half(a * c - b * s);
+v[pair + HALF] = __float2half(a * s + b * c);
+```
+
+RoPE is applied to $q$ and $k$ only, never to $v$, after the QKV projection and before attention. The rotated $k$ is what goes into the KV
+cache, so each cached key is rotated once, at its own position, and never again. [8.8](/learn/m08/fused-qkv-rope-kv) fuses this into the
+cache write.
+
+## Where cos and sin come from
+
+Each thread needs $\cos(m\theta_i)$ and $\sin(m\theta_i)$. Three options:
+
+- **`sincosf`**: compute $m\theta_i$ in FP32, then the accurate library function.
+- **`__sincosf`**: the same angle, then the fast hardware approximation on the special function units.
+- **A table**: $\cos$ and $\sin$ for every (position, pair), computed once on the CPU in double precision and read from memory.
+
+Speed first. The kernel reads and writes $q$ once, so it is memory-bound and all three should be close:
+
+```text title="output (RTX 3050 6GB Laptop)"
+RoPE speed: q is 4096 tokens x 32 heads x 128, FP16 (33.6 MB), positions 0..4095
+  cos/sin       us/call      GB/s  of peak
+  sincosf         463.0     144.9      86%
+  __sincosf       424.5     158.1      94%
+  table           459.4     146.1      87%
+  (the table adds 2.1 MB of reads, mostly from L2: every head of a token shares its row)
+```
+
+They are, within 9%. Now accuracy, rotating one token at increasing positions and comparing with a double-precision rotation:
+
+```text title="output (RTX 3050 6GB Laptop)"
+RoPE accuracy: largest error per position, vs a double-precision rotation (outputs are ~1)
+  position      sincosf    __sincosf        table
+       100       0.0005       0.0005       0.0005
+      1000       0.0005       0.0005       0.0005
+      4000       0.0005       0.0008       0.0005
+     16000       0.0006       0.0027       0.0005
+     32000       0.0011       0.0052       0.0005
+     64000       0.0021       0.0109       0.0005
+    128000       0.0038       0.0210       0.0005
+  (FP16 output alone rounds to ~0.0005-0.001 for values near 1)
+```
+
+Two different errors grow with position:
+
+- **The angle itself.** At position 128,000, $m\theta_0 = 128{,}000$ radians. FP32 numbers that large are 0.0078 apart, so the angle can be off by
+  up to 0.004 before any sine is taken, and even a perfect `sincosf` of the rounded angle is off by as much. That is the `sincosf` column: exact function, inexact input.
+- **The fast approximation.** `__sincosf` reduces its argument with low precision, and its error grows with the argument. At 128K it is
+  0.021, about 40 times FP16's own rounding: a visible distortion of every long-range score.
+
+The table has neither problem: it computes the angle and its sine in double precision and stores only the result. It costs memory
+(two FP32 values per position per pair: 65.5 MB for 128K positions × 64 pairs) and the 9% here.
+
+<Callout type="warning" title="Fast math is a long-context bug">
+  `-use_fast_math` turns every `sincosf` into `__sincosf`. At 4K positions you will not see the difference; at 128K the scores are
+  wrong in the third decimal. Serving engines precompute a cos/sin cache in FP32 (vLLM's rotary embedding does), and the models'
+  reference code computes $m\theta_i$ in FP32 for the same reason this lab measures: the angle is the fragile part.
+</Callout>
+
+## ALiBi: a penalty on the score
+
+**Attention with linear biases** (ALiBi, used by BLOOM and MPT) skips rotation. Head $h$ adds a fixed, unlearned penalty to the score of
+query $i$ for key $j$:
+
+$$
+s_{ij} \leftarrow s_{ij} - m_h\,(i - j), \qquad m_h = 2^{-8(h+1)/H} .
+$$
+
+Steep heads ($h = 0$) see only recent tokens; shallow heads see far back. The appeal was extrapolation: a model trained on 2K tokens degrades
+gracefully beyond it.
+
+The kernel question is where the bias lives. A framework can **materialize** it as a tensor the size of the scores, $H \times T \times T$,
+and add it, or the attention kernel can **compute** it from $(h, i, j)$ while it holds the score:
+
+```text title="output (RTX 3050 6GB Laptop)"
+ALiBi on 32 heads x 2048 x 2048 FP16 scores (268 MB)
+                               us      GB/s   extra memory
+  bias from a tensor         5024     160.3         268 MB
+  bias computed inline       3585     149.8           0 MB
+  inline is 1.40x faster; max difference 0e+00
+```
+
+The stored bias is another 268 MB to allocate and another 268 MB to read: three passes instead of two, hence 1.4× (1.5× ideally). Inside a
+FlashAttention kernel ([8.5](/learn/m08/flashattention)), where the scores never reach memory at all, the inline bias costs one multiply-add
+per score and a stored one would be most of the traffic. The first version of this lab indexed the inline kernel with 64-bit divisions
+per element and came out only 1.06× faster: computing the bias "for free" requires an index computation that is free too.
+
+## Lab: RoPE and ALiBi 🔴
+
+```bash
+cd labs/m08/8.2 && nvcc -O2 -arch=native rope.cu -o rope && ./rope
+```
+
+<Callout type="note" title="Exercises">
+  1. Build with `-use_fast_math` and rerun. Which column of the accuracy table changes?
+  2. Change the table to FP16. How big is it for 128K positions, and what happens to the accuracy?
+  3. Rewrite the kernel for the interleaved layout. Apply it to a tensor rotated by the half-split kernel and measure the error: that is what
+     loading weights with the wrong convention does.
+  4. Long-context models scale $\theta_i$ (NTK-aware scaling, YaRN) instead of using 10000 as the base. Which column of the table depends on
+     the base, and which does not?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Day 26 (attention with linear biases) and Day 28 (rotary positional embeddings)." />
+  <SourceCard id="MOHITH" note="Where position enters attention in a served model." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does RoPE make the attention score depend only on the distance between tokens?',
+      options: [
+        'It adds the distance to the score',
+        'q is rotated by mθ and k by nθ, and a dot product only sees the angle between them, (m − n)θ',
+        'It normalizes q and k',
+        'It sorts the keys by position',
+      ],
+      answer: 1,
+      explain: 'Rotating both vectors by their own positions leaves only the relative rotation in the dot product.',
+    },
+    {
+      q: 'At position 128,000, plain sincosf is off by 0.0038. Where does that error come from?',
+      options: [
+        'sincosf is inaccurate',
+        'The angle m·θ is computed in FP32: near 128,000, FP32 values are 0.0078 apart, so the angle is off by up to 0.004',
+        'The FP16 output',
+        'The table',
+      ],
+      answer: 1,
+      explain: 'The function is exact for its input, but the input was already rounded. The double-precision table avoids both errors.',
+    },
+    {
+      q: 'Is RoPE applied to V?',
+      options: ['Yes, to q, k and v', 'No, only to q and k', 'Only to v', 'Only in decode'],
+      answer: 1,
+      explain: 'Position only needs to reach the scores, which come from q and k. The rotated k is what the KV cache stores.',
+    },
+    {
+      q: 'Adding ALiBi from a stored bias tensor was 1.4× slower than computing it inline. Why?',
+      options: [
+        'The tensor is in FP32',
+        'Reading a bias the size of the scores adds a third pass of memory traffic to a memory-bound kernel',
+        'Bank conflicts',
+        'The inline version uses tensor cores',
+      ],
+      answer: 1,
+      explain: 'Inline: read and write the scores. Stored: read the scores, read the bias, write the scores, plus 268 MB of memory.',
+    },
+  ]}
+/>
