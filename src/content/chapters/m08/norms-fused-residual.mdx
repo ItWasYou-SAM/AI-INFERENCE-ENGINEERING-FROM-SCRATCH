@@ -1,0 +1,199 @@
+---
+summary: "Every transformer layer normalizes its input twice and adds a residual twice. None of this is arithmetic-heavy: these kernels are pure memory traffic, so the only questions are how many times each byte moves and how many kernels you launch. This chapter writes RMSNorm three ways, fuses the residual add into it, and shows why nobody computes LayerNorm's variance in one pass."
+duration: 30 min
+objectives:
+  - Write RMSNorm as one block per row with a block-wide reduction, holding the row in registers
+  - Count the minimum bytes a normalization kernel must move, and measure how close a kernel gets
+  - Fuse the residual add into RMSNorm, and explain why it pays more in decode than in prefill
+  - Explain why LayerNorm uses two passes for the variance, with a measured example
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A Llama-style layer ([1.2](/learn/m01/inside-a-transformer-layer)) does this twice, once before attention and once before the MLP:
+
+$$
+r \leftarrow r + h, \qquad y = \operatorname{RMSNorm}(r) = \frac{r}{\sqrt{\tfrac{1}{d}\sum_i r_i^2 + \varepsilon}} \odot w
+$$
+
+$r$ is the **residual stream**: the running sum every sublayer adds into. $h$ is what the previous sublayer produced, and $w$ is a learned
+vector of $d$ gains. LayerNorm, used by GPT-2 and most older models, also subtracts the mean and adds a learned bias.
+
+There is almost no math here: per element, a multiply-add for the sum of squares and two multiplies to scale. On our RTX 3050 that is
+about 1 FLOP per byte, far left of the ridge point ([3.3](/learn/m03/roofline)). A normalization kernel is fast exactly when it moves
+the fewest bytes, as close to the DRAM bandwidth as possible, with the fewest launches.
+
+## The shape of the kernel
+
+Each token's row is normalized independently, and each row needs a reduction (the sum of squares) before any output can be written. So:
+**one block per row**, 256 threads, and the block-wide sum from [5.1](/learn/m05/reduction-trees) and [5.2](/learn/m05/warp-shuffles):
+each warp reduces with shuffles, warp leaders meet in shared memory, and every warp re-reduces the partials so every thread gets the total.
+
+```cpp
+// labs/m08/8.1/norms.cu
+__device__ float block_sum(float v) {
+    __shared__ float tmp[THREADS / 32];
+    v = warp_sum(v);
+    __syncthreads();
+    if (threadIdx.x % 32 == 0) tmp[threadIdx.x / 32] = v;
+    __syncthreads();
+    int lane = threadIdx.x % 32;
+    v = lane < THREADS / 32 ? tmp[lane] : 0.0f;   // every warp re-reduces the partials
+    return warp_sum(v);
+}
+```
+
+<Callout type="warning" title="A bug this lab had">
+  The first version of this function read `tmp[threadIdx.x]` instead of `tmp[lane]`. Warp 0 got the right sum, and every other warp got 0,
+  so most of each row was divided by $\sqrt{\varepsilon}$. A spot check of the first few outputs passed, because they belong to warp 0. The
+  lab compares whole rows against a double-precision reference, which is what caught it.
+</Callout>
+
+**Two passes.** The obvious version reads the row once to sum squares, then again to normalize. A row of $d = 4096$ FP16 values is 8 KB,
+small enough that the second read mostly hits L2, but it is still a second trip through the memory system.
+
+**Registers.** With 256 threads and 4096 values, each thread owns 16. Load them once, as two 16-byte vectors per thread, keep them in
+registers through the reduction, and write the result. Consecutive threads read consecutive 16-byte chunks, so every load is coalesced
+([4.7](/learn/m04/coalesced-vs-strided)):
+
+```cpp
+H8 v[PER_T];                                  // H8 = 8 halves = 16 bytes; PER_T = 2
+float ss = 0.0f;
+for (int c = 0; c < PER_T; c++) {
+    v[c] = row[threadIdx.x + c * THREADS];
+    for (int k = 0; k < 4; k++) { float2 f = __half22float2(v[c].h[k]); ss += f.x * f.x + f.y * f.y; }
+}
+float inv = rsqrtf(block_sum(ss) / D + EPS);  // FP16 in memory, FP32 for the arithmetic
+```
+
+## Fusing the residual add
+
+Written as two kernels, the pair moves five tensors' worth of bytes: the add reads $r$ and $h$ and writes $r$; the norm reads $r$ again
+and writes $y$. Fused, one kernel reads $r$ and $h$, writes the new $r$ (the next layer needs it) and writes $y$: **four**. The add happens
+in registers, in FP16 exactly as the separate kernel would round it, so the outputs are bit-identical.
+
+## Measured
+
+```text title="output (RTX 3050 6GB Laptop)"
+peak DRAM bandwidth (from clocks): 168 GB/s
+
+prefill: 4096 rows x 4096, FP16 (33.6 MB per activation)
+  kernel             us/call      GB/s  of peak  max error
+  rms two-pass         459.7     146.0      87%    9.8e-04
+  rms registers        430.1     156.0      93%    9.8e-04
+  add, then rms       1066.6     157.3      94%          -
+  fused add+rms        860.6     156.0      93%    0.0e+00
+  fused vs unfused: 1.24x faster  (max |fused - unfused| = 0.0e+00)
+
+decode: 8 rows x 4096, FP16 (0.1 MB per activation)
+  kernel             us/call      GB/s  of peak  max error
+  rms two-pass           3.8      34.5      21%    9.6e-04
+  rms registers          2.0      64.0      38%    9.6e-04
+  add, then rms          3.6      90.3      54%          -
+  fused add+rms          2.5     106.0      63%    0.0e+00
+  fused vs unfused: 1.47x faster  (max |fused - unfused| = 0.0e+00)
+```
+
+"GB/s" counts only the minimum traffic of each kernel, so it says how close the kernel is to a perfect one. "us/call" is the time per
+call when calls are launched back to back, which is what a model pays.
+
+- **Registers beat two passes by only 7% in prefill.** The re-read hits L2, so it costs less than a full DRAM pass. Both are near the
+  bandwidth ceiling; at 93% of peak there is not much left to win.
+- **Fusion saves 1.24× in prefill: bytes.** Four tensors instead of five is 1.25× less traffic, and that is what the clock shows.
+- **Fusion saves 1.47× in decode: launches.** Eight rows are 64 KB; no kernel here comes close to the bandwidth, and the time per call is
+  mostly fixed cost per launch. Two kernels cost about two of those, one costs one.
+- **The max errors** (~$10^{-3}$) are FP16 rounding of outputs near 1, against a double-precision reference.
+
+<Callout type="insight" title="Prefill pays for bytes, decode pays for launches">
+  The same fusion helps both, for different reasons. In prefill each kernel moves tens of megabytes and fusion removes a pass. In decode
+  each kernel moves kilobytes, so removing a kernel removes a fixed cost. A 32-layer model runs 64 add-and-norm pairs per token; fusing them
+  removes 64 launches per decode step. When launches dominate, the cure is fewer of them: fusion here, CUDA Graphs in
+  [8.7](/learn/m08/torch-compile-cuda-graphs).
+</Callout>
+
+## LayerNorm and the one-pass variance
+
+LayerNorm needs the mean and the variance. There is a tempting one-pass formula, $\operatorname{Var}(x) = E[x^2] - E[x]^2$: accumulate
+$\sum x$ and $\sum x^2$ together and finish in one reduction. It is a classic numerical trap. When the mean is large compared with the
+spread, both terms are huge and nearly equal, and subtracting them in FP32 cancels most of the significant digits.
+
+The lab feeds LayerNorm rows with mean 300 and spread 1:
+
+```text title="output (RTX 3050 6GB Laptop)"
+LayerNorm on rows with mean 300 and spread 1 (256 rows x 4096):
+  one-pass  E[x^2] - E[x]^2     max error 0.046
+  two-pass  E[(x - mean)^2]     max error 0.001
+```
+
+The two-pass kernel computes the mean first, then sums $(x - \text{mean})^2$. Since the row is already in registers, the second pass
+costs no memory traffic, only a second block reduction. That is the standard LayerNorm kernel. (Welford's algorithm does it in one pass
+with a stable update, which matters when the row does not fit in registers.) RMSNorm has no mean to subtract, which is one reason Llama-style models prefer it: one reduction instead of two.
+
+## Lab: RMSNorm, fused add, LayerNorm 🔴
+
+```bash
+cd labs/m08/8.1 && nvcc -O2 -arch=native norms.cu -o norms && ./norms
+```
+
+<Callout type="note" title="Exercises">
+  1. Change `THREADS` to 128 (each thread then owns 32 values). Does the registers version get faster or slower in prefill, and why might
+     fewer, busier threads still saturate memory?
+  2. The kernels assume $d = 4096$. Make $d$ a template parameter and run $d = 2048$ and $d = 8192$. At what $d$ does holding the row in
+     registers stop being possible with 256 threads?
+  3. Profile the decode case with `nsys` ([7.2](/learn/m07/nsight-systems-vs-compute)). How long is each kernel, and how long are the gaps?
+  4. Write LayerNorm with Welford's update and check it on the mean-300 data.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Days 20, 40 and 41: RMS normalization, fused residual add and RMS normalization, layer normalization." />
+  <SourceCard id="FREGLY" note="Kernel fusion and memory-bound kernels." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'RMSNorm on a 4096 × 4096 FP16 activation: what is the least it must move to and from DRAM?',
+      options: ['33.6 MB', '67 MB', '134 MB', 'It depends on the number of threads'],
+      answer: 1,
+      explain: 'Read the 33.6 MB input once and write the 33.6 MB output once. The 8 KB weight vector stays in cache.',
+    },
+    {
+      q: 'Fusing the residual add into RMSNorm made prefill 1.24× faster. Where does that number come from?',
+      options: [
+        'Fewer FLOPs',
+        'The traffic drops from five tensors to four: 1.25× fewer bytes, and the kernels are bandwidth-bound',
+        'Better occupancy',
+        'Tensor cores',
+      ],
+      answer: 1,
+      explain: 'Unfused: the add reads r and h and writes r, then the norm reads r and writes y. Fused: read r and h, write r and y.',
+    },
+    {
+      q: 'In decode (8 rows), fusion made the pair 1.47× faster, more than in prefill. Why?',
+      options: [
+        'Decode rows are longer',
+        'At 64 KB per kernel, time per call is mostly fixed launch cost, and fusion removes a whole kernel',
+        'The GPU clock is higher in decode',
+        'Decode uses FP32',
+      ],
+      answer: 1,
+      explain: 'None of the decode kernels gets near the bandwidth; removing a launch removes a fixed cost.',
+    },
+    {
+      q: 'Why does LayerNorm not compute the variance as E[x²] − E[x]²?',
+      options: [
+        'It needs more memory',
+        'When the mean is large relative to the spread, the two terms nearly cancel and FP32 loses most of the digits',
+        'It is slower',
+        'It cannot be parallelized',
+      ],
+      answer: 1,
+      explain: 'On rows with mean 300 and spread 1, the one-pass formula gave a 0.046 error against 0.001 for the two-pass one.',
+    },
+  ]}
+/>

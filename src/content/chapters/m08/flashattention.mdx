@@ -1,0 +1,223 @@
+---
+summary: "FlashAttention computes exactly the same output as standard attention without ever storing the T × T score matrix. It tiles Q, K and V so each tile fits on chip, and it fixes the softmax with a running max and sum that rescale what came before. This chapter derives the online softmax, steps through it, writes the algorithm in thirty lines of NumPy, and measures the real kernel: 3× faster than the 8.4 version, with 1 MB of extra memory where PyTorch's standard path needs 5 GB."
+duration: 35 min
+objectives:
+  - Derive the online softmax update and explain why rescaling by e^(m_old − m_new) gives the exact result
+  - Describe FlashAttention's loop nest — which tiles stay on chip, which are streamed, and what is written to memory
+  - Count the HBM traffic of standard and flash attention, and say why the speedup is not just about bytes
+  - Measure time and memory of PyTorch's attention backends from 1K to 32K tokens
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import FlashTiles from '../../../components/viz/FlashTiles.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[8.4](/learn/m08/mha-kernel) ended with one diagnosis: everything that hurts in standard attention comes from storing the $T \times T$
+score matrix $S$. Writing it, reading it back for the softmax, writing $P$, reading $P$ again, and holding it all in memory. Nobody needs
+$S$. Could a kernel produce $O$ directly, a block of rows at a time, keeping its scores on chip?
+
+The obstacle is the softmax. Each output row is a weighted sum of $V$'s rows, with weights $e^{s_j} / \sum_k e^{s_k}$. The denominator
+needs every score in the row, so it seems you have to see the whole row before you can weight anything.
+
+## The online softmax
+
+You don't. Process the keys in blocks and keep three things per query row:
+
+- $m$, the largest score seen so far,
+- $\ell = \sum_j e^{s_j - m}$ over the keys seen so far,
+- $\text{acc} = \sum_j e^{s_j - m}\, v_j$, the output so far, not yet divided by $\ell$.
+
+When a new block of scores arrives, the max may grow to $m' = \max(m, \max_j s_j)$. Everything summed so far was weighted against the old
+$m$; multiplying by $\alpha = e^{m - m'}$ converts it to the new one, because $e^{s - m} \cdot e^{m - m'} = e^{s - m'}$:
+
+$$
+\ell \leftarrow \alpha\,\ell + \sum_{j \in \text{block}} e^{s_j - m'}, \qquad
+\text{acc} \leftarrow \alpha\,\text{acc} + \sum_{j \in \text{block}} e^{s_j - m'}\, v_j .
+$$
+
+After the last block, $\ell$ is exactly the softmax denominator and $O = \text{acc} / \ell$. It is not an approximation: every term ends up
+weighted by $e^{s_j - m_\text{final}}$, the same as the safe softmax of [5.7](/learn/m05/softmax-kernels), which introduced this rescaling
+for the denominator alone. FlashAttention applies it to the output too.
+
+<Figure label="fig. 8.5" caption="FlashAttention for one block of queries: step through the key blocks it visits (causal: none after the diagonal). For the block's last row, the table shows the running max m, the rescale factor α and the running sum l. After the last block, l equals the true softmax denominator. Only Q, K and V blocks are read; the output is written once, at the end.">
+  <FlashTiles client:visible />
+</Figure>
+
+## The algorithm
+
+For each block of $B_r$ query rows, which one thread block owns:
+
+1. Load the $Q$ block into fast memory (shared memory and registers). It stays there.
+2. For each block of $B_c$ keys: load $K_j$ and $V_j$, compute the $B_r \times B_c$ score tile, apply the mask, update $m$, $\ell$ and
+   $\text{acc}$ as above. The score tile is used and thrown away.
+3. Write $O = \text{acc} / \ell$ once.
+
+The whole thing in NumPy (the lab checks it against standard attention):
+
+```python
+# labs/m08/8.5/flash.py
+for i0 in range(0, T, Br):
+    qi = q[i0 : i0 + Br] / np.sqrt(d)                 # this block of queries stays in fast memory
+    m = np.full(len(qi), -np.inf); l = np.zeros(len(qi)); acc = np.zeros((len(qi), d))
+    for j0 in range(0, min(Tk, i0 + Br) if causal else Tk, Bc):
+        s = qi @ k[j0 : j0 + Bc].T                     # Br x Bc scores: the only score tile that exists
+        if causal:
+            s = np.where(rows[:, None] >= np.arange(j0, j0 + Bc)[None, :], s, -np.inf)
+        m_new = np.maximum(m, s.max(axis=1))
+        scale = np.exp(m - m_new)                      # how much the old max overestimated: shrink old sums
+        p = np.exp(s - m_new[:, None])
+        l = l * scale + p.sum(axis=1)
+        acc = acc * scale[:, None] + p @ v[j0 : j0 + Bc]
+        m = m_new
+    o[i0 : i0 + Br] = acc / l[:, None]                 # normalize once, at the end
+```
+
+```text title="output (labs/m08/8.5/flash.py, CPU)"
+flash Br=64  Bc=64  vs standard: max |difference| = 2.1e-15
+flash Br=128 Bc=32  vs standard: max |difference| = 2.1e-15
+flash Br=16  Bc=256 vs standard: max |difference| = 2.1e-15
+
+query row 0 against its first keys, non-causal, Bc = 4: the running max and sum after each key block
+  after block 0: m =  15.588   l =   1.0010
+  after block 1: m =  16.644   l =   1.5581
+  after block 2: m =  16.644   l =   1.5582
+  after block 3: m =  16.644   l =   1.5651
+  true max  16.644, true sum   1.5651  <- the same, computed in one go
+```
+
+Any tile shape gives the same answer to rounding in FP64. In block 1 the max jumps from 15.588 to 16.644, and $\ell$ is rescaled by
+$e^{-1.056} = 0.35$ before the new terms are added.
+
+## Fewer bytes, and more
+
+```text title="output (labs/m08/8.5/flash.py)"
+HBM traffic for one causal attention layer, Llama-2-7B shape (H = 32, T = 4096, d = 128, FP16):
+  standard          :  4.43 GB  (the T x T scores and probabilities: 4.29 GB of it)
+  flash, Br = 64    :  2.25 GB  (2.0x less; almost all of it K and V, re-read once per query block)
+  flash, Br = 128   :  1.17 GB  (3.8x less; almost all of it K and V, re-read once per query block)
+  extra memory: standard 1.07 GB for S; flash none (its tiles live in shared memory and registers)
+```
+
+FlashAttention is not free of traffic: every query block streams $K$ and $V$ through. Bigger $B_r$ means fewer passes, limited by how much
+shared memory and how many registers one block can have, which is the same trade-off as GEMM tiling ([6.1](/learn/m06/tiled-matmul),
+[6.2](/learn/m06/register-tiling)). In practice most of those re-reads hit L2. But bytes are only part of the gain. The fused kernel also
+removes the separate softmax kernel and its launch, the masked half of the scores GEMM (it simply never visits key blocks after the diagonal),
+and the $T^2$ memory. Here is all of it measured, through PyTorch's three attention backends:
+
+```text title="output (labs/m08/8.5/flash_bench.py, RTX 3050 6GB Laptop, PyTorch 2.15)"
+causal attention, 1 sequence, 32 heads x 128, FP16
+
+       T backend           ms  TFLOP/s  extra memory
+    1024 math           12.92     0.66        365 MB
+    1024 efficient       0.90     9.54          0 MB   max |o - math| 2.0e-03
+    1024 flash           0.58    14.85          0 MB   max |o - math| 2.0e-03
+    2048 math           50.02     0.69       1342 MB
+    2048 efficient       3.38    10.16          0 MB   max |o - math| 2.0e-03
+    2048 flash           2.18    15.75          0 MB   max |o - math| 2.0e-03
+    4096 math          197.75     0.70       5134 MB
+    4096 efficient      13.07    10.52          0 MB   max |o - math| 2.0e-03
+    4096 flash           9.25    14.86          1 MB   max |o - math| 2.0e-03
+    8192 math                         out of memory
+    8192 efficient      52.29    10.51          0 MB
+    8192 flash          37.30    14.74          1 MB
+   16384 math                         out of memory
+   16384 efficient     209.02    10.52          0 MB
+   16384 flash         153.95    14.28          2 MB
+   32768 math                         out of memory
+   32768 efficient     834.31    10.54          0 MB
+   32768 flash         624.26    14.09          4 MB
+```
+
+TFLOP/s counts only the useful, causal half of the work.
+
+- **`flash` (FlashAttention-2) at T = 4096: 9.25 ms**, against 29.1 ms for the cuBLAS-based version of [8.4](/learn/m08/mha-kernel): **3.1×
+  faster**, with 1 MB of extra memory instead of 1 GB.
+- **It runs at about 15 TFLOP/s at every length**, near what this GPU's tensor cores give a plain GEMM. Attention has become a
+  compute-bound kernel; its time grows as $T^2$ only because the work does.
+- **`math` is PyTorch's own standard path**, much slower than ours and out of memory from 8K. It needs 5.1 GB at $T = 4096$, against the
+  2.1 GB that FP16 scores and probabilities would take, which suggests it keeps them in FP32; [8.4](/learn/m08/mha-kernel) kept $S$ in
+  FP16. `efficient` is the memory-efficient kernel from xFormers: the same idea, tuned differently, about 40% slower here.
+- **The error against `math`** (0.002) is FP16 rounding in a different summation order.
+
+<Callout type="insight" title="The same ladder as GEMM">
+  FlashAttention is the GEMM tiling ladder ([6.1](/learn/m06/tiled-matmul)) applied to attention, with one extra problem: the softmax couples
+  all the tiles of a row. The online softmax decouples them, at the cost of one rescale per tile. Everything else — tiles in shared memory,
+  tensor cores for $QK^\top$ and $PV$, the output tile in registers — is the matmul you already know. In [8.6](/learn/m08/triton) you write
+  it in about 40 lines of Triton.
+</Callout>
+
+FlashAttention-2 reorganized the loops of the original (each thread block owns a query block, as above, so no two blocks write the same
+output), and FlashAttention-3 targets Hopper's asynchronous features ([6.9](/learn/m06/hopper-blackwell)). For decode, where there is one
+query row and the parallelism must come from the keys, the same rescaling merges partial results from several blocks: split-KV
+([9.5](/learn/m09/split-kv-flash-decoding)).
+
+## Lab: FlashAttention 🟡
+
+The algorithm runs on any laptop; the benchmark needs a CUDA GPU.
+
+```bash
+cd labs/m08/8.5 && python flash.py              # NumPy, CPU
+python flash_bench.py                            # PyTorch's attention backends, GPU
+```
+
+<Callout type="note" title="Exercises">
+  1. In `flash.py`, delete the rescaling (set `scale` to 1). How big is the error, and which rows are wrong?
+  2. Add a counter of how many score tiles the causal loop computes, and compare it with the number of tiles in $S$.
+  3. Extend `traffic()` so K and V re-reads come from a cache of a given size. With a 2 MB L2, how much DRAM traffic is left?
+  4. Write the backward pass's first step: what must the forward save so the backward can recompute $P$ without storing it?
+     (FlashAttention saves $m$ and $\ell$ per row: $T$ numbers, not $T^2$.)
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="FlashAttention: why tiling attention and never writing the score matrix makes long contexts practical." />
+  <SourceCard id="CUDA100" note="Day 86: softmax with online partials, the rescaling at the heart of FlashAttention." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A new key block raises the running max from m to m′. What happens to the running sum ℓ and the output accumulator?',
+      options: [
+        'They are recomputed from scratch',
+        'Both are multiplied by e^(m − m′), then the new block\'s terms are added',
+        'Nothing; the max only matters at the end',
+        'They are divided by the new max',
+      ],
+      answer: 1,
+      explain: 'Everything so far was weighted by e^(s − m); multiplying by e^(m − m′) turns that into e^(s − m′).',
+    },
+    {
+      q: 'Is FlashAttention\'s output approximate?',
+      options: [
+        'Yes, it drops small scores',
+        'No: it computes the same softmax exactly; differences are floating-point rounding',
+        'Yes, it uses low-rank K',
+        'Only for causal attention',
+      ],
+      answer: 1,
+      explain: 'The NumPy version matches standard attention to 2e-15 in FP64.',
+    },
+    {
+      q: 'At T = 4096, how much extra memory did standard (math) attention and FlashAttention need?',
+      options: ['Both about 1 GB', 'math 5.1 GB, flash 1 MB', 'math 1 MB, flash 5.1 GB', 'Both about 1 MB'],
+      answer: 1,
+      explain: 'Flash never stores the scores; its tiles live on chip. math ran out of memory from T = 8192.',
+    },
+    {
+      q: 'Why does a bigger query block B_r reduce FlashAttention\'s memory traffic?',
+      options: [
+        'It reduces the FLOPs',
+        'Every query block re-reads K and V; bigger blocks mean fewer blocks, so fewer passes over K and V',
+        'It avoids the softmax',
+        'It makes the output smaller',
+      ],
+      answer: 1,
+      explain: 'The limit is how much on-chip memory one thread block can use, the same trade-off as GEMM tiles.',
+    },
+  ]}
+/>

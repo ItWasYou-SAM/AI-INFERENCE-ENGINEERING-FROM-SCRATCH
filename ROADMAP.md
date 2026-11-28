@@ -136,7 +136,7 @@ _Nsight, the PyTorch profiler, and a top-down profiling discipline._
 
 _The kernels an LLM actually runs, plus Triton and torch.compile._
 
-**Sources:** `CUDA100` (Days 14, 20, 26–28, 31, 34, 38–41, 77), `FREGLY` (torch.compile / Triton chapter)
+**Sources:** `CUDA100` (Days 6, 14, 20, 26–28, 31, 33, 34, 40, 41, 77, 86), `FREGLY` (torch.compile / Triton chapter)
 
 - **8.1** RMSNorm, LayerNorm and fused residual add 🔴
 - **8.2** RoPE and ALiBi 🔴 ✨
@@ -164,7 +164,7 @@ _The memory that decides how many users you can serve._
 - **9.6** KV-cache quantization 🟡
 - **9.7** Sliding windows, attention sinks and eviction ✨
 - **9.8** KV beyond HBM: offloading and tiered caches ✨
-- **9.9** No KV cache to grow: linear attention, SSMs and hybrids
+- **9.9** No KV cache to grow: linear attention, SSMs and hybrids 🟢
 
 ### M10 · Serving engine internals
 
@@ -207,7 +207,7 @@ _Fewer bits, fewer bytes moved, more tokens per second._
 - **12.4** A W4A16 matmul kernel 🔴
 - **12.5** Serving in FP8 🔴
 - **12.6** Lab: FP16 vs FP8 vs INT4 throughput and quality 🔴
-- **12.7** Microscaling: MXFP8 and NVFP4 ✨
+- **12.7** Microscaling: MXFP8 and NVFP4 🟢 ✨
 
 ### M13 · Measurement and benchmarking
 

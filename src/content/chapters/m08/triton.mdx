@@ -1,0 +1,234 @@
+---
+summary: "Triton lets you write GPU kernels in Python at the level of tiles instead of threads: you say what each program does to a block of data, and the compiler handles the threads, shared memory, coalescing and tensor cores. This chapter writes four kernels in it — softmax, fused add + RMSNorm, an autotuned matmul and causal FlashAttention — and measures each against PyTorch and cuBLAS. On our GPU all four match or beat the libraries."
+duration: 35 min
+objectives:
+  - Read and write Triton's programming model — programs, blocks, masks and tl.constexpr — and map it to CUDA's
+  - Write a row-wise kernel (softmax, RMSNorm) whose block size comes from the row length
+  - Write a tiled matmul with tl.dot and choose its tile with @triton.autotune
+  - Write causal FlashAttention in Triton and measure it against FlashAttention-2
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Every kernel so far in this course was written per thread: which element does thread `threadIdx.x` own, which warp reduces what, where
+the `__syncthreads` go. Much of that is mechanical, and the performance-critical parts (16-byte loads, staging tiles in shared memory,
+feeding tensor cores, avoiding bank conflicts) are hard to get right by hand ([6.4](/learn/m06/bank-conflicts),
+[6.7](/learn/m06/tensor-cores-mixed-precision)).
+
+**Triton** moves the unit of programming up one level. A Triton kernel is a Python function decorated with `@triton.jit`. It runs as a grid
+of **programs**, like CUDA blocks, but inside a program you never see a thread: you operate on whole blocks of values. The compiler picks
+how threads share the block, vectorizes loads, stages data in shared memory and emits tensor-core instructions. You keep control of what
+matters for performance: the tiling, what stays on chip, and what goes to memory.
+
+| CUDA | Triton |
+|:--|:--|
+| a block, `blockIdx.x` | a program, `tl.program_id(0)` |
+| `threadIdx.x` and a loop | `tl.arange(0, BLOCK)`: a vector of offsets |
+| `if (i < n)` around every access | `mask=`, on the load and the store |
+| warp shuffles, shared memory, `__syncthreads` | `tl.max`, `tl.sum` on a block |
+| WMMA fragments, `ldmatrix`, swizzles | `tl.dot(a, b)` |
+| template parameters | `tl.constexpr` arguments: compiled per value |
+
+## 1. Softmax: one program per row
+
+```python
+# labs/m08/8.6/triton_kernels.py
+@triton.jit
+def softmax_kernel(x_ptr, y_ptr, n_cols, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)                      # BLOCK >= n_cols; the tail is masked
+    mask = cols < n_cols
+    x = tl.load(x_ptr + row * n_cols + cols, mask=mask, other=-float("inf")).to(tl.float32)
+    x = x - tl.max(x, axis=0)
+    e = tl.exp(x)
+    tl.store(y_ptr + row * n_cols + cols, (e / tl.sum(e, axis=0)).to(tl.float16), mask=mask)
+
+block = triton.next_power_of_2(cols)                # the whole row in one block, in registers
+softmax_kernel[(rows,)](x, y, cols, BLOCK=block, num_warps=4 if block <= 2048 else 8 if block <= 8192 else 16)
+```
+
+This is the registers kernel of [5.7](/learn/m05/softmax-kernels), in eight lines. The block size must be a compile-time power of two, so
+it is the row length rounded up, with the tail masked to $-\infty$; longer rows get more warps so each thread holds a similar number of
+values. That is the "pick the block size from the row length" step 5.7 promised.
+
+## 2. Fused add + RMSNorm
+
+The same shape, with the residual add of [8.1](/learn/m08/norms-fused-residual):
+
+```python
+@triton.jit
+def add_rmsnorm_kernel(x_ptr, h_ptr, w_ptr, y_ptr, n, eps, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < n
+    off = row * n + cols
+    x = tl.load(x_ptr + off, mask=mask, other=0.0) + tl.load(h_ptr + off, mask=mask, other=0.0)   # FP16 add
+    tl.store(x_ptr + off, x, mask=mask)                                                           # residual stream
+    xf = x.to(tl.float32)
+    inv = 1.0 / tl.sqrt(tl.sum(xf * xf, axis=0) / n + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + off, (xf * inv * w).to(tl.float16), mask=mask)
+```
+
+## 3. Matmul: tiles, `tl.dot` and autotuning
+
+```python
+@triton.autotune(configs=[triton.Config({"BM": 128, "BN": 128, "BK": 32}, num_warps=8, num_stages=3), ...],
+                 key=["M", "N", "K"])
+@triton.jit
+def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    a = a_ptr + rm[:, None] * K + rk[None, :]        # a BM x BK tile of A
+    b = b_ptr + rk[:, None] * N + rn[None, :]        # a BK x BN tile of B
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in range(0, K, BK):
+        acc += tl.dot(tl.load(a), tl.load(b))        # tensor cores; staging in shared memory is Triton's job
+        a += BK
+        b += BK * N
+    tl.store(c_ptr + rm[:, None] * N + rn[None, :], acc.to(tl.float16))
+```
+
+Each program owns a `BM × BN` tile of $C$ and walks along $K$: the structure of [6.1](/learn/m06/tiled-matmul) and
+[6.2](/learn/m06/register-tiling). `num_stages` is how many $K$ tiles are in flight at once: Triton software-pipelines the loads so the next
+tile arrives while the current one is multiplied ([6.6](/learn/m06/latency-hiding-ilp)). `@triton.autotune` times every config the first
+time it sees a new `(M, N, K)` and keeps the fastest.
+
+## 4. Causal FlashAttention
+
+[8.5](/learn/m08/flashattention)'s loop, with `tl.dot` for both products. The work splits into the key blocks wholly before the query block,
+which need no mask, and the diagonal block, which does:
+
+```python
+@triton.jit
+def _attn_inner(acc, l_i, m_i, q, k_ptr, v_ptr, offs_m, offs_n, offs_d, lo, hi, qk_scale,
+                HD: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr):
+    for start in range(lo, hi, BLOCK_N):
+        cols = start + offs_n
+        k = tl.load(k_ptr + cols[None, :] * HD + offs_d[:, None])          # HD x BLOCK_N (K transposed)
+        s = tl.dot(q, k) * qk_scale                                        # scores, in log2 units
+        if MASK:                                                           # only the diagonal blocks
+            s = tl.where(offs_m[:, None] >= cols[None, :], s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        p = tl.math.exp2(s - m_new[:, None])
+        alpha = tl.math.exp2(m_i - m_new)                                  # rescale what came before
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        v = tl.load(v_ptr + cols[:, None] * HD + offs_d[None, :])
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+        m_i = m_new
+    return acc, l_i, m_i
+```
+
+The outer kernel loads its $Q$ block once, calls this twice (`MASK=False` for keys `0..diag`, `MASK=True` for the diagonal block) and
+writes `acc / l_i`. Using `exp2` with the scale pre-multiplied by $\log_2 e$ is a standard trick: `exp2` is one hardware instruction.
+
+## Measured
+
+```text title="output (RTX 3050 6GB Laptop, PyTorch 2.15, Triton 3.9)"
+1. softmax, 4096 rows, FP16 (GB/s counts reading and writing the matrix once)
+  cols  1024 (BLOCK  1024): triton   109.6 us  153.1 GB/s  | torch   111.6 us  150.3 GB/s  | max error 2.9e-05
+  cols  4096 (BLOCK  4096): triton   428.0 us  156.8 GB/s  | torch   535.6 us  125.3 GB/s  | max error 7.3e-06
+  cols 10000 (BLOCK 16384): triton  1047.6 us  156.4 GB/s  | torch  1199.1 us  136.6 GB/s  | max error 3.8e-06
+
+2. add + RMSNorm, 4096 x 4096, FP16 (GB/s counts the minimum traffic: read x, h; write x, y)
+  triton, fused            854.0 us   157.2 GB/s (94% of peak)
+  torch, add + rms_norm   1270.8 us   105.6 GB/s  (two kernels; max |difference| 2.0e-03)
+
+3. matmul, FP16 in, FP32 accumulate, FP16 out
+  1024^3: triton  16.62 TFLOP/s  | cuBLAS  14.46 TFLOP/s  | 115% of cuBLAS  | best tile 128x64x32, 4 warps, 4 stages | max error 1.9e-03
+  2048^3: triton  16.90 TFLOP/s  | cuBLAS  16.98 TFLOP/s  | 100% of cuBLAS  | best tile 128x128x32, 8 warps, 3 stages | max error 1.9e-03
+  4096^3: triton  17.33 TFLOP/s  | cuBLAS  17.30 TFLOP/s  | 100% of cuBLAS  | best tile 128x256x32, 8 warps, 3 stages | max error 2.0e-03
+
+4. causal attention, 1 sequence, 32 heads x 128, FP16
+  T  1024: triton  13.41 TFLOP/s (  0.64 ms) | FlashAttention-2  14.76 TFLOP/s (  0.58 ms) |  91% of it | ...
+  T  4096: triton  15.85 TFLOP/s (  8.67 ms) | FlashAttention-2  15.35 TFLOP/s (  8.96 ms) | 103% of it | ...
+  T  8192: triton  15.78 TFLOP/s ( 34.83 ms) | FlashAttention-2  14.49 TFLOP/s ( 37.95 ms) | 109% of it | ...
+```
+
+- **The row kernels run at 94% of peak bandwidth**, like the hand-written CUDA ones: the fused add + RMSNorm takes 854 µs here and
+  861 µs in [8.1](/learn/m08/norms-fused-residual). PyTorch's softmax is 25% slower at 4,096 columns, and its add + `rms_norm` is two
+  kernels (an add, then PyTorch's LayerNorm kernel in RMS mode), so it moves five tensors instead of four.
+- **The matmul matches cuBLAS** at 2048 and 4096, and beats it by 15% at 1024. cuBLAS chooses its kernel by heuristic rather than by
+  timing, and for this shape its choice is likely not the fastest; autotuning measured. The best tile grows with the matrix: 128 × 64 at 1024, 128 × 256 at 4096.
+- **The attention kernel is within 9% of FlashAttention-2 at 1K and ahead from 4K**, after a small search over block sizes, warps and
+  stages (the lab times 16 configurations and keeps the fastest; configurations that need more shared memory than the GPU has are
+  skipped). FlashAttention-2's kernels were tuned mainly on datacenter GPUs; on this laptop chip, a kernel tuned on the spot can win.
+
+<Callout type="warning" title="What Triton does not give you">
+  The first call of each new shape compiles (and with `@autotune`, benchmarks every config), which takes seconds: fine for a server,
+  annoying in a notebook. Triton also decides thread-level details you cannot see. When a kernel is slow, the tools are the same as for
+  CUDA: Nsight Compute on the generated kernel ([7.2](/learn/m07/nsight-systems-vs-compute)), and the PTX that Triton writes next to its
+  cache ([6.8](/learn/m06/reading-ptx-sass)). And Triton targets what a tile-level model can express: Hopper's warp specialization and
+  TMA pipelines needed newer DSLs, which [8.9](/learn/m08/beyond-triton) covers.
+</Callout>
+
+This is also what `torch.compile` generates: its Inductor backend writes Triton kernels for the fused element-wise and reduction parts of
+a model ([8.7](/learn/m08/torch-compile-cuda-graphs)).
+
+## Lab: four Triton kernels 🔴
+
+```bash
+cd labs/m08/8.6 && python triton_kernels.py      # Triton ships with the CUDA build of PyTorch
+```
+
+<Callout type="note" title="Exercises">
+  1. Run the softmax with `num_warps=4` for every row length. At 10,000 columns, what happens to the bandwidth, and why (count values per thread)?
+  2. Remove `@triton.autotune` and pass one fixed config to the matmul. Which config is best at all three sizes, and how much does it lose?
+  3. Set `TRITON_PRINT_AUTOTUNING=1` and rerun. How long does tuning take?
+  4. Add ALiBi to the attention kernel ([8.2](/learn/m08/rope-alibi)): one line in `_attn_inner`. Check it against PyTorch with an explicit bias.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="The torch.compile and Triton chapter: Triton's programming model, autotuning, and how Inductor uses it." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In a Triton kernel, what does tl.arange(0, BLOCK) replace from CUDA?',
+      options: ['The grid size', 'threadIdx.x and the loop over a block\'s elements', 'Shared memory', 'The kernel launch'],
+      answer: 1,
+      explain: 'A program operates on a vector of BLOCK offsets at once; how threads share them is the compiler\'s job.',
+    },
+    {
+      q: 'Why does the softmax kernel round the block size up to a power of two and pass a mask?',
+      options: [
+        'Powers of two are faster to add',
+        'BLOCK must be a compile-time power of two; the mask turns the extra lanes into −∞ so they do not affect max or sum',
+        'To use tensor cores',
+        'To avoid bank conflicts',
+      ],
+      answer: 1,
+      explain: 'At 10,000 columns the block is 16,384 and the last 6,384 lanes are masked.',
+    },
+    {
+      q: 'What does @triton.autotune do?',
+      options: [
+        'Picks the number of SMs',
+        'Times each listed config the first time a new key (here M, N, K) appears, and reuses the fastest',
+        'Converts FP32 to FP16',
+        'Fuses kernels together',
+      ],
+      answer: 1,
+      explain: 'At 1024³ it found a tile that beat cuBLAS by 15%; at 4096³ the best tile was different.',
+    },
+    {
+      q: 'The Triton attention kernel splits its key loop into an unmasked part and a masked diagonal block. Why?',
+      options: [
+        'Triton cannot mask inside a loop',
+        'Only the diagonal block needs the causal mask; skipping the tl.where elsewhere saves work in every other iteration',
+        'To use two different block sizes',
+        'The diagonal block is computed on the CPU',
+      ],
+      answer: 1,
+      explain: 'MASK is a tl.constexpr, so the compiler builds two versions of the loop, one without the comparison.',
+    },
+  ]}
+/>

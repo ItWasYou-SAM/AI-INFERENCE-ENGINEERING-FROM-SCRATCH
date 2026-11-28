@@ -1,0 +1,154 @@
+---
+summary: "Between the QKV projection and attention, every decode step does small chores: split q, k and v, rotate q and k with RoPE, and write the new k and v into the KV cache at the right slot. Written plainly that is four kernels per layer; fused, it is one. This chapter writes both, checks they agree bit for bit, and measures what fusion buys here: a few microseconds per layer, small next to the GEMM, and 96 fewer launches per token, which is what matters when the CPU sets the pace."
+duration: 25 min
+objectives:
+  - List the work between the QKV GEMM and attention in a decode step, and the memory each piece touches
+  - Write one kernel that applies RoPE to q and k and writes k and v into the KV cache at each sequence's position
+  - Measure the fused and unfused epilogues against the QKV GEMM, and decide when the fusion is worth having
+  - Connect the kernel to what serving engines run (rotary embedding plus reshape-and-cache)
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+This chapter puts together three earlier pieces. A decode step of one attention layer begins with the QKV projection, one GEMM against the
+concatenated weight $[W_q | W_k | W_v]$ (the same merge as the gate and up projections in [8.3](/learn/m08/swiglu-mlp)). Its output, for a
+batch of $B$ sequences, is a $B \times 3d$ matrix: each row holds the token's $q$, then $k$, then $v$. Before attention can run
+([8.4](/learn/m08/mha-kernel)):
+
+1. $q$ is rotated by RoPE at the token's position ([8.2](/learn/m08/rope-alibi)) and laid out as `[B, heads, 128]` for the attention kernel;
+2. $k$ is rotated the same way and written into the K cache, at slot `pos[b]` of sequence `b`;
+3. $v$ is written into the V cache at the same slot.
+
+Every sequence in the batch is at its own position, so the cache writes go to scattered addresses, one 256-byte row per head per sequence.
+
+## Four kernels, or one
+
+Written as framework code, each step is its own kernel: rotate $q$ into an output, rotate $k$ into a temporary, copy the temporary into
+the cache, copy $v$ into the cache. The fused kernel does all of it in one pass, one thread per (sequence, head, dimension pair):
+
+```cpp
+// labs/m08/8.8/fused_qkv.cu
+__global__ void qkv_rope_cache(const __half* qkv, const int* pos, const float2* table, __half* q_out,
+                               __half* kc, __half* vc, int B) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * HEADS * HALF) return;
+    int pair = i % HALF, bh = i / HALF, b = bh / HEADS, h = bh % HEADS, p = pos[b];
+    float2 cs = table[p * HALF + pair];                             // cos/sin from the table (8.2)
+    const __half* row = qkv + (size_t)b * 3 * D + h * HD;
+    size_t slot = (((size_t)b * HEADS + h) * MAXL + p) * HD;
+    rotate(row, q_out + (size_t)bh * HD, cs, pair);                 // q
+    rotate(row + D, kc + slot, cs, pair);                           // k, straight into the cache
+    vc[slot + pair] = row[2 * D + pair];                            // v
+    vc[slot + pair + HALF] = row[2 * D + pair + HALF];
+}
+```
+
+Both versions use the same table and the same rounding, so their outputs must be identical, and the lab checks that they are.
+
+## Measured
+
+Llama-2-7B's attention shape ($d = 4096$, 32 heads × 128), one layer, batch sizes from 1 to 64:
+
+```text title="output (RTX 3050 6GB Laptop, cuBLAS 13.10)"
+One decode step of one layer: d = 4096, 32 heads x 128, KV cache up to 1024 tokens per sequence
+     B  QKV GEMM us   4 kernels us      fused us   saved us   saved, 32 layers
+     1        664.1            5.6           1.8        3.8             122 us   (max |fused - unfused| = 0e+00)
+     8        673.2            7.1           2.1        5.0             161 us   (max |fused - unfused| = 0e+00)
+    32        681.9           17.5           8.0        9.5             305 us   (max |fused - unfused| = 0e+00)
+    64        722.2           30.8          23.0        7.8             250 us   (max |fused - unfused| = 0e+00)
+```
+
+- **The GEMM dominates.** It reads the 100 MB weight $[W_q | W_k | W_v]$ every step, 664 µs at batch 1, 151 GB/s. The epilogue is under
+  1% of it at small batch and 3–4% at 32 to 64.
+- **Fusion saves 4–10 µs per layer**, 120–300 µs per token over 32 layers. At batch 1 the four kernels take 5.6 µs, the fused one 1.8 µs:
+  at this size each kernel's time is mostly its fixed cost, and the fused one pays it once. At batch 64 the cache writes themselves start to
+  cost, and fusion saves the extra pass over $k$ (the temporary).
+- **Outputs agree exactly**: same math, same order, same rounding.
+
+These timings are for kernels launched back to back from C++, where the GPU always has work queued. In an eager Python model each launch
+also costs CPU time, and [8.7](/learn/m08/torch-compile-cuda-graphs) measured what that does to a small step. Four kernels per layer become
+one: **96 fewer launches per token** in a 32-layer model. On a CPU-bound decode step, that is the saving that matters, more than the
+microseconds of GPU time in this table.
+
+<Callout type="insight" title="What engines run">
+  This is the shape of vLLM's decode path: a rotary-embedding kernel applied to the q and k slices of the fused QKV output (in place), then a
+  `reshape_and_cache` kernel that writes k and v into the paged KV cache through a slot mapping ([9.3](/learn/m09/paged-attention)). Some
+  engines and model-specific kernels fuse the two. With a paged cache, `slot` comes from a block table instead of `pos[b]`, but the kernel
+  is otherwise this one.
+</Callout>
+
+## Where this leaves a decode step
+
+Put Module 8 together for one decode step of a 7B model at batch 1 (in FP16 it would not fit on this 6 GB GPU, but the accounting is
+the same): the QKV, output and MLP GEMMs read about 13 GB of weights (bound by bandwidth, [8.3](/learn/m08/swiglu-mlp)); attention reads the KV cache at 95% of bandwidth ([8.4](/learn/m08/mha-kernel));
+norms, RoPE and the cache update are fused and cost a few microseconds each ([8.1](/learn/m08/norms-fused-residual), this chapter); and the
+launches are either fused away or replayed as a graph ([8.7](/learn/m08/torch-compile-cuda-graphs)). What is left is bytes: weights and
+cache. Module 9 makes the cache smaller and Module 12 the weights.
+
+## Lab: fused QKV epilogue 🔴
+
+```bash
+cd labs/m08/8.8 && nvcc -O2 -arch=native -DUSE_CUBLAS fused_qkv.cu -o fused_qkv -lcublas && ./fused_qkv
+```
+
+<Callout type="note" title="Exercises">
+  1. Change the cache to paged blocks of 16 tokens with a block table ([9.3](/learn/m09/paged-attention)). What changes in the kernel?
+  2. The fused kernel reads `table[p * HALF + pair]` once and uses it for q and k. How many table reads does the unfused version do?
+  3. Write the K cache in FP8 ([9.6](/learn/m09/kv-cache-quantization)): quantize after rotating. Which kernel has to change?
+  4. Time the 32-layer sequence (GEMM + epilogue) as one CUDA Graph from C++ (`cudaStreamBeginCapture`). How much does it save over plain
+     launches at batch 1?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Day 77: fused QKV projection with RoPE and KV cache update." />
+  <SourceCard id="MOHITH" note="The KV cache and what a decode step reads." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Which of these does NOT get RoPE in the decode epilogue?',
+      options: ['q', 'k', 'v', 'The k written into the cache'],
+      answer: 2,
+      explain: 'Only q and k are rotated. v is copied into the V cache as it is.',
+    },
+    {
+      q: 'At batch 1, fusing the epilogue saved 3.8 µs per layer against a 664 µs QKV GEMM. When is it still worth doing?',
+      options: [
+        'Never',
+        'When the step is launch-bound: it removes 3 launches per layer, 96 per token in a 32-layer model',
+        'Only in prefill',
+        'Only with FP32',
+      ],
+      answer: 1,
+      explain: 'The GPU-side saving is small; the CPU-side saving per launch matters when the CPU sets the pace (8.7).',
+    },
+    {
+      q: 'Why are the fused and unfused outputs bit-identical?',
+      options: [
+        'The test is too weak',
+        'Both read the same cos/sin table and do the same FP32 math, rounding to FP16 at the same point',
+        'The cache is FP32',
+        'cuBLAS computes both',
+      ],
+      answer: 1,
+      explain: 'Fusion changed where the data goes, not the arithmetic or its order.',
+    },
+    {
+      q: 'What limits the QKV GEMM in a batch-1 decode step?',
+      options: [
+        'Tensor-core throughput',
+        'Reading the 100 MB weight matrix: 664 µs is about 151 GB/s',
+        'The RoPE kernel',
+        'Kernel launches',
+      ],
+      answer: 1,
+      explain: 'One row of x does almost no work per weight byte. Batching more sequences reuses the same read (8.3).',
+    },
+  ]}
+/>

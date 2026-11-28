@@ -1,0 +1,162 @@
+---
+summary: "The MLP is two-thirds of a transformer's weights and most of its FLOPs. Llama-style models use a gated MLP, SwiGLU: three matrices instead of two, and an element-wise gate in the middle. This chapter builds the block on cuBLAS three ways, fuses the gate, merges two GEMMs into one, and measures the result honestly: at most 7%. The lesson is where the time actually goes, and how it moves as the batch grows."
+duration: 25 min
+objectives:
+  - Write the SwiGLU MLP and count its FLOPs and weight bytes
+  - Fuse SiLU and the gate multiply into one kernel, and merge the gate and up projections into one GEMM
+  - Predict, before measuring, how much each fusion can save, from the share of time the element-wise work takes
+  - Explain how the block moves from weight-bandwidth-bound to compute-bound as the number of tokens grows
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+GPT-2's MLP is two matrices with a GELU between them. Llama, Mistral, Qwen and most models since use a **gated** MLP:
+
+$$
+y = \big(\operatorname{SiLU}(x W_g) \odot (x W_u)\big)\, W_d, \qquad \operatorname{SiLU}(g) = \frac{g}{1 + e^{-g}} .
+$$
+
+Two projections up to a hidden size $H$, the **gate** $W_g$ and the **up** projection $W_u$; one gates the other element by element; a
+third projection $W_d$ comes back down. To keep the parameter count of a 4d-wide two-matrix MLP, $H$ is about $\tfrac{8}{3}d$, rounded
+up to a friendly multiple ([7.5](/learn/m07/missing-tflops) measured what an unfriendly one costs). This lab uses $d = 2048$,
+$H = 5632$.
+
+Per token the block does $3 \times 2dH = 69$ MFLOP and reads three $d \times H$ FP16 matrices, **69.2 MB**, which a decode step reads in
+full every time. At 168 GB/s that is 412 µs at best.
+
+## Three versions
+
+```cpp
+// labs/m08/8.3/swiglu.cu
+// v1: what  F.silu(x @ Wg) * (x @ Wu) @ Wd  runs in eager PyTorch
+hgemm(x, Wg -> g);  hgemm(x, Wu -> u);
+silu_kernel(g);                     // g = SiLU(g)        read g, write g
+mul_kernel(g, u);                   // g = g * u          read g, u, write g
+hgemm(g, Wd -> y);
+
+// v2: one element-wise kernel     a = SiLU(g) * u     read g, u, write a
+// v3: one GEMM against [Wg | Wu] (d x 2H): each output row is [g | u]; then the fused kernel, then the down GEMM
+hgemm(x, Wgu -> gu);  silu_mul(gu, gu + H -> a);  hgemm(a, Wd -> y);
+```
+
+v3 is what serving engines do: vLLM stores the two matrices as one `gate_up_proj` weight and calls one `SiluAndMul` kernel on the result.
+The concatenated layout matters: row $k$ of $[W_g | W_u]$ is row $k$ of $W_g$ followed by row $k$ of $W_u$, so each row of the GEMM
+output holds $g$ then $u$ for the same token, and the fused kernel reads both halves of one row.
+
+**Predict first.** In prefill with $M = 2048$ tokens, $g$ and $u$ are each $2048 \times 5632$ FP16, 23 MB. v1's two element-wise kernels
+move 5 × 23 MB, v2's one moves 3 × 23 MB: about 46 MB less, roughly 0.3 ms at our bandwidth. The three GEMMs do 142 GFLOP; at 16 TFLOP/s
+that is about 9 ms. So the best fusion can do in prefill is about 3%.
+
+## Measured
+
+```text title="output (RTX 3050 6GB Laptop, cuBLAS 13.10)"
+max |y - reference| on 4 rows (y is ~0.1-1):  v1 8.9e-05  v2 8.9e-05  v3 8.9e-05
+
+d = 2048, H = 5632, FP16 weights: 69.2 MB; minimum weight-read time at peak bandwidth: 412 us
+  M      version                                     us/call    TFLOP/s weight GB/s
+  2048   v1 3 GEMMs + SiLU kernel + mul kernel        9049.9      15.66        7.6
+  2048   v2 3 GEMMs + fused SiLU*mul                  8867.3      15.98        7.8
+  2048   v3 [Wg|Wu] GEMM + fused SiLU*mul + down      8909.9      15.91        7.8
+         v1 -> v3: 1.02x
+  256    v1 3 GEMMs + SiLU kernel + mul kernel        1324.8      13.37       52.2
+  256    v2 3 GEMMs + fused SiLU*mul                  1285.3      13.78       53.8
+  256    v3 [Wg|Wu] GEMM + fused SiLU*mul + down      1235.6      14.34       56.0
+         v1 -> v3: 1.07x
+  64     v1 3 GEMMs + SiLU kernel + mul kernel         551.2       8.04      125.6
+  64     v2 3 GEMMs + fused SiLU*mul                   542.1       8.17      127.7
+  64     v3 [Wg|Wu] GEMM + fused SiLU*mul + down       517.3       8.56      133.8
+         v1 -> v3: 1.07x
+  16     v1 3 GEMMs + SiLU kernel + mul kernel         505.5       2.19      136.9
+  16     v2 3 GEMMs + fused SiLU*mul                   504.2       2.20      137.3
+  16     v3 [Wg|Wu] GEMM + fused SiLU*mul + down       493.9       2.24      140.1
+         v1 -> v3: 1.02x
+  1      v1 3 GEMMs + SiLU kernel + mul kernel         474.0       0.15      146.0
+  1      v2 3 GEMMs + fused SiLU*mul                   473.2       0.15      146.3
+  1      v3 [Wg|Wu] GEMM + fused SiLU*mul + down       464.2       0.15      149.1
+         v1 -> v3: 1.02x
+```
+
+- **Prefill: fusing saved 183 µs of 9 ms, 2%**, as predicted. The block runs at 16 TFLOP/s, the same ceiling cuBLAS reached on the
+  7.5 MLP. There is no element-wise work left to remove that matters.
+- **The middle (M = 64 and 256): merging the GEMMs saved another 4–5%, 7% in all.** One $d \times 2H$ GEMM reads $x$ once and gives
+  cuBLAS a bigger grid than two $d \times H$ GEMMs run one after another, which likely fills the SMs better
+  ([6.5](/learn/m06/wave-quantization)); profiling the two would confirm it. This is the only place v3 pays clearly.
+- **Decode (M = 1 and 16): 2%.** All three versions read the 69 MB of weights at 87–89% of peak. Nothing in this chapter changes that
+  number; reading fewer bytes (quantization, [M12](/learn/m12/number-formats)) does.
+
+<Callout type="insight" title="One block, three regimes">
+  Read down the `us/call` column. 1 token costs 474 µs. **16 tokens cost 505 µs**, 7% more for 16 times the work, because the weights are
+  read once either way. 64 tokens cost 551 µs. Only by 256 tokens does the time grow with the work, and by 2048 the block is compute-bound
+  at 16 TFLOP/s. That is the roofline of [3.3](/learn/m03/roofline) measured on one block, and it is the whole economic argument for
+  batching decode requests together ([10.1](/learn/m10/continuous-batching)).
+</Callout>
+
+## When fusion is worth it
+
+Before fusing anything, estimate its share of the time: bytes the element-wise kernels move divided by bandwidth, against the GEMM time.
+Here it was 3% in prefill and noise in decode, and the measurement agreed. Fusion paid in [8.1](/learn/m08/norms-fused-residual) because
+the norm *is* the element-wise work. In an MLP the GEMMs dominate, and the remaining lever is to fold the activation into the GEMM's own
+epilogue, which a plain GEMM library cannot do for a gate that needs two output columns at once. CUTLASS and Triton ([8.6](/learn/m08/triton))
+can, by computing the $g$ and $u$ tiles of the same rows in one kernel.
+
+## Lab: SwiGLU three ways 🔴
+
+```bash
+cd labs/m08/8.3 && nvcc -O2 -arch=native -DUSE_CUBLAS swiglu.cu -o swiglu -lcublas && ./swiglu
+```
+
+<Callout type="note" title="Exercises">
+  1. Add M = 4, 32 and 128 to the sweep and find where `us/call` starts to grow in proportion to M on your GPU.
+  2. Profile M = 2048 with `nsys` and confirm the share of time spent outside the three GEMMs.
+  3. Replace SiLU with GELU (GeGLU). Does anything in the table change?
+  4. Set $H = 5461$ (exactly $\tfrac{8}{3}d$) and rerun. How much slower is prefill, and why ([7.5](/learn/m07/missing-tflops))?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Day 6 (SiLU and SwiGLU), Day 31 (the SwiGLU MLP block) and Day 33 (optimizing it)." />
+  <SourceCard id="MOHITH" note="Why decode is bound by reading the weights, and why batching helps." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'How many weight bytes does one decode step of this MLP block read (d = 2048, H = 5632, FP16)?',
+      options: ['23 MB', '46 MB', '69.2 MB', '138 MB'],
+      answer: 2,
+      explain: 'Three d × H matrices of 2-byte values: 3 × 2048 × 5632 × 2 = 69.2 MB.',
+    },
+    {
+      q: 'Fusing SiLU and the multiply saved only 2% in prefill. What would have told you that before measuring?',
+      options: [
+        'Nothing; fusion always saves about 2%',
+        'The element-wise kernels move ~115 MB (~0.7 ms) against ~9 ms of GEMMs, so at most a few percent can be saved',
+        'The number of kernels',
+        'The FP16 rounding error',
+      ],
+      answer: 1,
+      explain: 'Estimate the share of time first: element-wise traffic over bandwidth, against GEMM FLOPs over throughput.',
+    },
+    {
+      q: 'Going from 1 to 16 tokens per call made the block only 7% slower. Why?',
+      options: [
+        'The GPU clock rises',
+        'Decode is bound by reading the 69 MB of weights, which happens once per call however many tokens share it',
+        'cuBLAS caches the result',
+        'The element-wise kernels are fused',
+      ],
+      answer: 1,
+      explain: 'Below the ridge point, extra tokens reuse weights already being read. This is why batching decode requests pays.',
+    },
+    {
+      q: 'Where did merging the gate and up projections into one GEMM help most?',
+      options: ['M = 1', 'M = 16', 'M = 64 to 256, by 4–5% on top of the fused kernel', 'M = 2048'],
+      answer: 2,
+      explain: 'In between, one wider GEMM fills the GPU better than two narrower ones run one after another.',
+    },
+  ]}
+/>
