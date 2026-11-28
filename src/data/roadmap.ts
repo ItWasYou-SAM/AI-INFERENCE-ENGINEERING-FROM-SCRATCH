@@ -227,7 +227,7 @@ export const levels: Level[] = [
           c('9.6', 'kv-cache-quantization', 'KV-cache quantization', { lab: 'gpu-optional' }),
           c('9.7', 'sinks-sliding-window-eviction', 'Sliding windows, attention sinks and eviction', { interactive: true }),
           c('9.8', 'kv-offloading-tiers', 'KV beyond HBM: offloading and tiered caches', { interactive: true }),
-          c('9.9', 'linear-attention-ssm-hybrids', 'No KV cache to grow: linear attention, SSMs and hybrids'),
+          c('9.9', 'linear-attention-ssm-hybrids', 'No KV cache to grow: linear attention, SSMs and hybrids', { lab: 'cpu' }),
         ],
       },
       {
@@ -281,7 +281,7 @@ export const levels: Level[] = [
           c('12.4', 'w4a16-kernel', 'A W4A16 matmul kernel', { lab: 'gpu-required' }),
           c('12.5', 'fp8-serving', 'Serving in FP8', { lab: 'gpu-required' }),
           c('12.6', 'quantization-shootout', 'Lab: FP16 vs FP8 vs INT4 throughput and quality', { lab: 'gpu-required' }),
-          c('12.7', 'microscaling-mxfp8-nvfp4', 'Microscaling: MXFP8 and NVFP4', { interactive: true }),
+          c('12.7', 'microscaling-mxfp8-nvfp4', 'Microscaling: MXFP8 and NVFP4', { interactive: true, lab: 'cpu' }),
         ],
       },
       {

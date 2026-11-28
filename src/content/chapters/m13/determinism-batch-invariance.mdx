@@ -1,0 +1,232 @@
+---
+summary: "Ask a server the same question at temperature 0 a thousand times and you can get eighty different answers. The usual explanation, \"GPU concurrency plus floating point\", is mostly wrong: the forward pass is deterministic run to run. What changes is the batch, because other users' traffic changes how many rows each kernel sees, and kernels pick different reduction orders for different batch sizes. This chapter measures that on a laptop GPU, writes a matmul whose result doesn't depend on the batch, and explains why reinforcement learning needs it."
+duration: 30 min
+objectives:
+  - 'Separate three properties that all get called "determinism": run-to-run, batch-invariant, and consistent between training and inference'
+  - Show that a matmul's output for one row changes with the batch size, and explain which kernel choices cause it
+  - Name the batch-dependent reduction in matmul, RMSNorm and attention, and the batch-invariant fix for each
+  - Explain why on-policy reinforcement learning needs the sampler and the trainer to agree bit for bit, and what invariance costs
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+## Eighty answers to one question
+
+Thinking Machines Lab sent the prompt *"Tell me about Richard Feynman"* to Qwen3-235B served with vLLM, 1,000 times, at temperature 0,
+for 1,000 tokens each. Greedy decoding has no randomness in it, so every completion should have been identical. There were **80
+distinct completions**, and the most common one appeared only 78 times. All of them agreed for 102 tokens, *"Feynman was born on May
+11, 1918, in"*, and then 992 continued with *"Queens, New York"* and 8 with *"New York City"*.
+
+The usual explanation is that GPUs run threads concurrently, floating-point addition isn't associative, and so the order of additions,
+and the result, varies from run to run. The first half is true. The second half is mostly not, and finding out why is the subject of
+this chapter.
+
+## Lab: find the source 🟡
+
+`labs/m13/13.6/batch_invariance.py` tests each candidate in turn. Measured on the RTX 3050 laptop GPU, in BF16:
+
+```bash
+pip install torch triton numpy
+python labs/m13/13.6/batch_invariance.py
+```
+
+```text title="output, parts 1–3"
+1. Floating-point addition is not associative
+   (1e8 + -1e8) + 1 = 1.0    1e8 + (-1e8 + 1) = 0.0
+   sum of the same 65,536 floats in 20 different orders: 7 distinct results
+
+2. Run-to-run (cuda, torch.bfloat16): x[0] @ W repeated 50 times, max difference from the first: 0
+
+3. Batch-to-batch: row 0 of X[:M] @ W, compared with M = 1
+   M =    1: identical
+   M =    2: max |diff| = 0.0156
+   M =   16: max |diff| = 0.0156
+   M =   32: max |diff| = 0.00781
+   ...
+   M = 2048: max |diff| = 0.00781
+   5 different bit patterns for the same row across 13 batch sizes
+```
+
+The three parts tell three different things:
+
+1. **Order matters.** Summing the same numbers in a different order gives a different float. That part of the folk explanation holds.
+2. **The same matmul on the same input is bitwise identical every time.** The kernel's reduction order is fixed by its code and its
+   launch configuration, not by thread timing. Typical LLM forward-pass kernels don't use atomics, which are what would make the order
+   depend on timing. (Atomics appear mainly in backward passes, such as FlashAttention's.) So the forward pass is **run-to-run
+   deterministic**.
+3. **The same row gives a different result depending on how many other rows are in the batch.** Row 0 of $X W$ is mathematically
+   independent of rows 1 to 2047, yet its bits change five times as $M$ goes from 1 to 2048.
+
+Part 3 is the real cause. On a server, $M$ is the number of tokens in this step's batch, which depends on how many *other* users are
+active at that moment. The server is deterministic: the same set of requests in the same arrival order gives the same output. But no
+single user controls the batch, so from the user's point of view the result varies.
+
+<Callout type="insight">
+  Your request's numerics depend on the other users' traffic. Thinking Machines puts it this way: the main reason nearly all LLM
+  endpoints are nondeterministic is that the load, and therefore the batch size, varies.
+</Callout>
+
+Part 5 of the lab shows what this does to text. A small random model, greedily decoding one prompt alone and the same prompt inside a
+batch of 16, **diverges at token 19**. After that the outputs are different sequences: 181 of the 200 tokens differ. One flip of an
+argmax near a tie is enough, and every later token is conditioned on it. On the CPU in FP32, the lab finds the same batch dependence,
+with differences around $10^{-5}$, but over 200 tokens they never flip an argmax. Lower precision makes near-ties easier to flip.
+
+## Why kernels depend on the batch
+
+A kernel's author picks the fastest strategy for each shape. For a small batch there is too little parallel work to fill the GPU, so
+the fast strategy **splits the reduction** to create more of it. A split reduction adds partial results in a different order from an
+unsplit one. Three places do this.
+
+| Operation | What changes with batch size | Batch-invariant fix |
+|---|---|---|
+| **Matmul** | Small $M$: **split-K** (several blocks sum parts of $K$, then combine), stream-K, or different tile and instruction choices. cuBLAS picks a kernel per shape. | One kernel configuration for every $M$: data-parallel over output tiles, with each tile's whole $K$ reduction in one block. |
+| **RMSNorm / LayerNorm** | Small batch: split one row's sum across several blocks. Large batch: one row per block. | Always one row per block, with a fixed reduction tree inside it. Accept that small batches use less of the GPU. |
+| **Attention** | Decode **split-KV** (FlashDecoding, [9.5](/learn/m09/split-kv-flash-decoding)) divides the KV into a number of splits chosen to fill the GPU. Chunked prefill and prefix caching change how a sequence's KV is split between "cache" and "new tokens". | A fixed split **size**, not a fixed split count: a KV length of 1,000 always becomes 256 + 256 + 256 + 232. Write the KV cache before attention, so cached and new tokens are reduced in one consistent order. |
+
+The lab's matmul applies the first row of that table. It is a 25-line Triton kernel with one fixed tile configuration
+(64×64×64) and no split-K, so row $i$'s dot products always run over $K$ in the same order, whatever $M$ is:
+
+```python title="labs/m13/13.6/batch_invariance.py (excerpt)"
+acc = tl.zeros((BM, BN), dtype=tl.float32)
+for k0 in range(0, K, BK):          # always the same K order, whatever M is
+    a = tl.load(x + rm[:, None] * sxm + (k0 + rk)[None, :] * sxk, mask=rm[:, None] < M, other=0.0)
+    b = tl.load(w + (k0 + rk)[:, None] * swk + rn[None, :] * swn)
+    acc += tl.dot(a, b)
+```
+
+```text title="output, part 4"
+4. Batch-invariant Triton matmul (fixed 64x64x64 tiles, no split-K)
+   row 0 across all 13 batch sizes: max |diff| = 0 (bitwise identical)
+   vs cuBLAS at M = 1: max |diff| = 0.00781  (a different order, so different bits)
+        M    cuBLAS  invariant  slowdown
+        1   0.225ms    0.245ms     1.09x
+       16   0.245ms    0.245ms     1.00x
+      128   0.369ms    0.352ms     0.95x
+     1024   2.425ms    3.462ms     1.43x
+     2048   3.889ms    7.427ms     1.91x
+```
+
+Row 0 is now bitwise identical at every batch size. Notice that it still differs from cuBLAS: invariance means *consistent*, not
+*equal to some reference*.
+
+The cost is all at large $M$, and it is mostly this kernel's fault rather than invariance's. A 64×64 tile with no tuning is a poor
+choice for a 2048-row GEMM, where cuBLAS uses larger tiles and tensor-core-friendly pipelines ([6.9](/learn/m06/hopper-blackwell)).
+A production batch-invariant kernel picks one *good* configuration. Thinking Machines report about 20% below cuBLAS for theirs. At
+small $M$, where decode lives, there was nothing to lose here: the GPU is memory-bound, and split-K was buying little.
+
+## What it costs a server
+
+Thinking Machines measured vLLM serving Qwen3-8B on one GPU, 1,000 sequences of about 100 output tokens:
+
+| Configuration | Time |
+|---|---|
+| vLLM default | 26 s |
+| Batch-invariant kernels (first version) | 55 s |
+| Batch-invariant, with an improved attention kernel | 42 s |
+
+With invariance enabled, all 1,000 Feynman completions were identical. Most of the remaining overhead was in attention, which was
+the least optimized part of their integration. SGLang has since built batch-invariant kernels into its engine as a deterministic
+inference mode, and its post in the reading list measures the throughput cost there.
+
+So determinism is a trade, and most chat traffic doesn't need it. The cases that do are below.
+
+## Who needs it: reinforcement learning
+
+On-policy RL ([TorchTitan](https://github.com/pytorch/torchtitan) + vLLM, or any trainer + engine pair) works like this:
+
+1. The **inference engine** samples rollouts from the current policy and records each token's log-probability.
+2. The **trainer** recomputes those log-probabilities with its own kernels and takes a gradient step.
+
+If the two disagree, because the engine used split-K at batch 37 and the trainer didn't, the samples come from a slightly different
+policy than the one being trained. On-policy RL has quietly become **off-policy**. Thinking Machines measured the KL divergence
+between sampler and trainer log-probabilities at around 0.001, with spikes. Without a correction such as importance weighting, their
+training run's reward collapsed partway through, with a KL spike at the same time. With bitwise-identical numerics in both, the KL
+was exactly 0.
+
+That takes a stronger property than batch invariance: the **same kernels** in both systems, so the order of every reduction matches.
+The vLLM post on bitwise-consistent RL in the reading list does this by making vLLM and TorchTitan share kernel implementations.
+
+The three properties, from weakest to strongest:
+
+| Property | Means | Typical status |
+|---|---|---|
+| Run-to-run deterministic | same batch in, same bits out | true of most forward passes already |
+| Batch-invariant | a request's bits don't depend on the rest of its batch | needs special kernels; costs some throughput |
+| Train–inference consistent | the engine's bits equal the trainer's bits | needs the *same* batch-invariant kernels on both sides |
+
+Other users of determinism:
+
+- **Evaluation**: reproducible benchmark scores ([13.5](/learn/m13/benchmark-pitfalls)).
+- **Debugging**: a regression you can replay exactly.
+- **Caching**: response caches keyed on the prompt.
+
+Temperature above zero also needs a seeded random generator **per request**. A global one makes the draws depend on how requests were
+interleaved, which is the batch problem again, through a different door.
+
+<Callout type="note" title="Exercises">
+  1. Find where the bits change in part 3: print the batch sizes at which row 0's bits switch. Then run with
+     `CUBLAS_WORKSPACE_CONFIG=:0:0`, which takes away the workspace split-K needs, and see whether the switch points move.
+  2. Make an RMSNorm that is **not** batch-invariant: for batches under 8, split each row's sum into 4 partial sums. Show the effect on
+     row 0's bits, then fix it.
+  3. Retune `mm_invariant` for large $M$ (try BM = BN = 128, BK = 32, more stages), keeping one configuration for all $M$. How close
+     to cuBLAS can you get at $M = 2048$ while staying invariant?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 1 (Thinking Machines on nondeterminism, SGLang deterministic inference) and Section 8 (vLLM bitwise-consistent RL, the training–inference mismatch analysis)." />
+  <SourceCard id="TTFT" note="Weeks 3 and 5: measuring a service, where reproducibility starts to matter." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'The lab runs x[0] @ W fifty times and gets identical bits every time, but row 0 of X[:M] @ W changes with M. What is the main source of nondeterminism a user of an LLM endpoint sees?',
+      options: [
+        'Atomic adds in the forward pass',
+        'Thread scheduling changes the reduction order from run to run',
+        'The batch size, which depends on other users\' traffic, changes which reduction strategy kernels use',
+        'Random number generators in greedy decoding',
+      ],
+      answer: 2,
+      explain: 'The forward pass is run-to-run deterministic. It isn\'t batch-invariant, and the batch is set by server load.',
+    },
+    {
+      q: 'Why do fast matmul libraries use split-K for small batch sizes?',
+      options: [
+        'To use less memory',
+        'With few rows there are too few output tiles to fill the GPU, so splitting the reduction dimension creates more parallel work',
+        'Because tensor cores require it',
+        'To make results deterministic',
+      ],
+      answer: 1,
+      explain: 'Split-K trades a different summation order for more parallelism. That is good for speed, but it makes the result depend on M.',
+    },
+    {
+      q: 'For split-KV decode attention, which choice keeps a request batch-invariant?',
+      options: [
+        'Always split the KV cache into exactly 8 parts',
+        'Choose the number of splits that fills the GPU',
+        'Always split the KV cache into chunks of a fixed size, such as 256 tokens',
+        'Never cache KV',
+      ],
+      answer: 2,
+      explain: 'A fixed number of splits, or a number chosen to fill the GPU, changes chunk boundaries with load. A fixed chunk size gives each position the same reduction order every time.',
+    },
+    {
+      q: 'Why can a mismatch between inference and training numerics destabilize RL?',
+      options: [
+        'It makes the model larger',
+        'The samples come from a slightly different policy than the one being trained, so on-policy RL becomes off-policy without anyone accounting for it',
+        'It changes the tokenizer',
+        'It disables the KV cache',
+      ],
+      answer: 1,
+      explain: 'The log-probabilities the engine sampled with differ from those the trainer computes. Thinking Machines saw a KL around 0.001 with spikes, and a reward collapse without importance weighting.',
+    },
+  ]}
+/>

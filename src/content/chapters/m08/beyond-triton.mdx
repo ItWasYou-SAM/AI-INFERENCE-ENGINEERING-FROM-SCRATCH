@@ -1,0 +1,265 @@
+---
+summary: "Triton was the first popular way to write fast GPU kernels without managing threads. It is no longer the only one. Helion sits one level above it and writes the Triton for you. cuTile is NVIDIA's own tile model, and CuTe DSL is one level below, with explicit layouts and Python syntax. This chapter writes the same row softmax four ways on our laptop GPU, reads what one of them compiles to, and lays out which tool decides what, so you can choose one for the next kernel you need."
+duration: 30 min
+objectives:
+  - Place CUDA C++, CuTe DSL, Triton, cuTile and Helion on one ladder, by what each makes you decide and what it decides for you
+  - Write a row softmax in Triton, Helion and cuTile, and check that all three reach the same bandwidth
+  - Read the Triton that Helion generates, and explain what its autotuner searches over
+  - Explain what a CuTe layout is, and why vectorizing an element-wise kernel changed nothing on our GPU but matters on an H100
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[8.6](/learn/m08/triton) made Triton your main tool. You write a program for one *block* of data, and the compiler handles threads,
+shared memory and the instruction-level details. In this module's labs that was enough to match or beat hand-written CUDA for norms,
+softmax and attention.
+
+Since then three more ways to write kernels have become common, and they sit both above and below Triton. You'll meet all of them in
+inference code. Helion kernels appear in PyTorch's own examples, and FlashAttention 4 and Tri Dao's QuACK kernels are written in CuTe
+DSL. NVIDIA added cuTile to CUDA itself in CUDA 13.1. This chapter gives you enough of each to read it, run it and choose between them.
+
+## The ladder
+
+Each tool decides some things for you and makes you decide the rest:
+
+| | You decide | The tool decides |
+|---|---|---|
+| **CUDA C++** ([Module 4](/learn/m04/kernels-are-not-functions)) | everything: threads, shared memory, layouts, pipelines | nothing beyond register allocation |
+| **CuTe DSL** (CUTLASS 4) | threads and layouts, explicitly, through layout algebra | Python syntax, JIT compilation, layout arithmetic |
+| **Triton** | the work of one block: block size, loads, masks | threads within the block, shared memory, swizzles, much of the pipelining |
+| **cuTile** (CUDA 13.1+) | tiles as values: load a tile, compute on it, store it | threads, memory, which instructions to use (including TMA and tensor cores where available) |
+| **Helion** | the algorithm, in PyTorch ops inside a tile loop | the Triton code, *and* its configuration, by autotuning |
+
+Moving up the ladder means writing less code and giving the compiler more control. Moving down means more code and more control
+for you. Choosing a tool means deciding which decisions you want to make yourself for this kernel.
+
+## Lab: one softmax, four ways 🔴
+
+`labs/m08/8.9/dsls.py` runs the same row softmax over a 4096 × 4096 FP16 matrix in PyTorch, hand-written Triton, Helion and cuTile.
+It checks each against PyTorch and times it on the RTX 3050:
+
+```bash
+pip install torch triton helion cuda-tile nvidia-cutlass-dsl
+python labs/m08/8.9/dsls.py
+```
+
+```text title="output (RTX 3050 Laptop, ~168 GB/s peak; performance power profile)"
+1. Row softmax, 4096 x 4096 FP16 on NVIDIA GeForce RTX 3050 6GB Laptop GPU
+   implementation   max err      time    GB/s  kernel lines
+   PyTorch          0.0e+00   0.669ms     100             -
+   Triton           3.8e-06   0.439ms     153             8
+   Helion           3.8e-06   0.441ms     152             5
+   cuTile           3.8e-06   0.438ms     153             5
+```
+
+All three kernels reach **153 GB/s, about 90% of the GPU's bandwidth**, and beat PyTorch's general-purpose softmax by 1.5×. Softmax
+is memory-bound ([5.7](/learn/m05/softmax-kernels)), so once each byte is read and written exactly once, there is nothing left to win.
+What differs is how much you had to write and decide.
+
+### Triton: you write the block
+
+```python title="Triton"
+@triton.jit
+def softmax_triton_kernel(x_ptr, y_ptr, n_cols, stride, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    v = tl.load(x_ptr + row * stride + cols, mask=mask, other=-float("inf")).to(tl.float32)
+    v = v - tl.max(v, axis=0)
+    e = tl.exp(v)
+    y = e / tl.sum(e, axis=0)
+    tl.store(y_ptr + row * stride + cols, y.to(tl.float16), mask=mask)
+```
+
+You compute pointers and masks, and you choose `BLOCK` and `num_warps` in the launch wrapper.
+
+### Helion: you write PyTorch, it writes Triton
+
+```python title="Helion"
+@helion.kernel(config=helion.Config(block_sizes=[1], num_warps=8))
+def softmax_helion(x: torch.Tensor) -> torch.Tensor:
+    n, _ = x.size()
+    out = torch.empty_like(x)
+    for tile_n in hl.tile(n):
+        out[tile_n, :] = torch.nn.functional.softmax(x[tile_n, :], dim=1)
+    return out
+```
+
+The code outside `hl.tile` runs on the host. The body of the loop runs on the GPU, one tile per program, and it is ordinary PyTorch.
+There are no pointers, masks or strides. The lab prints what Helion generated:
+
+```python title="generated by Helion (the kernel; the host wrapper is omitted)"
+@triton.jit
+def _helion_softmax_helion(x, out, _RDIM_SIZE_1: tl.constexpr):
+    pid_0 = tl.program_id(0)
+    offset_0 = pid_0
+    indices_0 = offset_0 + tl.zeros([1], tl.int32)
+    indices_1 = tl.arange(0, _RDIM_SIZE_1).to(tl.int32)
+    load = tl.load(x + (indices_0[:, None] * 4096 + (0 + indices_1)[None, :] * 1), None)
+    v_0 = tl.cast(load, tl.float32)
+    amax = tl.cast(tl.reshape(helion_triton_helpers.max_propagate_nan(v_0, 1), [_BLOCK_SIZE_0, 1]), tl.float32)
+    v_1 = v_0 - amax
+    v_2 = libdevice.exp(v_1)
+    sum_1 = tl.cast(tl.reshape(tl.sum(v_2.to(tl.float32), 1), [_BLOCK_SIZE_0, 1]), tl.float32)
+    v_3 = v_2 / sum_1
+    v_4 = tl.cast(v_3, tl.float16)
+    tl.store(out + (indices_0[:, None] * 4096 + (0 + indices_1)[None, :] * 1), v_4, None)
+```
+
+It is almost line for line the Triton kernel above. Helion specialized it to the input's shape (the `4096` strides are constants) and
+upcast to FP32 for the reductions.
+
+The `config=` argument is where Helion differs most from Triton. Leave it out, and the first call **autotunes**: Helion searches over
+block sizes, warps, stages, loop orders, and whether to index with plain pointers, block pointers or TMA descriptors. It compiles and
+times each candidate, then keeps the fastest. That search can take minutes, which is why the lab passes a fixed configuration. In
+production you autotune once per shape and save the winning `Config` with the code.
+
+### cuTile: tiles are values
+
+```python title="cuTile"
+@ct.kernel
+def softmax_tile_kernel(x, y, n_cols: ct.Constant[int]):
+    row = ct.bid(0)
+    v = ct.load(x, index=(row, 0), shape=(1, n_cols)).astype(ct.float32)
+    v = v - ct.max(v, axis=1, keepdims=True)
+    e = ct.exp(v)
+    ct.store(y, index=(row, 0), tile=(e / ct.sum(e, axis=1, keepdims=True)).astype(ct.float16))
+```
+
+cuTile is closer to Triton than to Helion: you still write one block's work. The difference is that you never see an address. You load
+a **tile** by its tile index (`index=(row, 0)`) and shape, compute on it as a value, and store it. The compiler lowers this to CUDA Tile
+IR, NVIDIA's MLIR-based intermediate representation. Because tiles are first-class, it can choose TMA, tensor-core instructions, and
+data movement suited to each architecture. That is the portability cuTile is for: the same kernel lowered well on Ampere, Hopper and
+Blackwell. The version used here (1.8.1) runs on our sm_86 laptop GPU. Check the release notes for the architectures your version
+supports.
+
+## CuTe DSL: layouts are the program
+
+CuTe sits at the bottom of the ladder, under CUTLASS 3 and 4, and in Python form as CuTe DSL. It doesn't hide threads. Instead, it
+gives you an algebra for describing how data maps to them.
+
+A CuTe **layout** is a shape and a stride, written `shape:stride`. A 4096 × 4096 row-major matrix is `(4096,4096):(4096,1)`: element
+$(i, j)$ is at offset $4096i + j$. CuTe's operations transform layouts:
+
+- `zipped_divide(layout, (1, 8))` splits a matrix into 1 × 8 tiles and returns a layout with two modes: *which element inside a
+  tile* and *which tile*.
+- Partitioning a layout over threads assigns tiles to threads.
+- Composing layouts expresses swizzles ([6.4](/learn/m06/bank-conflicts)) and tensor-core fragment shapes as plain layout arithmetic.
+
+The lab's second part uses the first of these on an element-wise add:
+
+```python title="CuTe DSL: give each thread a (1, 8) tile"
+@cute.jit
+def add_vec(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor):
+    gA, gB, gC = (cute.zipped_divide(t, (1, 8)) for t in (mA, mB, mC))
+    add_vec_kernel(gA, gB, gC).launch(grid=(cute.size(gC, mode=[1]) // 256, 1, 1), block=(256, 1, 1))
+
+@cute.kernel
+def add_vec_kernel(gA: cute.Tensor, gB: cute.Tensor, gC: cute.Tensor):
+    ...
+    a = gA[(None, (i // n, i % n))].load()   # mode 0 = all 8 values of tile i: one 16-byte load
+    b = gB[(None, (i // n, i % n))].load()
+    gC[(None, (i // n, i % n))] = a + b
+```
+
+```text title="output"
+2. CuTe DSL element-wise add, 4096 x 4096 FP16 (3 x 34 MB moved)
+   1 element / thread     correct=True  0.638 ms  158 GB/s
+   (1, 8) tile / thread   correct=True  0.641 ms  157 GB/s
+   torch.add                            0.640 ms  157 GB/s
+```
+
+Vectorizing made no difference here, and that is worth understanding rather than skipping. The vector version issues one 16-byte
+load where the naive version issues eight 2-byte loads, which is 8× fewer memory instructions. Both still saturate DRAM, because our GPU
+has little bandwidth per SM to saturate: about 168 GB/s over 20 SMs, or roughly 8 GB/s per SM. An H100 has 3.35 TB/s over 132 SMs,
+about 25 GB/s per SM. There, each SM must issue three times as many bytes per cycle to keep up, and instruction count becomes the
+limit sooner. The same applies to the softmax above: tricks that are free on a small GPU become necessary on a big one.
+
+That is CuTe's case in general. It costs the most code of anything on the ladder, and it is what you need for the last 10–20% on
+Hopper and Blackwell, where kernels are the warp-specialized dataflow programs of [6.9](/learn/m06/hopper-blackwell). FlashAttention 4,
+which targets Blackwell, is written in CuTe DSL for that reason.
+
+## Choosing
+
+| If you need… | Reach for |
+|---|---|
+| A fused element-wise or reduction kernel, or a variant of an existing one | **Triton**. It's what vLLM and SGLang write most custom kernels in, and the ecosystem is deepest. |
+| Many variants of one kernel (shapes, dtypes, masks), or a quick fusion without hand-tuning | **Helion**. Write it once in PyTorch terms and let the autotuner fit each shape. |
+| Tile-level code that NVIDIA's compiler maps to each generation's features | **cuTile**. It is newer than the others, so check feature coverage for your kernel. |
+| Peak GEMM or attention on Hopper/Blackwell: TMA, WGMMA/tcgen05, warp specialization | **CuTe DSL** (or CUTLASS C++). It makes you decide everything, and that is the point. |
+| None of the above beats the library | **cuBLAS, cuDNN, FlashInfer**. The best kernel is often one you don't write. |
+
+<Callout type="insight">
+  The tools differ less in what they *can* express than in who decides. Triton, Helion and cuTile all hit the same 153 GB/s on a
+  memory-bound kernel, because there the decisions don't matter much. They diverge on compute-bound kernels on new hardware, where the
+  decisions are the whole problem.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Remove the `config=` from `softmax_helion` and let it autotune. How long does the search take, which configuration wins, and is it
+     faster than the fixed one?
+  2. Write RMSNorm ([8.1](/learn/m08/norms-fused-residual)) in Helion and cuTile. Compare the kernel lengths with your 8.1 Triton
+     version, and time all three.
+  3. Change the CuTe tile to `(1, 4)` and `(1, 16)`. Which still compile, and what happens to correctness and speed? Look up the widest
+     load a single thread can issue on sm_86, and check it against what compiled.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 11 (Helion, its flex-attention example, CUDA Tile IR, cuTile samples) and Section 5 (CuTe layouts, CuTe DSL, CUDA Tile announcement)." />
+  <SourceCard id="FREGLY" note="The torch.compile and Triton chapter: where generated kernels come from." />
+  <SourceCard id="CUDA100" note="The CUDA kernels these DSLs abstract over." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What does Helion decide that Triton leaves to you?',
+      options: [
+        'Nothing: Helion is a different name for Triton',
+        'The Triton code itself, including pointers and masks, and its configuration (block sizes, warps, stages, indexing mode) through autotuning',
+        'Which GPU to run on',
+        'The numerical result',
+      ],
+      answer: 1,
+      explain: 'You write PyTorch ops inside hl.tile loops. Helion generates the Triton and, without a fixed config, searches for the fastest configuration.',
+    },
+    {
+      q: 'Triton, Helion and cuTile all reach about 153 GB/s on the softmax. Why can none of them do much better?',
+      options: [
+        'They all compile to the same binary',
+        'Softmax is memory-bound: with each byte read and written once, they are at about 90% of the GPU\'s bandwidth',
+        'The GPU throttles Python kernels',
+        'FP16 is limited to 153 GB/s',
+      ],
+      answer: 1,
+      explain: 'At the bandwidth ceiling, the remaining 10% is DRAM efficiency, not code. The tools differ more on compute-bound kernels.',
+    },
+    {
+      q: 'In CuTe, what does zipped_divide(tensor, (1, 8)) give you?',
+      options: [
+        'A copy of the tensor in 8 pieces',
+        'A layout with two modes: the 8 elements inside a tile, and which tile, so each thread can be given one tile',
+        'A tensor divided by 8',
+        'Eight threads per element',
+      ],
+      answer: 1,
+      explain: 'Layouts are shape:stride maps. Dividing one gives a tiled view with no data movement, which is how CuTe assigns vectors to threads.',
+    },
+    {
+      q: 'Vectorizing the CuTe add (8 elements per thread) didn\'t speed it up on the RTX 3050. Why could it on an H100?',
+      options: [
+        'The H100 has larger registers',
+        'The H100 has about 3× more DRAM bandwidth per SM, so each SM must move more bytes per cycle, and issuing 8× fewer memory instructions starts to matter',
+        'FP16 is faster on Hopper',
+        'The H100 has no L2 cache',
+      ],
+      answer: 1,
+      explain: 'About 8 GB/s per SM is easy to saturate with 2-byte loads. About 25 GB/s per SM is not, and wide loads cut the instruction count that limits it.',
+    },
+  ]}
+/>
