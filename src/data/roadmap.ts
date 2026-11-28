@@ -167,6 +167,7 @@ export const levels: Level[] = [
           c('6.6', 'latency-hiding-ilp', 'Latency hiding and instruction-level parallelism', { lab: 'gpu-required' }),
           c('6.7', 'tensor-cores-mixed-precision', 'Tensor cores and mixed precision', { lab: 'gpu-required' }),
           c('6.8', 'reading-ptx-sass', 'Reading PTX and SASS', { lab: 'gpu-required' }),
+          c('6.9', 'hopper-blackwell', 'Hopper and Blackwell: TMA, WGMMA and warp specialization', { interactive: true }),
         ],
       },
       {
@@ -201,6 +202,7 @@ export const levels: Level[] = [
           c('8.6', 'triton', 'Triton for kernel authors', { lab: 'gpu-required' }),
           c('8.7', 'torch-compile-cuda-graphs', 'torch.compile and CUDA Graphs', { lab: 'gpu-required' }),
           c('8.8', 'fused-qkv-rope-kv', 'Fused QKV + RoPE + KV-cache update', { lab: 'gpu-required' }),
+          c('8.9', 'beyond-triton', 'Beyond Triton: Helion, CuTe DSL and cuTile', { lab: 'gpu-required' }),
         ],
       },
     ],
@@ -224,6 +226,8 @@ export const levels: Level[] = [
           c('9.5', 'split-kv-flash-decoding', 'Split-KV and FlashDecoding', { interactive: true }),
           c('9.6', 'kv-cache-quantization', 'KV-cache quantization', { lab: 'gpu-optional' }),
           c('9.7', 'sinks-sliding-window-eviction', 'Sliding windows, attention sinks and eviction', { interactive: true }),
+          c('9.8', 'kv-offloading-tiers', 'KV beyond HBM: offloading and tiered caches', { interactive: true }),
+          c('9.9', 'linear-attention-ssm-hybrids', 'No KV cache to grow: linear attention, SSMs and hybrids'),
         ],
       },
       {
@@ -241,6 +245,7 @@ export const levels: Level[] = [
           c('10.6', 'sglang-vs-vllm', 'SGLang vs vLLM'),
           c('10.7', 'deploy-openai-compatible', 'Lab: deploy a 7–8B model behind an OpenAI-compatible API', { lab: 'gpu-required' }),
           c('10.8', 'mini-engine', 'Lab: build a mini engine (paged KV + continuous batching)', { lab: 'cpu' }),
+          c('10.9', 'requests-take-hours', 'Case study: why requests take hours under load', { lab: 'cpu' }),
         ],
       },
       {
@@ -255,6 +260,7 @@ export const levels: Level[] = [
           c('11.3', 'speculative-decoding', 'Speculative decoding: draft, verify, accept', { interactive: true }),
           c('11.4', 'eagle-medusa', 'EAGLE- and Medusa-style variants'),
           c('11.5', 'speculation-crossover', 'When speculation stops paying off: the QPS crossover', { lab: 'gpu-required' }),
+          c('11.6', 'structured-output', 'Structured output: grammars, token masks and XGrammar', { interactive: true, lab: 'cpu' }),
         ],
       },
       {
@@ -275,6 +281,7 @@ export const levels: Level[] = [
           c('12.4', 'w4a16-kernel', 'A W4A16 matmul kernel', { lab: 'gpu-required' }),
           c('12.5', 'fp8-serving', 'Serving in FP8', { lab: 'gpu-required' }),
           c('12.6', 'quantization-shootout', 'Lab: FP16 vs FP8 vs INT4 throughput and quality', { lab: 'gpu-required' }),
+          c('12.7', 'microscaling-mxfp8-nvfp4', 'Microscaling: MXFP8 and NVFP4', { interactive: true }),
         ],
       },
       {
@@ -289,6 +296,7 @@ export const levels: Level[] = [
           c('13.3', 'prometheus-grafana', 'Prometheus and Grafana for vLLM', { lab: 'gpu-required' }),
           c('13.4', 'load-testing', 'Load testing with GuideLLM and vllm bench serve', { lab: 'gpu-required' }),
           c('13.5', 'benchmark-pitfalls', 'Benchmarking pitfalls and reproducibility'),
+          c('13.6', 'determinism-batch-invariance', 'Determinism and batch invariance', { lab: 'gpu-optional' }),
         ],
       },
     ],
@@ -311,6 +319,7 @@ export const levels: Level[] = [
           c('14.4', 'data-parallel-replicas', 'Data parallelism and replicas'),
           c('14.5', 'moe-expert-parallelism', 'MoE: gating, grouped GEMM and expert parallelism', { interactive: true }),
           c('14.6', 'interconnects', 'Interconnects: NVLink, InfiniBand and RDMA'),
+          c('14.7', 'wide-ep-moe-balancing', 'Wide expert parallelism and MoE load balancing', { interactive: true }),
         ],
       },
       {
@@ -346,6 +355,7 @@ export const levels: Level[] = [
           c('16.4', 'control-plane-llm-d', 'From engine to control plane: llm-d and the execution planner'),
           c('16.5', 'bottleneck-migration', 'Bottleneck migration'),
           c('16.6', 'reading-the-frontier', 'Reading the frontier: arXiv cs.DC, MLSys and OSDI'),
+          c('16.7', 'hardware-beyond-nvidia', 'Inference hardware beyond NVIDIA'),
         ],
       },
       {

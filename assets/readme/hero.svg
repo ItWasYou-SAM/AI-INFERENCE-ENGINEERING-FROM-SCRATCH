@@ -28,7 +28,7 @@
     <text x="64" y="300" font-family="Georgia, 'Times New Roman', serif" font-size="22" fill="#3b2a1a">How LLMs are served, from GPU memory to KV caches,</text>
     <text x="64" y="330" font-family="Georgia, 'Times New Roman', serif" font-size="22" fill="#3b2a1a">batching and routing. Explained, animated, coded.</text>
     <line x1="64" y1="356" x2="640" y2="356" stroke="#7a6448" stroke-opacity="0.5"/>
-    <text x="64" y="382" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#7a6448">4 levels · 18 modules · 109 chapters · CPU-first labs</text>
+    <text x="64" y="382" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#7a6448">4 levels · 18 modules · 119 chapters · CPU-first labs</text>
   </g>
   <g id="decode-sketch">
     <rect x="760" y="170" width="96" height="12" rx="2" fill="#f1e6cf" stroke="#3b2a1a" stroke-width="1.6"/><rect x="760" y="184" width="96" height="12" rx="2" fill="#f1e6cf" stroke="#3b2a1a" stroke-width="1.6"/><rect x="760" y="198" width="96" height="12" rx="2" fill="#f1e6cf" stroke="#3b2a1a" stroke-width="1.6"/><rect x="760" y="212" width="96" height="12" rx="2" fill="#f1e6cf" stroke="#3b2a1a" stroke-width="1.6"/><rect x="760" y="226" width="96" height="12" rx="2" fill="#f1e6cf" stroke="#3b2a1a" stroke-width="1.6"/><rect x="760" y="240" width="96" height="12" rx="2" fill="#f1e6cf" stroke="#3b2a1a" stroke-width="1.6"/>

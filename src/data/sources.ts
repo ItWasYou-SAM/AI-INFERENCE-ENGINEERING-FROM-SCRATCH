@@ -1,4 +1,4 @@
-export type SourceId = 'BGE' | 'TTFT' | 'CUDA100' | 'ROUTER' | 'MOHITH' | 'XPOST' | 'ICP' | 'FREGLY';
+export type SourceId = 'BGE' | 'TTFT' | 'CUDA100' | 'ROUTER' | 'MOHITH' | 'XPOST' | 'ICP' | 'FREGLY' | 'AIR';
 
 export interface Source {
   id: SourceId;
@@ -81,5 +81,14 @@ export const sources: Record<SourceId, Source> = {
     kind: 'book',
     description:
       'Optimizing training and inference workloads with GPUs, CUDA and PyTorch: GPU architecture, memory access, occupancy, pipelining, PyTorch profiling, torch.compile/Triton, and disaggregated multinode inference.',
+  },
+  AIR: {
+    id: 'AIR',
+    title: 'AI Inference Resources',
+    author: 'AER Labs community',
+    kind: 'repo',
+    url: 'https://github.com/aerlabsAI/ai-inference-resources',
+    description:
+      'A community-curated, tiered list of about 300 links on LLM serving, GPU kernels, quantization and distributed inference. The further-reading list at the end of each chapter is picked from it, and each pick is checked.',
   },
 };

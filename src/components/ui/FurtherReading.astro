@@ -1,0 +1,52 @@
+---
+/** Further reading for one chapter, from src/data/reading.ts. Rendered by ChapterLayout; renders nothing if empty. */
+import { readingFor, tierMeta, kindGlyph, READING_CHECKED } from '../../data/reading';
+
+interface Props {
+  chapterId: string;
+}
+const items = readingFor(Astro.props.chapterId);
+const host = (u: string) => new URL(u).hostname.replace(/^www\./, '');
+---
+
+{
+  items.length > 0 && (
+    <section class="mt-14 max-w-[42rem]" aria-labelledby="further-reading">
+      <h2 id="further-reading" class="text-2xl">
+        Further reading
+      </h2>
+      <p class="mt-2 text-sm text-ink-soft">
+        Picked from the{' '}
+        <a href="https://github.com/aerlabsAI/ai-inference-resources" target="_blank" rel="noopener" class="underline">
+          AER Labs inference resources
+        </a>{' '}
+        list and checked on {READING_CHECKED}. <a href="/sources#reading" class="underline">All reading →</a>
+      </p>
+      <ul class="mt-5 space-y-3">
+        {items.map((e) => (
+          <li>
+            <a
+              href={e.url}
+              target="_blank"
+              rel="noopener"
+              class="sheet group flex gap-3 p-4 no-underline transition-transform duration-300 hover:-translate-y-0.5"
+            >
+              <span class="font-display text-xl leading-none text-blue" aria-hidden="true">
+                {kindGlyph[e.kind]}
+              </span>
+              <span class="min-w-0">
+                <span class="eyebrow block">
+                  {tierMeta[e.tier].label} · {e.kind} · {host(e.url)}
+                  {e.vendor && <span title="Written by a company about its own product: treat its numbers as claims."> · vendor</span>}
+                </span>
+                <span class="block font-display text-base leading-snug text-ink group-hover:underline">{e.title}</span>
+                <span class="block text-xs text-ink-soft">{e.author}</span>
+                <span class="mt-1.5 block text-sm text-ink-soft">{e.why}</span>
+              </span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}

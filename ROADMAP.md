@@ -2,7 +2,7 @@
 
 > Generated from `src/data/roadmap.ts` by `npm run roadmap`. Do not edit by hand.
 
-4 levels · 18 modules · 109 chapters.
+4 levels · 18 modules · 119 chapters.
 
 Each chapter follows the same arc: **Concept → Animation / interactive → Code lab → Sources → Quiz**.
 
@@ -20,6 +20,7 @@ Lab tags: 🟢 CPU or browser · 🟡 GPU optional · 🔴 GPU required (Colab o
 | `XPOST` | [Akshay Pachaar on X](https://x.com/akshay_pachaar/status/2020840784782913605) — Akshay Pachaar *(placeholder)* | post |
 | `ICP` | [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) — Twinkll Sisodia | paper |
 | `FREGLY` | *AI Systems Performance Engineering* — Chris Fregly | book |
+| `AIR` | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) — AER Labs community | repo |
 
 ## Level 1 — Beginner: "What is inference, and why is it hard?"
 
@@ -117,6 +118,7 @@ _From a naive matmul to a tiled, tensor-core-aware kernel._
 - **6.6** Latency hiding and instruction-level parallelism 🔴
 - **6.7** Tensor cores and mixed precision 🔴
 - **6.8** Reading PTX and SASS 🔴
+- **6.9** Hopper and Blackwell: TMA, WGMMA and warp specialization ✨
 
 ### M7 · Profiling: measure, don't guess
 
@@ -144,6 +146,7 @@ _The kernels an LLM actually runs, plus Triton and torch.compile._
 - **8.6** Triton for kernel authors 🔴
 - **8.7** torch.compile and CUDA Graphs 🔴
 - **8.8** Fused QKV + RoPE + KV-cache update 🔴
+- **8.9** Beyond Triton: Helion, CuTe DSL and cuTile 🔴
 
 ## Level 3 — Advanced: "How do I build and tune a serving engine?"
 
@@ -160,6 +163,8 @@ _The memory that decides how many users you can serve._
 - **9.5** Split-KV and FlashDecoding ✨
 - **9.6** KV-cache quantization 🟡
 - **9.7** Sliding windows, attention sinks and eviction ✨
+- **9.8** KV beyond HBM: offloading and tiered caches ✨
+- **9.9** No KV cache to grow: linear attention, SSMs and hybrids
 
 ### M10 · Serving engine internals
 
@@ -175,6 +180,7 @@ _Schedulers, batching and prefix caching inside vLLM and SGLang._
 - **10.6** SGLang vs vLLM
 - **10.7** Lab: deploy a 7–8B model behind an OpenAI-compatible API 🔴
 - **10.8** Lab: build a mini engine (paged KV + continuous batching) 🟢
+- **10.9** Case study: why requests take hours under load 🟢
 
 ### M11 · Decoding and sampling
 
@@ -187,6 +193,7 @@ _How the next token is chosen, and how to choose several at once._
 - **11.3** Speculative decoding: draft, verify, accept ✨
 - **11.4** EAGLE- and Medusa-style variants
 - **11.5** When speculation stops paying off: the QPS crossover 🔴
+- **11.6** Structured output: grammars, token masks and XGrammar 🟢 ✨
 
 ### M12 · Quantization for inference
 
@@ -200,6 +207,7 @@ _Fewer bits, fewer bytes moved, more tokens per second._
 - **12.4** A W4A16 matmul kernel 🔴
 - **12.5** Serving in FP8 🔴
 - **12.6** Lab: FP16 vs FP8 vs INT4 throughput and quality 🔴
+- **12.7** Microscaling: MXFP8 and NVFP4 ✨
 
 ### M13 · Measurement and benchmarking
 
@@ -212,6 +220,7 @@ _TTFT, ITL, goodput and tail latency, measured honestly._
 - **13.3** Prometheus and Grafana for vLLM 🔴
 - **13.4** Load testing with GuideLLM and vllm bench serve 🔴
 - **13.5** Benchmarking pitfalls and reproducibility
+- **13.6** Determinism and batch invariance 🟡
 
 ## Level 4 — Expert: "How do I run inference at scale?"
 
@@ -227,6 +236,7 @@ _Splitting a model across GPUs, and what that costs in communication._
 - **14.4** Data parallelism and replicas
 - **14.5** MoE: gating, grouped GEMM and expert parallelism ✨
 - **14.6** Interconnects: NVLink, InfiniBand and RDMA
+- **14.7** Wide expert parallelism and MoE load balancing ✨
 
 ### M15 · Distributed serving and routing
 
@@ -253,6 +263,7 @@ _Cost per token, SLO goodput, and the move from engine to control plane._
 - **16.4** From engine to control plane: llm-d and the execution planner
 - **16.5** Bottleneck migration
 - **16.6** Reading the frontier: arXiv cs.DC, MLSys and OSDI
+- **16.7** Inference hardware beyond NVIDIA
 
 ### Capstone · Capstone: ship one service
 

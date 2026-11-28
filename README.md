@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="Inference Engineering, from Scratch: an open field guide, beginner to expert. How LLMs are served, from GPU memory to KV caches, batching and routing. 4 levels, 18 modules, 109 chapters, CPU-first labs." />
+  <img src="./assets/readme/hero.svg" width="100%" alt="Inference Engineering, from Scratch: an open field guide, beginner to expert. How LLMs are served, from GPU memory to KV caches, batching and routing. 4 levels, 18 modules, 119 chapters, CPU-first labs." />
 </p>
 
 <p align="center">
@@ -98,6 +98,7 @@ The course stands on these open resources and credits them in every chapter:
 | § | [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) | The control layer: vLLM + llm-d |
 | ❡ | *AI Systems Performance Engineering* (Chris Fregly) | GPU, CUDA and PyTorch performance |
 | ✳ | [Akshay Pachaar on X](https://x.com/akshay_pachaar/status/2020840784782913605) | *(to be added)* |
+| ⌥ | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) (AER Labs community) | The per-chapter further-reading lists |
 
 ## ✎ Write a chapter
 
@@ -111,10 +112,12 @@ The course stands on these open resources and credits them in every chapter:
 | Path | What |
 |:--|:--|
 | `src/data/roadmap.ts` | Single source of truth: levels → modules → chapters |
+| `src/data/reading.ts` | Further reading per chapter (curation rules at the top of the file) |
 | `src/content/chapters/` | Chapter text (MDX) |
 | `src/components/viz/` | Interactive figures |
 | `labs/` | Runnable lab code, by module and chapter |
 | `npm run roadmap` | Regenerates `ROADMAP.md` |
+| `npm run check-links` | Checks every source and reading URL |
 
 Built with Astro, React, Tailwind, Three.js, Motion and KaTeX.
 </details>
