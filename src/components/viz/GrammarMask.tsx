@@ -2,15 +2,16 @@ import { useMemo, useState } from 'react';
 
 /**
  * 11.6: step through decoding under a token mask.
- * Grammar: {"name":"<a-z>+","age":<0-9>+}  — a sequence of literal and character-class segments.
+ * Grammar: {"name":"<a-z>{1,10}","age":<0-9>{1,3}}  — a sequence of literal and character-class segments.
+ * The length caps keep every masked run finite: the stand-in model never chooses to stop on its own.
  * The "model" is a fixed pseudo-random scorer that knows nothing about JSON.
  */
-type Seg = { lit: string } | { cls: RegExp; label: string };
+type Seg = { lit: string } | { cls: RegExp; label: string; max: number };
 const SEGS: Seg[] = [
   { lit: '{"name":"' },
-  { cls: /[a-z]/, label: 'a name, a–z' },
+  { cls: /[a-z]/, label: 'a name, a–z, up to 10 letters', max: 10 },
   { lit: '","age":' },
-  { cls: /[0-9]/, label: 'digits' },
+  { cls: /[0-9]/, label: 'an age, up to 3 digits', max: 3 },
   { lit: '}' },
 ];
 
@@ -28,7 +29,7 @@ function step(s: St, ch: string): St {
       if (g.lit[off] === ch) return off + 1 === g.lit.length ? { seg: seg + 1, off: 0, n: 0 } : { seg, off: off + 1, n };
       return null;
     }
-    if (g.cls.test(ch)) return { seg, off: 0, n: n + 1 };
+    if (g.cls.test(ch) && n < g.max) return { seg, off: 0, n: n + 1 };
     if (n === 0) return null; // a class needs at least one character
     seg += 1; off = 0; n = 0; // leave the class and try the next segment
   }
@@ -102,7 +103,7 @@ export default function GrammarMask() {
           className={`${btn} border-blue text-blue disabled:opacity-40`}>next token →</button>
         <button type="button" disabled={ended || failed} onClick={() => {
           const out = [...picks];
-          for (let k = 0; k < 40; k++) {
+          for (let k = 0; k < 80; k++) {
             let s: St = START;
             for (const p of out) if (p !== EOS) s = walk(s, VOCAB[p]);
             if (!s || out[out.length - 1] === EOS) break;
