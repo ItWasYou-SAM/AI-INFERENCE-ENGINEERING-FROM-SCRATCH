@@ -1,5 +1,6 @@
 ---
 import { ClientRouter } from 'astro:transitions';
+import Analytics from '@vercel/analytics/astro';
 import '@fontsource-variable/fraunces/full.css';
 import '@fontsource-variable/source-serif-4';
 import '@fontsource-variable/jetbrains-mono';
@@ -54,6 +55,7 @@ const ogImage = new URL('/og.jpg', Astro.site).href;
       })();
     </script>
     <ClientRouter />
+    <Analytics />
   </head>
   <body>
     <SiteHeader />
