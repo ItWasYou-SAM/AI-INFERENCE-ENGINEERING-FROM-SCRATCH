@@ -126,6 +126,18 @@ The course stands on these open resources and credits them in every chapter:
 Built with Astro, React, Tailwind, Three.js, Motion and KaTeX.
 </details>
 
+## ✦ Star history
+
+<p align="center">
+  <a href="https://star-history.com/#ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date" />
+      <img alt="Star history chart for AI-INFERENCE-ENGINEERING-FROM-SCRATCH" src="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date" width="600" />
+    </picture>
+  </a>
+</p>
+
 <p align="center">❦</p>
 
 <p align="center"><img src="./assets/readme/home.jpg" width="720" alt="The course home page: paper-styled hero with an animated 3D GPU showing weights streaming from memory into compute cores." /></p>
