@@ -12,7 +12,7 @@ It runs the same 30-minute bursty workload under seven policies and prints laten
 import argparse
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 BLOCK = 16
 KV_BLOCKS = 2_400            # 38,400 tokens of KV: a small GPU, or a big model on a big one
@@ -42,6 +42,8 @@ class Req:
     preemptions: int = 0
     offloaded: int = 0        # tokens whose KV waits in CPU memory
     started: float | None = None
+    enqueued: float = 0.0     # when it last joined the waiting queue
+    queued: float = 0.0       # total time spent waiting, across every stay in the queue
 
     @property
     def target(self) -> int:  # tokens that must have KV before the next decode
@@ -97,6 +99,7 @@ def run(policy: str, reqs: list[Req], trace: bool = False):
             elif policy == "cap8k" and r.prompt > 8_192:
                 rejected.append(r)            # --max-model-len 8192: long documents go to another pool
             else:
+                r.enqueued = r.arrive         # it has been waiting since it arrived, mid-step or not
                 waiting.append(r)
 
         # 1. decode: every running request whose prompt is fully computed needs room for one more token
@@ -114,6 +117,7 @@ def run(policy: str, reqs: list[Req], trace: bool = False):
                     recomputed += victim.computed
                 victim.computed = 0
                 release(victim)
+                victim.enqueued = now
                 waiting.insert(0, victim)     # back to the front of the queue
                 if victim is r:
                     break
@@ -148,6 +152,7 @@ def run(policy: str, reqs: list[Req], trace: bool = False):
             r.blocks, free = need, free - need
             if r.started is None:
                 r.started = now
+            r.queued += now - r.enqueued
             if policy == "offload" and r.offloaded:
                 reload_ms += r.offloaded * T_RELOAD_TOK
                 r.computed, r.offloaded = r.offloaded, 0
@@ -207,7 +212,7 @@ def main():
         out, rejected, recomputed, prefill, samples = run("recompute" if policy == "fcfs-light" else policy, reqs, args.trace)
         done = [r for r in out if r.done is not None and r not in rejected]
         e2e = [(r.done - r.arrive) / 1000 for r in done]
-        queue = [(r.started - r.arrive) / 1000 for r in done]
+        queue = [r.queued / 1000 for r in done]      # all time spent waiting, including after preemptions
         pre = sum(r.preemptions for r in out)
         print(f"{policy:<11}{len(done):>7}{len(rejected):>6}{pct(e2e, 50):>9.1f}s{pct(e2e, 99):>9.0f}s{max(e2e):>9.0f}s"
               f"{pct(queue, 99):>10.0f}s{pre:>9}{100 * recomputed / max(prefill, 1):>11.0f}%")

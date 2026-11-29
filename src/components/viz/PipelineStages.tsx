@@ -105,7 +105,7 @@ export default function PipelineStages() {
         </div>
         <div className="rounded-md border border-rule bg-paper p-3">
           <dt className="text-ink-faint">time for {TILES} tiles</dt>
-          <dd className="text-lg">{s.span.toFixed(0)} <span className="text-xs text-ink-faint">(no stalls: {(TILES * Math.max(mma, load)).toFixed(0)})</span></dd>
+          <dd className="text-lg">{s.span.toFixed(0)} <span className="text-xs text-ink-faint">(no stalls: {(TILES * Math.max(mma + issue, load)).toFixed(0)})</span></dd>
         </div>
         <div className="rounded-md border border-rule bg-paper p-3">
           <dt className="text-ink-faint">shared memory for A+B</dt>

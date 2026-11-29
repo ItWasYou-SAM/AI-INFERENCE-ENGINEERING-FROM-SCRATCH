@@ -22,7 +22,8 @@ const TIERS = [
 const PEAK = 989e12; // H100 SXM dense BF16
 const LENS = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
 
-const fmt = (s: number) => (s >= 1 ? `${s.toFixed(2)} s` : s >= 1e-3 ? `${(s * 1e3).toFixed(s >= 0.1 ? 0 : 1)} ms` : `${(s * 1e6).toFixed(0)} µs`);
+const ms = (v: number) => (v >= 10 || Math.abs(v - Math.round(v)) < 1e-9 ? v.toFixed(0) : v.toFixed(1));
+const fmt = (s: number) => (s >= 1 ? `${s.toFixed(2)} s` : s >= 1e-3 ? `${ms(s * 1e3)} ms` : `${(s * 1e6).toFixed(0)} µs`);
 const fmtB = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${(b / 1e6).toFixed(0)} MB`);
 
 export default function KVTierCalculator() {

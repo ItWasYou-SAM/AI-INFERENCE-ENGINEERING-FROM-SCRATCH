@@ -70,6 +70,8 @@ if dev == "cuda":
 
     def mm_invariant(x, w, BM=64, BN=64, BK=64):
         M, K = x.shape
+        # the kernel masks rows (M) only, so K and N must be whole tiles
+        assert K % BK == 0 and w.shape[1] % BN == 0, "mm_invariant needs K % BK == 0 and N % BN == 0"
         y = torch.empty(M, w.shape[1], device=x.device, dtype=x.dtype)
         grid = (triton.cdiv(M, BM), triton.cdiv(w.shape[1], BN))
         mm_kernel[grid](x, w, y, M, w.shape[1], K, *x.stride(), *w.stride(), *y.stride(), BM=BM, BN=BN, BK=BK,
