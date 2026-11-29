@@ -158,7 +158,7 @@ vocab = [EOS] + ALPHABET[:]
 vocab += ['{"', '":', '", "', '": "', '": ', ', "', '"]', '["', '"}', '}', '{', '"', ', ', ' "', '":"', '\n', '  ',
           "name", "age", "tags", '"name', '"age', '"tags', "null", "true", "false"]
 syllables = ["an", "el", "or", "ta", "mi", "ka", "ri", "lo", "en", "is", "on", "ar", "us", "ne", "ve", "da"]
-while len(vocab) < 32_000:   # filler tokens: words, numbers, and mixed junk like a real BPE vocab
+for _ in range(32_000 - len(vocab)):   # 32K draws of filler: words, numbers and junk, like a real BPE vocab
     k = rng.random()
     if k < 0.5:
         w = "".join(rng.choice(syllables) for _ in range(rng.randint(1, 4)))
@@ -168,7 +168,7 @@ while len(vocab) < 32_000:   # filler tokens: words, numbers, and mixed junk lik
     else:
         vocab.append("".join(rng.choice(string.ascii_letters + string.digits + ' .,:;"{}[]_-')
                              for _ in range(rng.randint(2, 6))))
-vocab = list(dict.fromkeys(vocab))
+vocab = list(dict.fromkeys(vocab))      # drop duplicate draws: about 23K distinct tokens remain
 V = len(vocab)
 
 
