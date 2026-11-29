@@ -22,6 +22,7 @@
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
     "@tailwindcss/vite": "^4.3.5",
+    "@vercel/analytics": "^2.0.1",
     "astro": "^7.4.1",
     "astro-expressive-code": "^0.44.4",
     "katex": "^0.19.1",
