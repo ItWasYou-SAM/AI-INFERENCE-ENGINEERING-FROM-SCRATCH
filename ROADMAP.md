@@ -154,15 +154,15 @@ _The kernels an LLM actually runs, plus Triton and torch.compile._
 
 _The memory that decides how many users you can serve._
 
-**Sources:** `MOHITH` (KV size, memory budget, capacity equation), `CUDA100` (Days 35, 47, 74, 93, 100)
+**Sources:** `MOHITH` (KV size, memory budget, capacity equation), `CUDA100` (Days 38, 47, 66, 100)
 
 - **9.1** How big is the KV cache? The capacity equation 🟢 ✨
 - **9.2** MQA, GQA and MLA ✨
 - **9.3** PagedAttention and block tables 🟢 ✨
 - **9.4** Variable-length batches (cu_seqlens) 🟡
-- **9.5** Split-KV and FlashDecoding ✨
+- **9.5** Split-KV and FlashDecoding 🔴 ✨
 - **9.6** KV-cache quantization 🟡
-- **9.7** Sliding windows, attention sinks and eviction ✨
+- **9.7** Sliding windows, attention sinks and eviction 🟡 ✨
 - **9.8** KV beyond HBM: offloading and tiered caches ✨
 - **9.9** No KV cache to grow: linear attention, SSMs and hybrids 🟢
 

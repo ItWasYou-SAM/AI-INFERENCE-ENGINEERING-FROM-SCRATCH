@@ -1,0 +1,147 @@
+---
+summary: "The KV cache is per KV head, not per query head. So the cheapest way to shrink it is to have fewer KV heads: let several query heads share one (GQA), or all of them (MQA), or cache a compressed latent that every head is rebuilt from (MLA). This chapter compares the four on real model configs, from 512 KiB per token down to 8, and measures the one thing that changes for a kernel: how many bytes a decode step reads."
+duration: 25 min
+objectives:
+  - Explain why the KV cache scales with the number of KV heads, and what MQA and GQA change
+  - Compute KV bytes per token for MHA, GQA, MQA and MLA from a model's config
+  - Explain how MLA caches a latent instead of keys and values, and why decode can avoid rebuilding them
+  - Say why fewer KV heads make decode attention faster, and what a kernel must do to collect that speedup
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import HeadSharing from '../../../components/viz/HeadSharing.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[9.1](/learn/m09/kv-cache-size) counted the KV cache as
+
+$$
+\text{KV}_{\text{token}} = 2 \times n_{\text{layers}} \times n_{\text{kv-heads}} \times d_{\text{head}} \times b .
+$$
+
+Everything in that product is fixed by the model except one design choice: $n_{\text{kv-heads}}$. In the original transformer it equals the
+number of query heads, so every head caches its own keys and values. That is **multi-head attention (MHA)**. It does not have to be.
+
+## MQA and GQA: share the keys and values
+
+Attention needs a key and value head for every query head to *read*, not to *own*. **Multi-query attention** (MQA, 2019) gives all query
+heads one shared key head and one shared value head. The cache shrinks by the number of heads, often 32× or more. The quality cost was
+measurable, so **grouped-query attention** (GQA, 2023) took the middle path: split the query heads into groups and give each group one KV
+head. Llama 2 70B, Mistral 7B, the Llama 3 family and most open models since use it, typically with 8 KV heads.
+
+Nothing about attention's math changes. Query head $h$ simply reads KV head $\lfloor h / g \rfloor$, where $g$ is the group size. The model
+used in this module's labs, SmolLM2-135M, has 9 query heads sharing 3 KV heads ($g = 3$); in code that is one line,
+`k.repeat_interleave(3, 0)`, before the usual attention.
+
+<Figure label="fig. 9.2" caption="Which KV heads the query heads read, and what it costs per token, for real model configs. GQA keeps most of MHA's quality at a quarter of the cache; MLA caches a latent per token that every head's keys and values are rebuilt from.">
+  <HeadSharing client:visible />
+</Figure>
+
+| Model | Variant | KV per token (16-bit) | At 32K context |
+|:--|:--|--:|--:|
+| Llama 2 7B | MHA, 32 KV heads × 128 | 512 KiB | 16 GiB |
+| Mistral 7B | GQA, 8 KV heads × 128 | 128 KiB | 4 GiB |
+| Falcon 7B | MQA, 1 KV head × 64 | 8 KiB | 256 MiB |
+| DeepSeek-V3 (61 layers) | MLA, 512 + 64 values | 68.6 KiB | 2.1 GiB |
+
+## MLA: cache a latent, not the heads
+
+**Multi-head latent attention** (MLA, DeepSeek-V2 and V3) keeps all 128 query heads *and* 128 distinct key and value heads, but does not
+cache them. Each token's hidden state is projected down to a **latent** $c$ of 512 values, and that is what goes in the cache, plus a
+64-value key that carries RoPE (RoPE cannot pass through the compression, [8.2](/learn/m08/rope-alibi)). Head $h$'s key and value are
+recovered with learned up-projections, $k_h = W^{UK}_h c$ and $v_h = W^{UV}_h c$.
+
+Rebuilding 128 heads for every cached token at every decode step would cost far more than reading them. The trick is that the
+up-projections are linear, so they can be **absorbed**: $q_h^\top k_h = q_h^\top W^{UK}_h c = (W^{UK\top}_h q_h)^\top c$. Multiply the
+*query* by $W^{UK}_h$ once per step, and attend directly against the cached latents; do the same with $W^{UV}_h$ on the output side.
+The cache holds $61 \times 576$ values per token: 68.6 KiB in BF16, about 70 times smaller than the same model would need with MHA heads.
+The cost is compute: every query head now attends against 576-dimensional vectors, so MLA decode does more arithmetic per byte than GQA,
+which suits GPUs that have more FLOPs than bandwidth to spare.
+
+## What a decode kernel gains
+
+Fewer KV heads means fewer bytes per decode step, and [8.4](/learn/m08/mha-kernel) showed decode attention is bound by exactly those bytes.
+The lab of [9.5](/learn/m09/split-kv-flash-decoding) measured it: 32 query heads × 128 against a 32K-token cache, on our RTX 3050.
+
+```text title="output (labs/m09/9.5, RTX 3050 6GB Laptop)"
+  KV heads        L kernel                    blocks   us/call      GB/s  of peak max error
+  32 (MHA)    32768 one block per KV head         32    3287.6     163.3      97%   3.5e-06
+  8 (GQA)     32768 one block per KV head          8    2153.7      62.3      37%   3.7e-06
+  8 (GQA)     32768 split-KV, S = 20             160     841.2     159.6      95%   3.7e-06
+```
+
+GQA reads a quarter of the bytes, so it should take a quarter of the time. Done naively, with one thread block per KV head, it takes 65%:
+8 blocks cannot keep 20 SMs busy, and the kernel reaches only 37% of the bandwidth. Split each head's keys across blocks and it takes
+**841 µs, 3.9× faster than MHA**, at 95% of the bandwidth. That fix is the subject of [9.5](/learn/m09/split-kv-flash-decoding).
+
+A GQA kernel must also read each KV row **once** for all the query heads that share it, not once per query head. The 9.5 kernel loads a
+key row into registers and computes the dot products of all 4 query heads of the group before moving on. A kernel that loops over query
+heads and re-reads the cache for each one moves MHA's bytes and gets none of GQA's benefit.
+
+<Callout type="insight" title="Capacity and speed from one number">
+  Dividing the KV heads by 4 multiplies the users that fit in the cache by about 4 ([9.1](/learn/m09/kv-cache-size)) and divides the
+  bytes each decode step reads by 4. That is why GQA spread so fast: one architectural choice, made at training time, improves both
+  sides of the serving trade-off.
+</Callout>
+
+## Exercises
+
+<Callout type="note" title="Exercises">
+  1. Llama 3.1 70B has 80 layers, 8 KV heads of 128. How many KiB per token, and how many users fit at 8K context in 80 GB after 70 GB of FP8 weights?
+  2. Convert an MHA model to GQA after training by averaging each group's K and V heads (as the GQA paper's "uptraining" starts). Why does it need some training afterwards?
+  3. For MLA with absorbed projections, how many multiply-adds does one query head spend per cached token, compared with GQA at head_dim 128?
+  4. Load SmolLM2 with `labs/m09/smollm.py` and print its KV bytes per token. Check it against the formula.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="GQA and MLA as the main levers on KV-cache size, and their effect on capacity." />
+  <SourceCard id="CUDA100" note="Day 38 (grouped-query attention) and Day 66 (multi-head latent attention decode)." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Mistral 7B has 32 query heads and 8 KV heads. How does its KV cache compare with Llama 2 7B (32 KV heads), at the same layers and head size?',
+      options: ['The same', '4× smaller', '8× smaller', '32× smaller'],
+      answer: 1,
+      explain: 'The cache scales with the number of KV heads: 8 instead of 32. 128 KiB per token instead of 512.',
+    },
+    {
+      q: 'What does MLA store in the KV cache?',
+      options: [
+        'Keys and values for every head, in FP8',
+        'A 512-value latent per token per layer (plus a 64-value RoPE key), from which each head\'s keys and values are projected',
+        'Only the values',
+        'Nothing; it recomputes everything',
+      ],
+      answer: 1,
+      explain: '576 values per token per layer, 68.6 KiB per token for DeepSeek-V3 in BF16.',
+    },
+    {
+      q: 'Why can MLA decode skip rebuilding each head\'s keys from the latent?',
+      options: [
+        'The keys are cached anyway',
+        'The up-projection is linear, so it can be applied to the query once per step instead of to every cached latent',
+        'Decode does not use keys',
+        'The latent equals the key',
+      ],
+      answer: 1,
+      explain: 'qᵀ(W c) = (Wᵀq)ᵀ c: one projection of the query replaces one per cached token.',
+    },
+    {
+      q: 'A GQA decode kernel with one block per KV head reached 37% of the bandwidth at batch 1. Why?',
+      options: [
+        'GQA needs more FLOPs',
+        '8 KV heads give 8 blocks for 20 SMs, so most SMs have nothing to read',
+        'The cache is in the wrong layout',
+        'Bank conflicts',
+      ],
+      answer: 1,
+      explain: 'Splitting each head\'s keys across blocks (9.5) brings it to 95% and 3.9× faster than MHA.',
+    },
+  ]}
+/>

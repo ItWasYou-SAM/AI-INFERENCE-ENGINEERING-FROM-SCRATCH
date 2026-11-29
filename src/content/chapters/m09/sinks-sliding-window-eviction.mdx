@@ -1,0 +1,168 @@
+---
+summary: "A KV cache that grows forever eventually does not fit. The obvious bound — keep only the last W tokens — breaks a trained model badly, and the reason is strange: many heads pour most of their attention onto the very first token, whatever it says. Keep four of those tokens and a sliding window works again. This chapter measures all of it on a real model, with a control that rules out the simple explanation, and surveys the smarter eviction policies built on the same idea."
+duration: 30 min
+objectives:
+  - Explain sliding-window attention and what it does to KV-cache memory and decode cost
+  - Measure what evicting the oldest tokens does to a model trained with full attention
+  - Explain attention sinks, and why keeping the first few tokens repairs a sliding window
+  - Compare eviction policies (window, sinks, heavy hitters) by what they keep and what they assume
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import CacheMasks from '../../../components/viz/CacheMasks.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Everything so far made each cached token cheaper: fewer KV heads ([9.2](/learn/m09/mqa-gqa-mla)), fewer bits
+([9.6](/learn/m09/kv-cache-quantization)), no wasted slots ([9.3](/learn/m09/paged-attention)). The number of tokens still grows by one per
+step, without limit. A chat that runs for hours, an agent reading a long log, a stream of transcribed audio: at some point the cache must
+stop growing, and some tokens must go.
+
+## Sliding windows
+
+The simplest bound: each query attends only to the last $W$ tokens. Keys older than that are never read again, so the cache is a ring
+buffer of $W$ slots per layer, and both its memory and the cost of each decode step stop growing. Mistral 7B (v0.1) was trained with a
+4,096-token window in every layer; Gemma 2 and 3 alternate local sliding-window layers with global ones, so most layers have a small cache
+and a few see everything.
+
+When the model was **trained** with the window, nothing breaks. The question is what happens when you impose a window on a model trained
+with full attention, which is what an engine does when it evicts tokens to bound memory.
+
+<Figure label="fig. 9.7" caption="Which cached keys each query can see under four cache policies, on a 20-token example with an 8-token budget. Below: SmolLM2-135M's measured perplexity under each policy, for budgets of 128 to 1,024 tokens (full cache: 41.4).">
+  <CacheMasks client:visible />
+</Figure>
+
+## Measured: what eviction does
+
+SmolLM2-135M ([labs/m09/smollm.py](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/tree/main/labs/m09)), trained with
+full attention, predicts 2,048-token stretches of prose. Perplexity is measured on the second half, where every policy's budget is full.
+Every policy keeps the tokens' original positions; only which keys are visible changes.
+
+```text title="output (labs/m09/9.7/sinks.py, RTX 3050 6GB Laptop)"
+SmolLM2-135M on cuda: perplexity on tokens 1024-2047 of 4 stretches of 2048 tokens
+  full attention (cache grows to 2048): 41.43
+
+  cache budget W   window W  4 sinks + W-4  4 mid + W-4
+             128     115.62          58.17       117.34
+             256      92.98          51.85        92.75
+             512      75.08          46.63        75.20
+            1024      75.70          42.82        75.68
+```
+
+- **A sliding window hurts badly**, and more cache barely helps: 1,024 tokens of context, half the stretch, give 75.7 where full
+  attention gives 41.4, no better than 512.
+- **Keeping the first 4 tokens repairs most of it.** At a 1,024 budget, 4 sinks plus the last 1,020 tokens give 42.8, within 3.4% of the
+  full cache. At 256 tokens, an eighth of the memory, 51.9.
+- **Four tokens from the middle repair nothing.** The control column keeps tokens 400–403 instead of 0–3, the same budget, and matches the
+  plain window. It is not that four extra tokens help; it is *these* four.
+
+## Attention sinks
+
+Why the first tokens? Look at where attention goes:
+
+```text title="output (labs/m09/9.7/sinks.py)"
+share of attention on token 0 (mean over heads and queries 64-1023), per layer:
+  L0  0.00  L1  0.00  L2  0.02  L3  0.08  L4  0.06  L5  0.06  L6  0.06  L7  0.07  L8  0.06  L9  0.07
+  L10 0.00  L11 0.00  L12 0.34  L13 0.40  L14 0.48  L15 0.34  L16 0.28  L17 0.50  L18 0.57  L19 0.34
+  L20 0.48  L21 0.38  L22 0.41  L23 0.53  L24 0.52  L25 0.59  L26 0.56  L27 0.36  L28 0.37  L29 0.31
+  (a uniform share would be about 0.0018: the average number of visible keys is ~544)
+```
+
+From layer 12 on, 28% to 59% of all attention lands on token 0, roughly 190 to 330 times its fair share, whatever token 0 says.
+Softmax must give out a total weight of exactly 1. When a head has nothing relevant to attend to, it needs somewhere harmless to put that
+weight, and during training the model learns to use the first token, which every query can see. Token 0 becomes an **attention sink**: a
+key that soaks up attention and contributes little to the output.
+
+Evict it, and that weight has to land on whatever tokens remain, which the model never learned to treat as a dumping ground: every head
+that was "idling" on the sink now mixes in random context. Keep it, and the window works. That is **StreamingLLM** (2023): a few sink tokens
+plus a sliding window, a bounded cache that keeps a model stable over millions of tokens of streaming input. Some newer models build the
+sink in, as a learned per-head bias that can absorb attention without being a token (gpt-oss does this).
+
+<Callout type="warning" title="What a sink does not give you">
+  Sinks keep the model *stable*; they do not make it *remember*. With a 256-token budget the model still cannot see token 300 of a
+  2,048-token document. StreamingLLM is for unbounded streams where only recent context matters, not for long-document question
+  answering. For that, the cache must keep the tokens that matter, wherever they are, or move them somewhere cheaper
+  ([9.8](/learn/m09/kv-offloading-tiers)).
+</Callout>
+
+## Smarter eviction
+
+If the cache has room for $W$ tokens, which $W$? Policies differ in what they believe predicts future attention:
+
+| Policy | Keeps | Assumes |
+|:--|:--|:--|
+| Sliding window | the last $W$ | only recent tokens matter |
+| Sinks + window (StreamingLLM) | first 4 + last $W - 4$ | heads need their sink; otherwise recency |
+| Heavy hitters (H2O) | tokens with the most accumulated attention so far + recent ones | tokens that were attended to will be again |
+| Prompt-guided (SnapKV) | per head, the prompt tokens the end of the prompt attends to most | the question at the end of the prompt says what will matter |
+
+Every policy above the first must also keep the first tokens, or rediscovers them: in H2O, the sink is the heaviest hitter of all. And all
+of them pay at the kernel level. A window is a ring buffer; a policy that drops arbitrary tokens needs paged storage
+([9.3](/learn/m09/paged-attention)) and per-head bookkeeping, and an accumulated-attention score needs the attention weights, which a fused
+FlashAttention kernel never writes out ([8.5](/learn/m08/flashattention)). [9.9](/learn/m09/linear-attention-ssm-hybrids) goes further:
+architectures whose state does not grow at all.
+
+## Lab: windows and sinks 🟡
+
+```bash
+cd labs/m09/9.7 && python sinks.py          # needs the SmolLM2 model (see ../smollm.py); CPU works, slower
+```
+
+<Callout type="note" title="Exercises">
+  1. Keep 1 sink instead of 4, then 16. How many does SmolLM2 need?
+  2. Re-number positions inside the window (StreamingLLM assigns positions by cache slot, not by original position). Does it change the result here?
+  3. Implement H2O: keep the 4 sinks, the last 124 tokens, and the 128 tokens with the highest accumulated attention. Compare it with 4 sinks + 252 at the same 256 budget.
+  4. Which layers' heads use the sink most? Rerun with the sink kept only in layers 12–29. Does perplexity change?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="Bounding the KV cache: sliding windows and eviction." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A model trained with full attention runs with a 1,024-token sliding window. What happened to SmolLM2\'s perplexity?',
+      options: ['Nothing', 'It rose from 41.4 to 75.7', 'It fell', 'It rose by 1%'],
+      answer: 1,
+      explain: 'Evicting the first tokens breaks the model, even with half the document still in the cache.',
+    },
+    {
+      q: 'Why did keeping tokens 400–403 instead of 0–3 not help?',
+      options: [
+        'They were the wrong length',
+        'Heads park unused attention on the first tokens specifically; any other four tokens are not sinks',
+        'Positions 400–403 were masked',
+        'The model cannot see the middle of the text',
+      ],
+      answer: 1,
+      explain: 'From layer 12 on, 28% to 59% of all attention goes to token 0.',
+    },
+    {
+      q: 'What does StreamingLLM keep in the cache?',
+      options: [
+        'Every token, compressed',
+        'A few initial sink tokens plus a sliding window of recent tokens',
+        'The tokens with the highest attention',
+        'Only the prompt',
+      ],
+      answer: 1,
+      explain: 'A bounded cache that keeps the model stable on unbounded streams; it does not keep old content.',
+    },
+    {
+      q: 'Why is attention-based eviction (H2O-style) awkward with FlashAttention?',
+      options: [
+        'FlashAttention does not support caches',
+        'It needs each token\'s accumulated attention weights, which a fused kernel never writes to memory',
+        'It requires FP32',
+        'It needs a larger block size',
+      ],
+      answer: 1,
+      explain: 'The probabilities exist only in registers, one tile at a time (8.5); collecting them costs extra work.',
+    },
+  ]}
+/>

@@ -1,0 +1,191 @@
+---
+summary: "Storing keys and values in 8 bits instead of 16 halves the KV cache: twice the users, and half the bytes every decode step reads. This chapter measures what it costs on a real model — nothing at 8 bits, a lot at 4 bits unless keys are quantized per channel — and what it gains in a real kernel, where the answer depends on details the format does not show: on an Ampere GPU, FP8 is slower than FP16 until you convert it yourself."
+duration: 30 min
+objectives:
+  - Quantize keys and values per token and per channel, and explain why keys need per-channel scales at low bit widths
+  - Measure the quality cost of FP8, INT8, INT4 and INT2 caches on a real model
+  - Read a quantized cache in a decode kernel, and explain why halving the bytes did not halve the time
+  - Explain why FP8 conversion is slow on sm_86, and convert E4M3 to FP16 with a bit trick
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[9.1](/learn/m09/kv-cache-size)'s capacity equation has one more knob after the number of KV heads ([9.2](/learn/m09/mqa-gqa-mla)): the bytes
+per value. A cache in 8 bits holds twice the tokens of one in 16, and decode attention, bound by the bytes it reads
+([8.4](/learn/m08/mha-kernel)), has half as many to read. Weights are quantized once, offline, with calibration ([M12](/learn/m12/number-formats));
+the KV cache is quantized on the fly, a token at a time, as the model writes it, so the scheme has to be simple and cheap.
+
+## Two questions: format and granularity
+
+**Format.** FP8 comes in two flavours: E4M3 (4 exponent bits, 3 mantissa bits; more precision) and E5M2 (more range, less precision).
+INT8 and INT4 are integers times a **scale**, $x \approx s \cdot q$, with $s$ chosen so the largest value in a group maps to the largest
+integer.
+
+**Granularity: which values share a scale.** The natural choice for a cache written one token at a time is **per token**: one scale for each
+token's 64 or 128 values in one head. It works if values within a token are similar in size. For keys, they are not:
+
+```text title="output (labs/m09/9.6/kv_quant.py, SmolLM2-135M)"
+layer 15, KV head 0: max |value| per channel over 1024 tokens (64 channels), largest / median
+  keys  : largest channels [18.6, 7.5, 7.3, 7.0] at [55, 15, 51, 19], median 4.05, ratio 4.6x
+  values: largest channels [3.8, 3.8, 3.2, 3.2] at [58, 14, 36, 51], median 2.13, ratio 1.8x
+```
+
+Channel 55 of these keys is 4.6 times the typical channel in every token. A per-token scale has to cover channel 55, so the other 63
+channels get coarse steps. Values have no such channel. **KIVI** (2024) uses this asymmetry: keys get one scale (and zero point) **per
+channel**, shared by a group of 32 tokens; values keep per-token scales. KIVI's observation is that key outliers sit in the same few channels from
+token to token, so a scale per channel absorbs them while the other channels keep fine steps.
+
+## Measured: quality
+
+Every key and value the model caches is quantized and dequantized exactly as a quantized cache would hand it to attention, then perplexity
+is measured on 8 × 1,024 tokens of prose. The model computes in FP32; the FP16 row is the usual cache.
+
+```text title="output (labs/m09/9.6/kv_quant.py, RTX 3050 6GB Laptop)"
+SmolLM2-135M on cuda: perplexity on 8 x 1024 tokens of the course's prose, KV cache quantized
+  cache            bits  KV per token  perplexity   vs FP16
+  FP16               16      22.5 KiB       49.98     +0.0%
+  FP8 E4M3            8      11.2 KiB       50.20     +0.4%
+  FP8 E5M2            8      11.2 KiB       51.04     +2.1%
+  INT8 per token      8      11.2 KiB       49.96     -0.0%
+  INT4 per token      4       5.6 KiB       63.75    +27.5%
+  INT4 KIVI           4       5.6 KiB       50.70     +1.4%
+  INT2 per token      2       2.8 KiB      742.30  +1385.2%
+  INT2 KIVI           2       2.8 KiB       95.58    +91.2%
+```
+
+- **8 bits is free.** INT8 with per-token scales changes nothing measurable, and FP8 E4M3 costs 0.4% with no scale at all. E5M2's extra
+  range is wasted on keys and values; its missing mantissa bit costs 2.1%. This is why FP8 E4M3 is the common KV format in serving engines.
+- **4 bits depends on granularity.** Per token, the key outliers cost 27.5%. Per channel for keys, 1.4%: the same bits, placed where the
+  error matters.
+- **2 bits breaks this model**, even with KIVI (+91%). Published 2-bit schemes add more: a window of recent tokens kept in full precision,
+  smaller groups, larger models that tolerate more noise.
+
+The KiB column ignores the scales: one FP16 scale per 64 values adds about 3% at INT8 and 6% at INT4. A 135M model on one kind of text is a
+small test; larger models are usually *more* tolerant of KV quantization. Measure on your model and your traffic before trusting 4 bits.
+
+## Measured: speed
+
+Half the bytes should mean half the time for a kernel that is bound by bytes. The lab takes the split-KV decode kernel of
+[9.5](/learn/m09/split-kv-flash-decoding) (32 query heads, 8 KV heads, one sequence) and stores the cache four ways: FP16, INT8 with
+per-row scales, and FP8 E4M3 converted two ways.
+
+```text title="output (labs/m09/9.6/kv_decode.cu, RTX 3050 6GB Laptop)"
+Decode attention, split-KV (S = 20), 32 query heads / 8 KV heads x 128, one sequence
+       L cache          KV MB   us/call      GB/s  speedup max |o - o_fp16|
+    4096 FP16            16.8     121.0     138.7    1.00x          0.0e+00
+    4096 INT8             8.7      86.4     100.1    1.40x          5.1e-04
+    4096 FP8 E4M3         8.4     157.8      53.1    0.77x          1.9e-03
+    4096 FP8, bits        8.4      82.9     101.2    1.46x          1.9e-03
+   16384 FP16            67.1     430.0     156.1    1.00x          0.0e+00
+   16384 INT8            34.6     289.5     119.5    1.49x          2.4e-04
+   16384 FP8 E4M3        33.6     556.7      60.3    0.77x          1.0e-03
+   16384 FP8, bits       33.6     271.8     123.4    1.58x          1.0e-03
+   32768 FP16           134.2     839.4     159.9    1.00x          0.0e+00
+   32768 INT8            69.2     566.0     122.3    1.48x          2.0e-04
+   32768 FP8 E4M3        67.1    1097.2      61.2    0.77x          7.3e-04
+   32768 FP8, bits       67.1     539.4     124.4    1.56x          7.3e-04
+```
+
+Two surprises.
+
+**INT8 is 1.5× faster, not 2×.** The FP16 kernel reads at 160 GB/s; the INT8 one at 122. Halving the bytes halves the memory time, but not
+the work per key: a dot product reduced across lanes with shuffles, two exponentials and a rescale per key per query head. At 16 bits that
+work hid behind the memory traffic; at 8 bits it no longer does. The first version of this kernel, with a full warp per key and 5 shuffle
+steps per dot product, reached only 1.34×; giving each key to half a warp (4 shuffle steps, two keys per warp at once) raised it to 1.5×,
+which is how we know the per-key instructions are the limit. Production decode kernels amortize the softmax work over tiles of keys and
+use tensor cores for the dot products; that is what collects the rest of the 2×.
+
+**FP8 through the library is slower than FP16.** `cuda_fp8.h` converts E4M3 to float with a hardware instruction (`cvt` ... `e4m3x2`) only
+on sm_89 and newer. On our sm_86 it falls back to a software routine of many integer instructions per value, and the kernel
+becomes compute-bound at 0.77×. The fix is a conversion that suits the format:
+
+```cpp
+// labs/m09/9.6/kv_decode.cu: two E4M3 bytes -> two FP16 values
+unsigned h = __byte_perm(w, 0, 0x1404);                  // bytes [0, b0, 0, b1]: each byte in the top of a 16-bit half
+h = (h & 0x80008000u) | ((h & 0x7F007F00u) >> 1);       // sign stays; eeee mmm moves to FP16's exponent and mantissa bits
+__half2 x = __hmul2(*reinterpret_cast<__half2*>(&h), __floats2half2_rn(256.0f, 256.0f));   // fix the exponent bias: 2^(15 - 7)
+```
+
+E4M3's exponent bias is 7 and FP16's is 15. Placed in FP16's bit positions, an E4M3 value reads as itself times $2^{-8}$, subnormals
+included, and one multiply by 256 corrects it. Three integer operations and a multiply per two values: the kernel is back to **1.56×**,
+slightly faster than INT8, probably because it has no per-row scale to load. The outputs are identical to the library conversion's.
+
+<Callout type="insight" title="The format is a promise, the kernel keeps it">
+  Every number on the quality table is a property of the format. Every number on the speed table is a property of the kernel and the GPU:
+  the same bytes went 0.77× or 1.56× depending on four lines of conversion code. On Hopper and newer, FP8 conversion is one instruction, and
+  FP8 tensor cores can multiply FP8 keys directly. On Ampere, engines that offer an FP8 KV cache convert in software, which is why their
+  docs talk about capacity first and speed second.
+</Callout>
+
+## Lab: quantize the cache 🟡
+
+```bash
+cd labs/m09/9.6 && python kv_quant.py           # quality on SmolLM2 (CPU or GPU; needs the model, see ../smollm.py)
+nvcc -O2 -arch=native kv_decode.cu -o kv_decode && ./kv_decode       # speed (CUDA GPU)
+```
+
+<Callout type="note" title="Exercises">
+  1. Quantize only the keys to INT4 per token (values stay FP16), then only the values. Which one causes the 27.5%?
+  2. Add per-channel INT4 for values too. Does it help or hurt, and why?
+  3. In `kv_decode.cu`, load the INT8 scales once per block of 16 tokens instead of per token (group-wise scales). What changes?
+  4. Write the reverse bit trick, FP16 → E4M3 with rounding, for the cache-write kernel of [8.8](/learn/m08/fused-qkv-rope-kv). What happens to values above 448?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="KV-cache quantization as a capacity lever, alongside GQA and MLA." />
+  <SourceCard id="CUDA100" note="Day 47: INT8 KV-cache attention." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why did INT4 per-token quantization cost 27.5% perplexity while INT4 KIVI cost 1.4%?',
+      options: [
+        'KIVI uses more bits',
+        'Keys have outlier channels; a per-token scale must cover them, so the other channels get coarse steps. Per-channel scales isolate the outliers.',
+        'KIVI skips the values',
+        'Per-token quantization has a bug',
+      ],
+      answer: 1,
+      explain: 'In layer 15 one key channel was 4.6× the median; values had no such channel (1.8×).',
+    },
+    {
+      q: 'Which FP8 format suits a KV cache better, and why?',
+      options: [
+        'E5M2: more range',
+        'E4M3: keys and values do not need E5M2\'s range, and the extra mantissa bit halves the rounding error',
+        'Both are the same',
+        'Neither works',
+      ],
+      answer: 1,
+      explain: 'Measured: +0.4% for E4M3, +2.1% for E5M2, both with no scale.',
+    },
+    {
+      q: 'An INT8 cache halved the bytes but decode attention got only 1.5× faster. Why?',
+      options: [
+        'The GPU reads INT8 slower',
+        'The per-key work (shuffle reductions, exponentials, rescaling) became the bottleneck once the memory time halved',
+        'The scales take as much memory as the values',
+        'INT8 needs more splits',
+      ],
+      answer: 1,
+      explain: 'Cutting the shuffle work per key raised it from 1.34× to 1.5×; tiled softmax and tensor cores go further.',
+    },
+    {
+      q: 'Why was FP8 via cuda_fp8.h slower than FP16 on an RTX 3050?',
+      options: [
+        'FP8 values are larger',
+        'sm_86 has no hardware E4M3 conversion (it needs sm_89+), so each value is converted in software',
+        'FP8 needs a scale per value',
+        'The cache was not coalesced',
+      ],
+      answer: 1,
+      explain: 'Converting with a bit shift and one FP16 multiply made the same bytes 1.56× faster than FP16.',
+    },
+  ]}
+/>

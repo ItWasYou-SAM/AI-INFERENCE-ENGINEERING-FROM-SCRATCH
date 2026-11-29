@@ -2,6 +2,8 @@
 numpy>=1.26
 # Tier 🟡/🔴 GPU labs (install on a CUDA machine or Colab)
 # torch>=2.4
+# safetensors   (Module 9: loading SmolLM2-135M, see labs/m09/README.md)
+# tokenizers
 # triton
 # vllm
 # 8.9 (kernel DSLs, NVIDIA GPU sm_80+)
