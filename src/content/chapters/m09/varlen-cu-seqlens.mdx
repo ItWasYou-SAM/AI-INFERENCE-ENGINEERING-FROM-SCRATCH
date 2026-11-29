@@ -1,0 +1,135 @@
+---
+summary: "Requests never arrive with the same length. Padding them to the longest one wastes compute on tokens that do not exist; packing them end to end wastes nothing, as long as every kernel knows where each sequence starts. That is all cu_seqlens is: a prefix sum of the lengths. This chapter packs a batch, checks varlen attention against per-sequence attention, and measures it: 2.1× faster than padding on a realistic batch."
+duration: 20 min
+objectives:
+  - Build cu_seqlens for a batch and use it to locate every sequence in a packed tensor
+  - Explain why padding costs compute everywhere, and why attention is the only layer that needs to know the boundaries
+  - Run varlen attention and check it against attention on each sequence alone
+  - Measure padded, per-sequence and packed attention on a skewed batch
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A batch of prefill requests has prompts of 144, 1,344 and everything in between. Tensors are rectangles, so the classic way to batch them
+is to **pad** every sequence to the longest and carry a mask saying which positions are real. On the lab's batch of 16, that is 21,504
+rows for 11,408 real tokens: 47% of every matmul, norm and activation computes on padding.
+
+## Pack, and keep the offsets
+
+Instead, put the sequences end to end in one tensor of `total_tokens` rows, and record where each one starts:
+
+$$
+\texttt{cu\_seqlens} = [0,\; L_0,\; L_0 + L_1,\; \dots,\; \textstyle\sum_i L_i]
+$$
+
+Sequence $i$ is rows `cu_seqlens[i]` to `cu_seqlens[i+1]`. The name says what it is: the **cu**mulative sum of the **seq**uence
+**len**gths, a prefix sum ([5.4](/learn/m05/prefix-sum-scan)).
+
+```text title="output (labs/m09/9.4/varlen.py, part 1, CPU)"
+Part 1: lengths [5, 12, 3, 9] -> cu_seqlens [0, 5, 17, 20, 29], packed tensor (29, 16)
+  max |packed - per sequence| = 0e+00
+  padded to the longest it would be 4 x 12 = 48 rows for 29 real tokens (40% padding)
+```
+
+Most of a transformer layer does not care about sequence boundaries at all. The QKV projection, RoPE, RMSNorm and the MLP work on one token
+at a time ([M8](/learn/m08/norms-fused-residual)), so on a packed `[total_tokens, d]` tensor they simply run on fewer rows. (RoPE needs each
+token's position *within its sequence*, which is another array the engine passes alongside.) Only attention mixes tokens, and it must not
+mix tokens of different sequences. A **varlen** attention kernel takes `cu_seqlens` and gives each thread block a tile of one sequence's
+queries, which attends only within that sequence's rows.
+
+<Callout type="note" title="A block-diagonal mask, without the mask">
+  On the packed tensor, varlen attention computes what full attention with a block-diagonal causal mask would, but it never visits the
+  off-diagonal blocks, so they cost nothing. A dense mask over 11,408 × 11,408 tokens would be 130 million entries, almost all of them "no".
+</Callout>
+
+## Measured
+
+16 prefill sequences, 32 heads × 128, FP16, causal, three ways:
+
+```text title="output (labs/m09/9.4/varlen.py, part 2, RTX 3050 6GB Laptop, PyTorch 2.15)"
+Part 2: 16 sequences, 32 heads x 128, FP16, causal; lengths [144, 256, 312, 336, 456, 560, 728, 752, 768, 784, 848, 936, 968, 984, 1232, 1344]
+  real tokens 11,408; padded to 1344 each: 21,504 rows (47% padding)
+  max |varlen - per sequence| = 0.0e+00
+  version                                      ms  useful TFLOP/s
+  padded (pad + SDPA)                       22.52            3.62
+  padded, SDPA only (inputs pre-padded)     13.94            5.84
+  per sequence (16 SDPA calls)               7.89           10.32
+  varlen (packed, cu_seqlens)                6.59           12.35
+```
+
+"Useful TFLOP/s" counts only the causal attention of real tokens, so it says how much of the GPU's work mattered.
+
+- **Padded attention alone takes 13.9 ms**, more than twice varlen's 6.6 ms. Attention is quadratic, so padding hurts it more than linearly:
+  sequences padded from 144 to 1,344 tokens do 87 times the work.
+- **Building the padded tensor costs another 8.6 ms** here (copying each sequence into place). A real engine would keep activations padded
+  through the whole model, which costs every layer the 47%.
+- **One call per sequence** wastes no FLOPs, but pays 16 launches and runs small sequences on few SMs: 20% slower than one packed call.
+- **The outputs are identical** to per-sequence attention: same kernel, same tiles, same order.
+
+<Callout type="insight" title="Every engine packs">
+  vLLM, SGLang and TensorRT-LLM all run prefill on packed tokens with cu_seqlens-style offsets, and mix prefill and decode tokens of
+  different requests in the same packed batch ([10.3](/learn/m10/chunked-prefill)). A decode request is just a sequence of length 1 whose keys
+  live in the cache; adding a block table ([9.3](/learn/m09/paged-attention)) lets the same kernel read them from paged memory.
+  PyTorch's `varlen_attn` has both a `block_table` and a `seqused_k` argument for exactly that.
+</Callout>
+
+## Lab: pad or pack 🟡
+
+```bash
+cd labs/m09/9.4 && python varlen.py          # part 1 on any CPU; part 2 needs a CUDA GPU
+```
+
+<Callout type="note" title="Exercises">
+  1. Make all 16 lengths equal. What is left of varlen's advantage over padding?
+  2. Sort the sequences by length before padding them into 4 buckets of 4. How much padding is left, and how fast is attention?
+  3. Pass `window_size=(256, 0)` to `varlen_attn` (a 256-token sliding window, [9.7](/learn/m09/sinks-sliding-window-eviction)). What happens to the time?
+  4. Write the positions array RoPE needs for a packed batch from cu_seqlens alone.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="Batching requests of different lengths, and why padding wastes compute." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Lengths 5, 12, 3, 9. What is cu_seqlens?',
+      options: ['[5, 12, 3, 9]', '[0, 5, 17, 20, 29]', '[0, 5, 12, 3, 9]', '[5, 17, 20, 29]'],
+      answer: 1,
+      explain: 'A prefix sum with a leading 0: sequence i is rows cu_seqlens[i] .. cu_seqlens[i+1].',
+    },
+    {
+      q: 'Which layers of a transformer need cu_seqlens on a packed batch?',
+      options: [
+        'All of them',
+        'Only attention: projections, norms and the MLP work on each token independently',
+        'Only the MLP',
+        'Only the embedding',
+      ],
+      answer: 1,
+      explain: 'Attention is the only operation that mixes tokens; it must stay inside each sequence. RoPE also needs per-sequence positions.',
+    },
+    {
+      q: 'A 144-token sequence padded to 1,344 tokens. Roughly how much more causal attention work does it do?',
+      options: ['About 9×', 'About 30×', 'About 87×', 'The same'],
+      answer: 2,
+      explain: 'Attention is quadratic: (1344 / 144)² ≈ 87.',
+    },
+    {
+      q: 'Why was one call per sequence slower than one varlen call, if neither computes padding?',
+      options: [
+        'It computes the wrong result',
+        'It pays 16 launches, and short sequences give too few blocks to fill the GPU',
+        'It uses FP32',
+        'It cannot use FlashAttention',
+      ],
+      answer: 1,
+      explain: 'One packed call gives the GPU every sequence\'s tiles at once.',
+    },
+  ]}
+/>

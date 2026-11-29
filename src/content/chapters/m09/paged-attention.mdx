@@ -1,0 +1,179 @@
+---
+summary: "A server does not know how long each answer will be. If it reserves the maximum for every request, most of the KV pool sits empty and only a few requests run at once. PagedAttention borrows the idea of virtual memory: store each sequence's keys and values in small fixed-size blocks anywhere in the pool, and find them through a block table. This chapter simulates both on a realistic workload — 8 requests running against 46 — and checks that attention through a block table is exactly attention."
+duration: 30 min
+objectives:
+  - Explain why reserving KV memory per request wastes most of it, and where the waste comes from
+  - Describe blocks, block tables and the free list, and how attention reads keys through a block table
+  - Choose a block size by trading the last block's waste against bookkeeping and kernel efficiency
+  - Explain how paging enables prefix sharing and copy-on-write between sequences
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import PagedBlocks from '../../../components/viz/PagedBlocks.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[9.1](/learn/m09/kv-cache-size) sized the KV pool: whatever GPU memory is left after the weights. The capacity equation assumed every byte of
+that pool holds a token. Before 2023 it rarely did.
+
+## Where the memory went
+
+A request's cache grows one token per decode step, up to a length nobody knows in advance: generation stops at an end-of-sequence token,
+and that can come after 3 tokens or 3,000. Engines that kept each sequence's cache as one contiguous tensor had to reserve its space up
+front, and had two choices, both bad:
+
+- **Reserve the maximum** (`max_model_len`) for every request. Simple, and almost all of it empty.
+- **Reserve prompt + `max_tokens`.** Better, but outputs routinely stop long before their limit, and the reserved tail is unusable by
+  anyone else for the request's whole life.
+
+Contiguous reservations also fragment the pool: once requests of different sizes come and go, free memory is broken into gaps too small for
+the next request even when their total is large.
+
+## Paging
+
+**PagedAttention** (vLLM, 2023) does what an operating system does for RAM. The pool is cut into **blocks** of $B$ token slots (vLLM's
+default is 16). Each sequence has a **block table**: logical block $i$ of the sequence lives in physical block `table[i]`, anywhere in the
+pool. A sequence gets a new block only when its last one fills, and a finished sequence returns its blocks to the **free list** at once.
+
+Attention changes in one place: where token $t$'s key is.
+
+$$
+\text{slot}(t) = \big(\texttt{table}[\lfloor t / B \rfloor],\; t \bmod B\big)
+$$
+
+```python
+# labs/m09/9.3/paged.py: one decode query against a paged sequence
+idx = np.arange(L)
+k = k_pool[np.array(table)[idx // B], idx % B]      # gather through the block table
+v = v_pool[np.array(table)[idx // B], idx % B]
+s = k @ q / np.sqrt(d)
+p = np.exp(s - s.max())
+return (p / p.sum()) @ v
+```
+
+A paged attention kernel does the same gather, but block by block: it reads one physical block's keys (16 contiguous rows, still
+coalesced, [4.7](/learn/m04/coalesced-vs-strided)), then looks up the next block in the table. Writing new tokens into the cache uses
+the same mapping: the engine passes a **slot mapping** (physical block × B + offset) for each new token, and the cache-write kernel of
+[8.8](/learn/m08/fused-qkv-rope-kv) writes there.
+
+<Figure label="fig. 9.3" caption="A shared pool of 24 physical blocks of 4 token slots. Step decode to grow every request by one token; new blocks are taken from the free list only when the last block fills. Finish a request and its blocks are free immediately. Compare the slots in use with what reserving the maximum length would hold.">
+  <PagedBlocks client:visible />
+</Figure>
+
+## Measured: how much of the pool holds tokens
+
+The lab feeds the same stream of requests (lognormal prompt and output lengths, median 385 and 177 tokens, `max_tokens` 1024,
+`max_model_len` 4096) to a 32,768-token pool, 4 GiB of Mistral 7B cache. Each policy admits requests in order while their memory fits, and
+the snapshot is taken halfway through the outputs.
+
+```text title="output (labs/m09/9.3/paged.py, CPU)"
+Part 1: a 32,768-token KV pool, requests with median prompt 385 and median output 177 tokens (max_tokens 1024, max_model_len 4096)
+  policy                running  tokens live   pool used for real tokens
+  reserve max                 8        6,302                         19%   (reserved 32,768)
+  reserve exact              21       11,835                         36%   (reserved 30,763)
+  paged, B = 16              46       31,571                         96%   (reserved 31,936)
+  paged, B = 128             43       28,904                         88%   (reserved 31,488)
+  block size    8: last-block waste   0.5% of allocated tokens
+  block size   16: last-block waste   1.1% of allocated tokens
+  block size   32: last-block waste   2.1% of allocated tokens
+  block size  128: last-block waste   8.2% of allocated tokens
+  block size  512: last-block waste  26.6% of allocated tokens
+```
+
+- **Reserving the maximum runs 8 requests**, using 19% of the pool for real tokens. Paging runs **46**, using 96%. Same GPU, same model,
+  5.8× the concurrency. A decode step's cost grows slowly with the batch, because the weights it reads are shared by every request in it
+  (the MLP block in [8.3](/learn/m08/swiglu-mlp) took 474 µs for 1 token and 551 µs for 64), so most of that concurrency becomes throughput.
+- **Paging wastes only the unfilled end of each sequence's last block**: half a block on average. At $B = 16$ that is 1.1%. Bigger blocks
+  waste more (8% at 128, 27% at 512); smaller ones mean longer block tables and more, shorter reads in the kernel. 16 is the usual compromise.
+
+These numbers come from an assumed length distribution, not production traces; the vLLM paper measured 60–80% of the memory wasted in the
+systems it replaced, in line with the two reservation rows here.
+
+```text title="output (part 2)"
+Part 2: 3 sequences scattered over a pool of 64 blocks of 16 tokens
+  sequence 0:  37 tokens, block table [17, 3, 8]  max |paged - contiguous| = 0e+00
+  sequence 1: 100 tokens, block table [9, 60, 38, 21, 13, 50, 41]  max |paged - contiguous| = 0e+00
+  sequence 2:   5 tokens, block table [29]  max |paged - contiguous| = 0e+00
+```
+
+The block table only changes where values are read from, so attention through it is bit-identical to attention over a contiguous copy.
+
+## Sharing blocks
+
+Once sequences are made of blocks, two sequences can point at the **same** block. Sampling 4 answers to one prompt, beam search, or many
+requests with the same system prompt can all share the prompt's blocks, each with a **reference count**. When a sequence needs to write
+into a shared block (its last, partly filled one), the engine copies that one block first: **copy-on-write**, exactly as `fork()` does for
+process memory. [10.4](/learn/m10/prefix-caching-radix) turns this into a cache of prefixes across requests.
+
+<Callout type="insight" title="The cost of an indirection">
+  Paging adds one table lookup per block and turns one long read into reads of 16 rows. Early paged kernels were measurably slower than
+  contiguous ones; today's FlashAttention and FlashInfer kernels take a block table directly (PyTorch's `varlen_attn`, used in
+  [9.4](/learn/m09/varlen-cu-seqlens), has a `block_table` argument). The memory it saves is worth far more: on this workload, 5.8× more
+  requests in the same pool.
+</Callout>
+
+## Lab: paging versus reservations 🟢
+
+```bash
+cd labs/m09/9.3 && python paged.py
+```
+
+<Callout type="note" title="Exercises">
+  1. Change the policy snapshot from 50% to 10% and 90% of the outputs generated. Which policies change, and why does paging barely move?
+  2. Make the outputs shorter (lognormal mean 4.0). How many requests does "reserve exact" run now, compared with paging?
+  3. Add prefix sharing: give every request the same 200-token system prompt, stored once. How many requests run with B = 16?
+  4. When the pool fills mid-generation, a paged engine must evict a request. Implement "recompute": free its blocks and re-queue it ([10.2](/learn/m10/scheduler)).
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="PagedAttention: blocks, block tables and why reservation wastes memory." />
+  <SourceCard id="CUDA100" note="Day 100: paged KV-cache attention." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why did engines that kept each sequence contiguous waste most of their KV memory?',
+      options: [
+        'Keys were stored in FP32',
+        'They had to reserve space up front for a length nobody knew, and most of it was never filled',
+        'Attention needs padding',
+        'The GPU allocator is slow',
+      ],
+      answer: 1,
+      explain: 'Reserving the maximum used 19% of the pool for real tokens in the lab; paging used 96%.',
+    },
+    {
+      q: 'In a paged cache with block size 16, where is token 37 of a sequence with block table [17, 3, 8]?',
+      options: ['Block 17, slot 5', 'Block 3, slot 5', 'Block 8, slot 5', 'Block 8, slot 37'],
+      answer: 2,
+      explain: '37 // 16 = 2, so logical block 2, which is physical block 8; 37 % 16 = 5.',
+    },
+    {
+      q: 'What memory does paging still waste?',
+      options: [
+        'None',
+        'The unfilled slots of each sequence\'s last block: about half a block per sequence',
+        'One block per layer',
+        'The block tables themselves, which are as big as the cache',
+      ],
+      answer: 1,
+      explain: '1.1% at B = 16 in the lab; 27% at B = 512.',
+    },
+    {
+      q: 'Four samples share one prompt\'s blocks. One of them writes its next token into the shared, partly filled last block. What happens?',
+      options: [
+        'All four see the new token',
+        'The engine copies that block for the writer first (copy-on-write) and updates its block table',
+        'The write fails',
+        'The prompt is recomputed',
+      ],
+      answer: 1,
+      explain: 'Only the block being written is copied; the rest of the prompt stays shared.',
+    },
+  ]}
+/>

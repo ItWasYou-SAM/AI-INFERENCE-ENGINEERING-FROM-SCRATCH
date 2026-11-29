@@ -1,0 +1,171 @@
+---
+summary: "Decode attention has one query per head, so its natural parallelism is the number of heads times the batch. With GQA at batch 1 that is 8 thread blocks for a GPU with 20 SMs, and most of the GPU waits. Split-KV, also called FlashDecoding, cuts each head's keys into chunks, attends to them in parallel, and merges the partial softmaxes exactly. On our GPU it takes a GQA decode step from 37% to 95% of the bandwidth: 2.6× faster."
+duration: 25 min
+objectives:
+  - Count the thread blocks a decode-attention kernel launches, and explain when there are too few
+  - Split the keys of each head across blocks and merge the partial results with the online-softmax rescaling
+  - Choose the number of splits, and say what too many costs
+  - Measure split-KV against one block per head for MHA and GQA at long contexts
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import SplitKV from '../../../components/viz/SplitKV.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+The decode kernel of [8.4](/learn/m08/mha-kernel) gave each head one thread block, which streamed that head's keys and values. With 32
+heads that was 32 blocks, enough to keep our 20 SMs reading at 95% of the bandwidth. [9.2](/learn/m09/mqa-gqa-mla) changed the count:
+with GQA, the 4 query heads that share a KV head should share one pass over its cache, so the natural unit of work is a **KV head**, and
+Mistral-style models have 8 of them. At batch 1, that is 8 blocks.
+
+## The parallelism problem
+
+A decode step's attention work is (batch × KV heads) independent streams, each reading $L$ keys. Prefill attention never has this
+problem: it has thousands of query rows to spread over blocks. Decode has one query row per head, and the more effectively a model
+shrinks its cache (fewer KV heads), the fewer blocks a head-parallel kernel launches. Large batches hide it; a single long-context
+request, the case where attention matters most, exposes it.
+
+The keys are the only dimension left with parallelism to spare: $L$ is thousands of tokens.
+
+## Split the keys, merge the softmaxes
+
+Cut each head's $L$ keys into $S$ chunks and give each (KV head, chunk) pair its own block. Block $s$ runs the online softmax of
+[8.5](/learn/m08/flashattention) over its chunk only, and writes three things per query head instead of an output: its chunk's max
+$m_s$, its sum $\ell_s = \sum e^{x_j - m_s}$, and its unnormalized output $\text{acc}_s = \sum e^{x_j - m_s} v_j$. A second, small kernel
+merges the $S$ partials for each query head:
+
+$$
+M = \max_s m_s, \qquad \ell = \sum_s \ell_s\, e^{m_s - M}, \qquad o = \frac{1}{\ell} \sum_s \text{acc}_s\, e^{m_s - M} .
+$$
+
+It is the same rescaling as FlashAttention's, applied across blocks instead of across loop iterations, so the result is exact.
+
+```cpp
+// labs/m09/9.5/split_kv.cu: merge kernel, one block per query head, one thread per output dimension
+float M = -FLT_MAX;
+for (int s = 0; s < S; s++) M = fmaxf(M, pm[qh * S + s]);
+float sum = 0.0f, o = 0.0f;
+for (int s = 0; s < S; s++) {
+    float e = __expf(pm[qh * S + s] - M);
+    sum += pl[qh * S + s] * e;
+    o += pacc[((size_t)qh * S + s) * HD + d] * e;
+}
+out[qh * HD + d] = __float2half(o / sum);
+```
+
+<Figure label="fig. 9.5" caption="Top: thread blocks per SM for 32 or 8 KV heads at batch 1, as the number of splits grows; the measured time at 16K tokens is from the lab. Bottom: one query's partial results per chunk, rescaled by e^(m_s − M) and added: the merged sum equals the one-pass softmax sum.">
+  <SplitKV client:visible />
+</Figure>
+
+## Measured
+
+32 query heads × 128, FP16 cache, one sequence. The split count is chosen to give about 8 blocks per SM, with at least 256 keys per block.
+
+```text title="output (labs/m09/9.5/split_kv.cu, RTX 3050 6GB Laptop)"
+Decode attention, 1 sequence, 32 query heads x 128, FP16 KV cache
+  KV heads        L kernel                    blocks   us/call      GB/s  of peak max error
+  32 (MHA)     1024 one block per KV head         32     106.0     158.3      94%   1.5e-05
+  32 (MHA)     1024 split-KV, S = 4              128     108.6     154.5      92%   1.5e-05
+  32 (MHA)     4096 one block per KV head         32     413.8     162.2      97%   7.0e-06
+  32 (MHA)     4096 split-KV, S = 5              160     415.7     161.5      96%   7.0e-06
+  32 (MHA)    16384 one block per KV head         32    1644.0     163.3      97%   3.8e-06
+  32 (MHA)    16384 split-KV, S = 5              160    1644.1     163.3      97%   3.8e-06
+  32 (MHA)    32768 one block per KV head         32    3287.6     163.3      97%   3.5e-06
+  32 (MHA)    32768 split-KV, S = 5              160    3282.0     163.6      97%   3.5e-06
+  8 (GQA)      1024 one block per KV head          8      71.3      58.8      35%   1.5e-05
+  8 (GQA)      1024 split-KV, S = 4               32      32.6     128.7      77%   1.5e-05
+  8 (GQA)      4096 one block per KV head          8     273.3      61.4      37%   7.4e-06
+  8 (GQA)      4096 split-KV, S = 16             128     124.6     134.7      80%   7.4e-06
+  8 (GQA)     16384 one block per KV head          8    1077.5      62.3      37%   3.8e-06
+  8 (GQA)     16384 split-KV, S = 20             160     427.2     157.1      93%   3.8e-06
+  8 (GQA)     32768 one block per KV head          8    2153.7      62.3      37%   3.7e-06
+  8 (GQA)     32768 split-KV, S = 20             160     841.2     159.6      95%   3.7e-06
+```
+
+- **MHA does not need it.** 32 blocks already read at 94–97% of the bandwidth; splitting changes nothing, and costs a second kernel.
+- **GQA needs it badly.** With 8 blocks the kernel never passes 37% of the bandwidth, at any length. Split 16–20 ways, it reaches 93–95% at
+  16K and 32K: **2.5× faster at 16K, 2.6× at 32K**.
+- **The errors** (~$10^{-6}$ to $10^{-5}$ against a double-precision reference) are FP16 rounding of the output; split and unsplit
+  agree to that level.
+
+How many splits? At 16K tokens:
+
+```text title="output"
+GQA, L = 16384: time against the number of splits S
+  S=1  1077.9 us   S=2   584.7 us   S=4   429.1 us   S=8   532.2 us   S=16  470.5 us   S=32  444.6 us   S=64  441.0 us
+```
+
+The big step is from 8 blocks to 32 (S = 4), after which every SM has work. Beyond that the curve is bumpy rather than smooth. With
+S = 8 there are 64 blocks for 20 SMs, 3.2 per SM, so the likely cause is a last partial round of blocks that leaves SMs idle, the wave
+quantization of [6.5](/learn/m06/wave-quantization); exercise 4 tests it. Many small splits even it out, and up to S = 64 the merge
+kernel cost nothing visible here.
+
+<Callout type="warning" title="Splits change the order of the sum">
+  Different $S$ adds the same terms in a different order, so the output can differ in the last bits. Engines choose $S$ from the batch size
+  and the context length, which means a request's output can depend on what else is in the batch. For reproducible serving, fix the split
+  size instead of the split count ([13.6](/learn/m13/determinism-batch-invariance)).
+</Callout>
+
+FlashDecoding (from the FlashAttention authors, 2023) is this algorithm with a tuned split heuristic; FlashInfer and
+vLLM's decode kernels choose between split and unsplit per call. The same merge also combines attention over a paged cache with attention
+over freshly computed tokens, or over a cache split across GPUs ([14.2](/learn/m14/tensor-parallelism)).
+
+## Lab: split-KV decode attention 🔴
+
+```bash
+cd labs/m09/9.5 && nvcc -O2 -arch=native split_kv.cu -o split_kv && ./split_kv
+```
+
+<Callout type="note" title="Exercises">
+  1. Run batch 4 instead of 1 (grid: KV heads × batch × S). How many splits does GQA need now?
+  2. Make the merge part of the main kernel: the last block of each head to finish (an atomic counter, [5.3](/learn/m05/atomics-and-cas)) merges the partials. What does it save?
+  3. Use 2 KV heads (as some MQA-like models do). What split count reaches 90% of the bandwidth?
+  4. Change S from 4 to 5 to 6 at L = 16384 and plot the time. Explain the bumps with the number of blocks per SM.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="FlashDecoding and why decode attention needs parallelism over the keys." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does a head-parallel decode kernel underuse the GPU for a GQA model at batch 1?',
+      options: [
+        'GQA has more FLOPs',
+        'There is one block per KV head: 8 blocks for 20 SMs',
+        'The keys are not coalesced',
+        'Decode uses tensor cores',
+      ],
+      answer: 1,
+      explain: 'Measured: 37% of the bandwidth at every context length.',
+    },
+    {
+      q: 'Each chunk returns (m_s, ℓ_s, acc_s). How is the final softmax denominator computed?',
+      options: ['Σ ℓ_s', 'Σ ℓ_s · e^(m_s − M), with M the largest m_s', 'max ℓ_s', 'Σ ℓ_s / S'],
+      answer: 1,
+      explain: 'Each partial sum was relative to its own max; rescaling by e^(m_s − M) puts them on a common one.',
+    },
+    {
+      q: 'Did split-KV help MHA (32 KV heads) at batch 1?',
+      options: ['Yes, 2.5×', 'No: 32 blocks already read at 94–97% of the bandwidth', 'It made it 2× slower', 'Only at 1K tokens'],
+      answer: 1,
+      explain: 'Splitting helps only when there are too few blocks to fill the GPU.',
+    },
+    {
+      q: 'Why might an engine fix the split size rather than the number of splits?',
+      options: [
+        'It is faster',
+        'So the order of the floating-point sums, and hence the output, does not depend on what else is in the batch',
+        'To save memory',
+        'Because S must be a power of two',
+      ],
+      answer: 1,
+      explain: 'Batch-dependent splits make outputs batch-dependent in the last bits.',
+    },
+  ]}
+/>
