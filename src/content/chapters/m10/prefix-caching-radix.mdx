@@ -1,0 +1,207 @@
+---
+summary: "Most requests to a deployed model start with text the engine has seen before: the same system prompt, the same few-shot examples, the whole conversation so far. Prefix caching keeps the KV of those prefixes and skips their prefill. vLLM finds them with a chain of block hashes, SGLang with a radix tree. On a real model, a shared 2,000-token system prompt took the median time to first token from 83 ms to 11 ms. In simulation the two data structures reused almost the same share of tokens; what reused far more was serving requests in a cache-aware order."
+duration: 30 min
+objectives:
+  - Explain where shared prefixes come from and why their KV can be reused exactly
+  - Describe vLLM's chained block hashes and SGLang's radix tree, and how each evicts
+  - Read measured TTFT and prefill savings on a real model, and simulated hit rates for three workloads
+  - Explain cache-aware scheduling, and why prompt structure decides how much a cache can help
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import RadixTree from '../../../components/viz/RadixTree.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A token's key and value depend only on the tokens before it. So two requests that begin with the same 2,000 tokens compute exactly the same
+keys and values for those 2,000 tokens, in every layer. Prefill them once, keep the blocks, and the second request can start at token
+2,001. That is **prefix caching**, and in real traffic shared prefixes are everywhere:
+
+- **System prompts.** Every request to an application starts with the same instructions, often thousands of tokens of them.
+- **Few-shot examples and documents.** The same examples or the same retrieved document in front of different questions.
+- **Multi-turn chat.** The chat API is stateless: each turn re-sends the whole conversation. Turn 8 repeats turns 1 to 7 verbatim.
+- **Agents.** An agent loop re-sends a growing transcript after every tool call, often dozens of times.
+
+Paging made the sharing possible ([9.3](/learn/m09/paged-attention)): a block can belong to several block tables at once, with a reference
+count. What is left is to *find* a cached prefix when a new request arrives, and to decide what to throw away when memory runs out.
+
+## vLLM: a chain of block hashes
+
+vLLM identifies each full block by a hash of its tokens *and the hash of the block before it*:
+
+$$
+h_i = \text{hash}\big(h_{i-1},\ \text{tokens}_{16i \,..\, 16i+15},\ \text{extra keys}\big)
+$$
+
+Because each hash includes its parent, two blocks with equal hashes hold equal prefixes, not just equal 16-token pieces. The block pool
+keeps a map from hash to block. On admission the scheduler hashes the new prompt's full blocks and walks the map until the first miss; every
+block it finds is shared, and the request starts with `num_computed` at the end of the hit. As a request fills new blocks, it registers
+their hashes so later requests can find them.
+
+Eviction needs no separate pass. A finished request's blocks go to the back of the free list *still holding their hashes*, and new
+allocations take blocks from the front. A cached prefix survives until its block reaches the front of the queue and is overwritten, which
+makes the cache **least recently used**. A hit on a free block simply pulls it back out of the list.
+
+The `extra keys` are everything else that must match for the KV to be the same: the LoRA adapter, the images in a multimodal prompt, and an
+optional per-tenant `cache_salt`. The salt is there because a cache shared between users is a timing side channel: a fast first token tells
+you someone else recently sent the same prefix.
+
+Two limits follow from the design. Only **full blocks** are cached, so up to 15 tokens at the end of each shared prefix are recomputed.
+And a request must compute **at least one token** even on a complete hit, because the first output token's logits come from the last prompt
+position.
+
+## SGLang: a radix tree
+
+SGLang's **RadixAttention** keeps the cached prefixes in a **radix tree**: a trie whose edges are token sequences of any length. The root's
+children are the different starts of all cached prompts; a request's prompt is a path from the root. Matching walks down the tree, comparing
+tokens; inserting a prompt that diverges partway along an edge splits the edge at that token. Every node points at the KV of its tokens.
+
+Nodes that a running request is using carry a **lock** (`lock_ref`) and can't be evicted. When memory is needed, SGLang evicts
+**least recently used leaves**, so a branch is trimmed from its end and the shared trunk, used by everyone, goes last.
+
+<Figure label="fig. 10.4" caption="A radix-tree prefix cache with words standing in for tokens. Send the requests one by one: green is reused, amber is new. Requests with the same system prompt share a path, and follow-up turns reuse the whole conversation. Lower the capacity to see LRU leaves trimmed, and compare with block-hash matching at 4 words per block.">
+  <RadixTree client:visible />
+</Figure>
+
+## Measured: prefix caching on a real model
+
+The lab runs two workloads through the mini engine ([10.8](/learn/m10/mini-engine)) with caching off and on. The first is 32 requests in a
+row, each a 2,000-token system prompt followed by a different 30–80-token question. The second is one 8-turn conversation, where each turn
+re-sends the conversation so far.
+
+```text title="output (labs/m10/10.4/prefix_cache.py, RTX 3050 Laptop)"
+Shared system prompt: 2,000 tokens + a 30-80 token question, 32 requests one after another
+  prefix cache off: TTFT first  71.6 ms, rest median  82.6 ms;  prompt tokens prefilled 65,692
+  prefix cache on : TTFT first  71.9 ms, rest median  11.1 ms;  prompt tokens prefilled 3,692
+  identical 16-token answers: 28 of 32
+
+Multi-turn chat: 8 turns, 200-token answers; each turn re-sends the whole conversation
+  prefix cache off: TTFT by turn   14   21   29   37   44   53   62   71 ms;  prompt tokens prefilled 9,302
+  prefix cache on : TTFT by turn   14   11   11   11   10   11   11   11 ms;  prompt tokens prefilled 662
+  identical answers: 7 of 8 (the conversation ends 2,216 tokens long)
+```
+
+- **The shared prompt is prefilled once.** Prefill work falls from 65,692 tokens to 3,692 (the first request's 2,000-odd plus each question),
+  and every request after the first gets its first token in 11 ms instead of 83.
+- **Without the cache, a conversation gets slower every turn**, because each turn prefills everything before it: 14 ms at turn 1, 71 ms at
+  turn 8. With the cache, every turn costs the same 11 ms: only the new message is prefilled. Total prefill work fell 14×.
+- **28 of 32 answers were identical, not all 32.** The cached and uncached runs compute the same math in a different order (one 2,000-token
+  prefill versus a prefill over cached keys), and in FP16 the rounding differs enough to flip a close argmax now and then. In FP32 the 10.8
+  checks found the outputs identical. [13.6](/learn/m13/determinism-batch-invariance) is about exactly this.
+
+## Measured: what each data structure reuses
+
+`labs/m10/10.4/radix.py` replays three synthetic workloads against both kinds of cache, each limited to a capacity in tokens and evicting
+LRU. Tokens are random ids; only the sharing pattern matters.
+
+```text title="output (labs/m10/10.4/radix.py)"
+workload           requests  avg prompt  capacity  block hash   radix
+multi-turn chat        1200       1,329    50,000       50.1%   50.4%
+multi-turn chat        1200       1,329   400,000       78.8%   79.3%
+few-shot               1000       1,322    50,000       90.7%   90.7%
+few-shot               1000       1,322   400,000       90.7%   90.7%
+agent loop              600       2,851    50,000       56.0%   57.5%
+agent loop              600       2,851   400,000       92.3%   92.5%
+```
+
+The radix tree's advantage over block hashes is **under two percentage points** everywhere: the tokens at the end of each partial block,
+which the radix tree matches and the block hashes don't. Capacity matters far more: on the agent workload, a cache 8× larger raises reuse
+from 57% to 92%.
+
+What the radix tree makes easy is something else: asking, for every waiting request, how much of it is cached *right now*, and serving the
+best-cached first. SGLang calls this **cache-aware scheduling**, with **longest prefix match** (LPM) as the main policy. The lab's last part
+tests it on a workload built for it: 40 applications, each with its own 1,000-token system prompt, sending 2,000 independent requests in
+random order to a cache that holds about 15 of the prompts.
+
+```text title="output (radix.py, last part)"
+order                       cached
+first come, first served     37.6%
+longest prefix first         69.8%
+```
+
+Serving the waiting requests in prefix order nearly doubles reuse with the same cache: requests for one application run together while
+its prompt is cached, instead of evicting each other's prompts in turn. The costs, and why it is not SGLang's default, are in
+[10.6](/learn/m10/sglang-vs-vllm).
+
+<Callout type="insight" title="Put what is shared first">
+  A prefix cache can only reuse a *prefix*. A timestamp, a user name or a request id at the top of a prompt makes every request different
+  from its first token, and the cache can reuse nothing. Put static instructions and documents first and per-request content last. API
+  providers' prompt caching works the same way and gives the same advice (the ngrok article in the reading list shows it from the user's side).
+</Callout>
+
+## Lab: prefix caching 🟢
+
+```bash
+python labs/m10/10.4/prefix_cache.py      # real model, under a minute on an RTX 3050
+python labs/m10/10.4/radix.py             # Python only, about 10 seconds
+```
+
+<Callout type="note" title="Exercises">
+  1. Put a 10-token "request id" at the start of every prompt in `prefix_cache.py`'s first workload. What happens to TTFT and prefill
+     tokens? Then put it at the end.
+  2. Add a `cache_salt` to the mini engine: an extra string per request, mixed into the first block's hash. Check that two tenants with the
+     same prompt no longer share blocks, and that one tenant still hits its own cache.
+  3. In `radix.py`, make the block size 64 for the block-hash cache. How much reuse does it lose on multi-turn chat, and why does the radix
+     tree not care?
+  4. The radix tree's LRU eviction trims leaves. Construct a workload where trimming the least recently used *leaf* evicts something more
+     useful than vLLM's least recently freed *block* would, and the reverse.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="Serving-level optimizations: prefix caching and RadixAttention." />
+  <SourceCard id="AIR" note="Section 2: the ngrok article on prompt caching from the API user's side." />
+  <SourceCard id="TTFT" note="Week 4: measuring time to first token with and without cache hits." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does vLLM\'s block hash include the hash of the previous block?',
+      options: [
+        'To make hashing faster',
+        'So equal hashes mean equal prefixes: the same 16 tokens after a different history have different KV',
+        'To save memory',
+        'Because SHA-256 requires it',
+      ],
+      answer: 1,
+      explain: 'Keys and values depend on every earlier token, so a block is only reusable after the same history.',
+    },
+    {
+      q: 'How does vLLM evict cached prefixes?',
+      options: [
+        'A background thread scans for old blocks',
+        'Freed blocks keep their hash at the back of the free list; allocations take from the front, so the least recently freed is overwritten first',
+        'It never evicts',
+        'Randomly',
+      ],
+      answer: 1,
+      explain: 'LRU falls out of the free-list order, and a hit can still reclaim a block until it is overwritten.',
+    },
+    {
+      q: 'In the lab, a radix tree and block hashes reused almost the same share of prompt tokens. Where does the radix tree\'s small edge come from?',
+      options: [
+        'It compresses KV',
+        'It matches to the exact token, including the partial last block that block hashes skip',
+        'It caches outputs as well as prompts',
+        'It never evicts',
+      ],
+      answer: 1,
+      explain: 'Up to 15 tokens per shared prefix with 16-token blocks. Cache-aware ordering mattered far more (38% → 70%).',
+    },
+    {
+      q: 'A team puts the current timestamp on the first line of every system prompt. What does that do to prefix caching?',
+      options: [
+        'Nothing',
+        'It makes every prompt different from the first token on, so nothing after it can be reused',
+        'It improves cache hits',
+        'It only affects the last block',
+      ],
+      answer: 1,
+      explain: 'Only prefixes are reusable. Put per-request content after the shared part.',
+    },
+  ]}
+/>

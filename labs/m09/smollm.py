@@ -11,7 +11,7 @@ runs it without the transformers library, so the labs can reach inside attention
 
 Needs: torch, safetensors, tokenizers, and the model in the HF cache:
   pip install safetensors tokenizers huggingface_hub
-  python -c "from huggingface_hub import snapshot_download as s; s('HuggingFaceTB/SmolLM2-135M-Instruct')"
+  python -c "from huggingface_hub import snapshot_download as s; s('HuggingFaceTB/SmolLM2-135M-Instruct', allow_patterns=['*.json', '*.safetensors'])"
 """
 import glob
 import json

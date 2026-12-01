@@ -1,0 +1,178 @@
+---
+summary: "When a long prompt joins a continuous batch, the step that prefills it can take many times longer than a decode step, and every user who is streaming a reply stalls for it. Chunked prefill cuts the prompt into pieces that fit a per-step token budget and runs each piece alongside the decodes. On a real model, a 6,000-token prompt froze 32 streams for 271 ms; with a 256-token budget the longest pause was 36 ms, and the long prompt's own first token came 2.8× later. Choosing the budget is choosing between those two."
+duration: 25 min
+objectives:
+  - Explain why prefill and decode in the same step cause generation stalls
+  - Describe chunked prefill and stall-free scheduling (Sarathi-Serve) and how a token budget implements them
+  - Read the trade-off between inter-token latency and time to first token as the chunk size changes
+  - Map the idea to vLLM's and SGLang's settings
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import ChunkedPrefill from '../../../components/viz/ChunkedPrefill.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Prefill and decode are different kinds of work ([3.4](/learn/m03/prefill-vs-decode)). Prefill pushes thousands of tokens through every weight
+matrix and is compute-bound: its time grows with the number of tokens. Decode pushes one token per request and is memory-bound: its time barely
+depends on the batch. Continuous batching ([10.1](/learn/m10/continuous-batching)) puts both into the engine at once, and that creates a
+problem.
+
+## Generation stalls
+
+Say 32 users are streaming replies, a token every 15 ms each. A request with a 6,000-token prompt arrives. The engine has two choices.
+
+**Prefill first.** Run the whole prompt in the next step, with or without the decodes. Its first token comes as soon as possible, but that
+step takes as long as the prefill, and none of the 32 users get a token until it ends. Each sees its reply freeze. This was the behaviour of
+Orca and of vLLM's original scheduler, which ran new prompts as soon as memory allowed.
+
+**Decodes first.** Keep decoding and run the prefill only when no decodes are waiting. The streams stay smooth, but in a busy engine that is
+never, so the new request waits and its time to first token grows without limit.
+
+Neither is acceptable for a chat service, which promises both a quick first token and a steady stream. The pause in the first case is a
+**generation stall**, and the gap between a user's tokens is the **inter-token latency (ITL)**. A stall is a spike in ITL that the user
+sees as the reply freezing mid-sentence.
+
+## Chunked prefill
+
+SARATHI (2023) and **Sarathi-Serve** (OSDI 2024) split the prompt instead. Give every step a **token budget**, say 512 tokens. Each step:
+
+1. schedules every running decode first, at one token each;
+2. fills the rest of the budget with the next chunk of any prompt being prefilled.
+
+A 6,000-token prompt then takes about 12 steps, each slightly longer than a pure decode step, and no step is ever much longer than the
+budget allows. Sarathi-Serve calls this **stall-free batching**: decodes are never held back, and prefills still make progress every step.
+Each chunk "piggybacks" on the decode batch, so its tokens also share the weight reads that the decodes need anyway.
+
+Two things make it work:
+
+- **A chunk must attend to the chunks before it.** Chunk 3 of a prompt needs the keys and values of chunks 1 and 2, which are already in
+  the KV cache. So a chunk is just a request with `num_computed` tokens cached and `n` new ones: a query of length `n` over keys of length
+  `num_computed + n`, with causal masking aligned to the end. Variable-length attention with `cu_seqlens` handles it
+  ([9.4](/learn/m09/varlen-cu-seqlens)), as it handles decodes, which are chunks of length 1.
+- **Only the last chunk samples a token.** The logits of the earlier chunks are thrown away; their only output is KV.
+
+In vLLM V1 this is not a mode but the way the scheduler always works ([10.5](/learn/m10/vllm-v1-architecture)): each request gets
+`min(tokens it still needs, budget left)`, and `max_num_batched_tokens` is the budget.
+
+<Figure label="fig. 10.3" caption="An engine with 32 decoding users when a long prompt arrives, using assumed costs for an 8B model on one H100-class GPU. Each tick on the middle row is one more token for every decoding user. Start at 'no chunking', then try chunk sizes from 4,096 down to 256: the longest gap shrinks and the long prompt's first token moves later.">
+  <ChunkedPrefill client:visible />
+</Figure>
+
+## Measured: a long prompt among 32 decoders
+
+The lab gets 32 requests decoding steadily on SmolLM2, sends one 6,000-token prompt, and records every gap between consecutive tokens of
+the 32 decoding users from then on. It runs the same scenario four times: with no chunking (the whole prompt in one step), and with token
+budgets of 2,048, 512 and 256.
+
+```text title="output (labs/m10/10.3/chunked_prefill.py, RTX 3050 Laptop)"
+32 requests decoding; a 6,000-token prompt arrives. SmolLM2-135M on cuda.
+
+config                   steps for prompt  its TTFT  decoders: p50 gap  max gap
+no chunking                             1     271ms             27.8ms    271ms
+chunked, budget 2048                    3     311ms             27.0ms    124ms
+chunked, budget 512                    13     491ms             31.6ms     47ms
+chunked, budget 256                    27     748ms             29.7ms     36ms
+
+(a decode-only step with 32 requests takes about 15 ms here)
+```
+
+- **Without chunking, every user's stream froze for 271 ms**, 18 decode steps' worth, while the prompt was prefilled. A larger model makes it
+  worse: an 8B model has about 60× the parameters, so about 60× the prefill work per token, and a 32K-token prompt would freeze every stream for seconds.
+- **The longest gap shrinks with the budget**: 124 ms at 2,048, 47 ms at 512, 36 ms at 256.
+- **The long prompt's own first token comes later**: from 271 ms to 748 ms, 2.8× at a budget of 256. Each extra step carries the fixed cost
+  of a step (here about 15 ms, mostly launch overhead, [10.8](/learn/m10/mini-engine)), and later chunks reread the KV of all earlier chunks.
+- **The median gap is about 28 ms in every row**, not 15, for a reason unrelated to chunking: once the long request starts decoding, its
+  6,000-token context is part of every step's attention.
+
+<Callout type="insight" title="The budget is a dial between two latencies">
+  A smaller budget protects the users who are already streaming (inter-token latency) at the expense of the user who just arrived (time to
+  first token) and of total throughput, since more steps carry fixed overhead. There is no setting that is best for both; pick the one that
+  meets your latency targets ([13.1](/learn/m13/serving-metrics)). The defaults in both vLLM and SGLang are 2,048 to 16,384
+  tokens depending on the GPU, which favors throughput.
+</Callout>
+
+## Choosing a chunk size
+
+- **Too large** and you are back to stalls. A step's time is roughly fixed overhead plus a cost per token, so the worst ITL is about the time
+  to run a full budget of prefill tokens.
+- **Too small** and every prompt takes many steps, each with its fixed overhead; the GPU's matrix units also need a few hundred rows to run at
+  full speed ([3.2](/learn/m03/arithmetic-intensity)), so tiny chunks waste compute.
+- **Long prompts in a mixed workload** are where it matters most. vLLM's `--long-prefill-token-threshold` caps how much of the budget one
+  prompt can take in a step, so two long prompts don't fill it together and a short prompt behind them still starts.
+
+When long prompts are common and both latencies matter, the more radical fix is to run prefill and decode on different GPUs, so they never
+share a step: **disaggregated serving** ([Module 15](/learn/m15/why-disaggregate)).
+
+## Lab: chunked prefill on a real model 🟢
+
+```bash
+python labs/m10/10.3/chunked_prefill.py      # under a minute on an RTX 3050
+```
+
+<Callout type="note" title="Exercises">
+  1. Make the long prompt 8,000 tokens (SmolLM2's context limit is 8,192). How do the no-chunking stall and the budget-256 TTFT scale?
+  2. Send three long prompts at once with a budget of 2,048. How long is the longest gap now, and how would a per-request cap like vLLM's
+     `long_prefill_token_threshold` change it? Implement the cap in `Scheduler.schedule()`.
+  3. Change the scheduler to put running prefills before decodes in its first pass. Does the longest gap change? Why does the order inside one
+     step matter only when the budget runs out?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 4: inter-token latency and time to first token as separate targets, and how chunked prefill trades them." />
+  <SourceCard id="MOHITH" note="Serving-level optimizations: chunked prefill and piggybacked decodes." />
+  <SourceCard id="FREGLY" note="Dynamic scheduling chapter: mixing prefill and decode in one batch." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What is a generation stall?',
+      options: [
+        'The model generating a repeated token',
+        'A long gap between a streaming user\'s tokens, caused by a step that includes a large prefill',
+        'Running out of KV memory',
+        'A request waiting in the queue',
+      ],
+      answer: 1,
+      explain: 'Every decoding request waits for the whole step. In the lab, a 6,000-token prefill made the gap 271 ms instead of 15.',
+    },
+    {
+      q: 'How does stall-free batching (Sarathi-Serve) build a step?',
+      options: [
+        'Prefills first, decodes with whatever is left',
+        'All running decodes first, then chunks of pending prompts up to the token budget',
+        'Only decodes until the queue is empty',
+        'One request per step',
+      ],
+      answer: 1,
+      explain: 'Decodes are never held back, and prompts still make progress every step.',
+    },
+    {
+      q: 'Chunk 3 of a prompt is being computed. Which keys and values does its attention read?',
+      options: [
+        'Only chunk 3\'s',
+        'Chunks 1, 2 and 3, causally: chunks 1 and 2 from the KV cache, chunk 3\'s computed now',
+        'The whole prompt, including chunks not yet computed',
+        'None; attention is skipped for chunks',
+      ],
+      answer: 1,
+      explain: 'A chunk is a query of length n over keys of length num_computed + n, the same shape as a decode with n = 1.',
+    },
+    {
+      q: 'Lowering the budget from 2,048 to 256 cut the longest gap from 124 ms to 36 ms. What did it cost?',
+      options: [
+        'Nothing',
+        'The long prompt\'s first token came later (311 → 748 ms), because prefill took 27 steps, each with fixed overhead',
+        'More KV memory',
+        'Lower output quality',
+      ],
+      answer: 1,
+      explain: 'Inter-token latency for the many, against time to first token for the one, and a little throughput.',
+    },
+  ]}
+/>

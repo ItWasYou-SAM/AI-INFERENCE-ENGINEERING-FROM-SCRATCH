@@ -1,0 +1,252 @@
+---
+summary: "This lab builds a serving engine for a real model in about 500 lines of Python: a paged KV cache with a block pool and prefix hashing, a scheduler with a token budget and recompute preemption, a model runner that runs prefill chunks and decodes in one flat batch, and the loop that ties them together. It is the engine every other lab in this module runs on. Three checks prove it computes exactly what a cache-free model computes, and a profile shows where it is still slower than vLLM."
+duration: 60 min
+objectives:
+  - Build a block pool with reference counts, an LRU free list and chained block hashes
+  - Build a scheduler that gives each request a number of tokens under a budget, admits FCFS and preempts by recomputation
+  - Run prefill chunks and decodes from many requests through one forward pass with a slot mapping and variable-length attention
+  - Test the engine against a cache-free reference, and profile where a step's time goes
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Every lab in this module so far has run on `labs/m10/10.8/mini_engine.py`. This chapter opens it up. The code is organized like vLLM V1
+([10.5](/learn/m10/vllm-v1-architecture)), so that once you know where everything is here, you know where to look there.
+
+```bash
+python labs/m10/10.8/mini_engine.py              # three correctness checks, about 20 s
+python labs/m10/10.8/mini_engine.py --profile    # where a decode step's time goes
+```
+
+The model is SmolLM2-135M-Instruct, loaded straight from its safetensors file as in [9.6](/learn/m09/kv-cache-quantization): a 30-layer
+Llama with 9 query heads sharing 3 KV heads. A token's KV takes 23,040 bytes in FP16 (30 layers × 2 × 3 heads × 64 × 2 bytes).
+The engine has five parts.
+
+## 1. The block pool
+
+```python
+class BlockPool:
+    def __init__(self, num_blocks, prefix_caching):
+        self.free = dict.fromkeys(range(num_blocks))   # an ordered set: oldest free block first
+        self.ref = [0] * num_blocks                    # how many requests use each block
+        self.hash_of = [None] * num_blocks             # the prefix a block holds, if it is cached
+        self.cached = {}                               # block hash -> block
+```
+
+`allocate(n)` takes blocks from the front of the free list. If a block it takes still holds a cached prefix, that prefix is evicted
+then and there. `release(blocks)` drops a reference from each block, and blocks that reach zero go to the *back* of the free list
+**still holding their hash**. Freed blocks are reused oldest first, so the cache is LRU without any separate eviction pass, exactly as in
+vLLM's `BlockPool` ([10.4](/learn/m10/prefix-caching-radix)). A request's blocks are released last block first, so the end of a prompt,
+the part least likely to be shared, is overwritten first.
+
+A block's hash covers everything before it:
+
+```python
+def block_hashes(tokens, n_full):
+    out, parent = [], b""
+    for i in range(n_full):
+        parent = hashlib.sha256(parent + repr(tokens[i * BLOCK:(i + 1) * BLOCK]).encode()).digest()
+        out.append(parent)
+    return out
+```
+
+`lookup(hashes)` walks the hashes of a new prompt until the first miss, takes a reference on every block it found, and pulls the free
+ones back off the free list. `register(block, hash)` publishes a block once its 16 slots are filled.
+
+## 2. Requests
+
+A `Request` holds its prompt, its output so far, its block table (`blocks`), and one number that drives everything else:
+`num_computed`, how many of its tokens have K and V in the cache. The gap `num_tokens − num_computed` is the work it still needs: the whole
+prompt for a new request, 1 for a decoding one, the uncached rest after a prefix hit, everything after a preemption.
+
+## 3. The scheduler
+
+`Scheduler.schedule()` returns a list of `(request, n_tokens)` pairs, which is vLLM's `num_scheduled_tokens` dict
+([10.5](/learn/m10/vllm-v1-architecture)). It makes two passes ([10.2](/learn/m10/scheduler)):
+
+```python
+for r in list(self.running):                          # 1. running requests, oldest first
+    n = r.num_tokens - r.num_computed                 #    1 for a decode, the next chunk for a prefill
+    if cfg.chunked_prefill:
+        n = min(n, budget)
+    while self.blocks_needed(r, n) > self.pool.num_free():
+        victim = self.running[-1]                     #    out of blocks: the newest request loses
+        self.preempt(victim)                          #    blocks freed, num_computed = 0, front of the queue
+        if victim is r:
+            break
+    ...
+while self.waiting and len(self.running) < cfg.max_num_seqs and budget > 0:
+    r = self.waiting[0]                               # 2. admit from the front (FCFS)
+    hit = self.pool.lookup(...)                       #    prefix cache: start num_computed at the hit
+    if n > budget or self.blocks_needed(r, n) > self.pool.num_free():
+        break                                         #    the head doesn't fit: nobody behind it goes either
+    ...
+```
+
+Two details are easy to get wrong. A prefix hit must always leave **at least one token to compute**, because the logits that pick the
+first output token come from the last prompt position; the engine looks up only `(num_tokens − 1) // 16` full blocks. And a request
+that fails admission must **give back** the cache hits it took, or those blocks leak.
+
+## 4. The model runner
+
+`Model.forward(batch)` runs every scheduled token of every request through the model in one pass. It builds four index tensors on the CPU
+and copies them over once:
+
+- **positions**: `num_computed … num_computed + n − 1` for each request, for RoPE.
+- **slot mapping** (`write`): where each new token's K and V go, `table[pos // 16] * 16 + pos % 16` ([9.3](/learn/m09/paged-attention)).
+- **read slots**: where every token each request attends to lives, the same formula over `0 … num_computed + n − 1`.
+- **`cu_seqlens`** for queries and keys ([9.4](/learn/m09/varlen-cu-seqlens)).
+
+Then, per layer:
+
+```python
+q, k, v = split(h @ W_qkv)                            # one matmul for every token of every request (8.8)
+q, k = rope(q, cos, sin), rope(k, cos, sin)
+self.k_cache[l, write] = k                            # into the paged cache
+self.v_cache[l, write] = v
+K, V = self.k_cache[l, read], self.v_cache[l, read]   # gather each request's history through its block table
+o = varlen_attn(q, K, V, cu_q, cu_k, max_q, max_k, window_size=(-1, 0), enable_gqa=True)
+```
+
+The projections and the MLP see one flat batch of tokens; attention sees each request separately through `cu_seqlens`. That is Orca's
+selective batching ([10.1](/learn/m10/continuous-batching)), and it is why prefill chunks and decodes can share a step. `window_size=(-1, 0)`
+is causal attention aligned to the bottom right, so a chunk of queries at positions 500–999 sees keys 0 to its own position. On a CPU,
+or in FP32, the runner loops over requests with `scaled_dot_product_attention` instead.
+
+<Callout type="warning" title="Why gather, instead of a paged kernel">
+  PyTorch's `varlen_attn` can read a paged cache directly through a `block_table` argument, which is what production engines do. Here it
+  requires pages of 256 tokens on this GPU (`Paged KV cache block size must be divisible by 256`), while the engine uses vLLM's 16. So
+  the runner gathers each request's keys into a contiguous buffer first and calls the non-paged kernel. The result is identical; the
+  cost is an extra copy of the live KV per layer per step, which the profile below makes visible. vLLM's own FlashAttention build accepts
+  16-token blocks.
+</Callout>
+
+## 5. The loop
+
+```python
+def step(self):
+    batch = self.sched.schedule()
+    logits = self.model.forward(batch)
+    next_tokens = sample(logits).tolist()             # the one GPU -> CPU sync per step
+    for (r, n), tok in zip(batch, next_tokens):
+        r.num_computed += n
+        register_full_blocks(r)                       # prefix caching
+        if r.num_computed < r.num_tokens:
+            continue                                  # a prefill chunk that hasn't reached the end: no token yet
+        r.output.append(tok)
+        if finished(r):
+            self.sched.running.remove(r)
+            self.pool.release(r.blocks)
+```
+
+## Testing it: equal to a cache-free model
+
+Every part above can be subtly wrong and still produce fluent text: an off-by-one in a slot mapping or a stale cached block just makes
+the model a little worse. So the tests compare token ids against a reference that has no cache at all: `reference_greedy` reruns the
+whole sequence for every new token. They run in FP32, so that rounding differences can't flip an argmax.
+
+```text title="output (labs/m10/10.8/mini_engine.py, RTX 3050 Laptop)"
+device cuda, 46,080 bytes of KV per token
+1. batched + chunked (budget 16) == no-cache reference: True
+    'The capital of France is Paris. Paris is the largest city in France and the capital of the French department of the Espace de Paris.\n'
+2. prefix cache: second request found 64 of 74 prompt tokens cached; output == uncached: True
+3. tiny KV pool: 1 preemptions; output == reference: True
+```
+
+1. Four prompts batched together, with a token budget of 16 so that every prompt is chunked across several steps, give exactly the
+   reference's 24 tokens each.
+2. A second request that shares a long prefix with the first finds four full blocks (64 tokens) in the cache; the 10 tokens after them
+   are computed, and its output is unchanged.
+3. A pool of 12 blocks (192 tokens) for four requests that grow to about 50 tokens each forces a preemption, and the recomputed request
+   still produces the reference's tokens.
+
+(46,080 bytes per token is the FP32 cache of the test; the FP16 cache the other labs use is half that.)
+
+## Profiling it
+
+`--profile` times ten decode steps at batch 1 and at batch 32 (512 tokens of context each), then runs them again under the PyTorch profiler
+([7.4](/learn/m07/pytorch-profiler)) to add up the GPU time by kind of kernel.
+
+```text title="output (mini_engine.py --profile, RTX 3050 Laptop)"
+batch  wall/step  GPU busy  kernels   top GPU time
+    1     10.8ms     5.4ms     1382   elementwise and other 2.8 ms, attention 1.1 ms, matmul 1.0 ms, gather/scatter (index) 0.4 ms
+   32     25.7ms    23.5ms     1352   attention 12.6 ms, gather/scatter (index) 6.4 ms, matmul 2.6 ms, elementwise and other 2.0 ms
+```
+
+- **At batch 1 the GPU is idle half the time.** A step launches about 1,400 kernels and copies, each a few microseconds of GPU work, and
+  Python can't issue them fast enough. This is the overhead CUDA graphs remove ([8.7](/learn/m08/torch-compile-cuda-graphs)); the matmuls,
+  the real work, are 1.0 ms of a 10.8 ms step.
+- **At batch 32 the GPU is busy, mostly with attention.** The FlashAttention kernel takes 12.6 ms for 32 single-token queries over 512
+  keys each: 0.42 ms per layer to read 12.6 MB of KV, about 30 GB/s on a card that moves 168. This varlen kernel is built for prefill, and a
+  decode query of length 1 fills a sliver of each tile. A decode kernel with split-KV ([9.5](/learn/m09/split-kv-flash-decoding)) would be several times faster. The gather that
+  copies each request's history out of the paged cache adds another 6.4 ms.
+- **The matmuls, which are the same for any engine, take 2.6 ms.** Everything else is what a production engine optimizes away.
+
+That is the honest summary of a 500-line engine: the scheduling is right, and the time goes to kernels and Python.
+
+## What vLLM adds
+
+| Mini engine | vLLM V1 |
+|:--|:--|
+| rebuilds index tensors every step | persistent batch: only changes are copied ([10.5](/learn/m10/vllm-v1-architecture)) |
+| launches every kernel from Python | CUDA graphs, `torch.compile` fusion ([8.7](/learn/m08/torch-compile-cuda-graphs)) |
+| gathers KV, then calls a contiguous kernel | paged attention kernels (FlashAttention, FlashInfer) that read blocks directly |
+| syncs on `.tolist()` before scheduling again | async scheduling: plans step $t+1$ while step $t$ runs |
+| greedy or temperature sampling | top-k/p/min-p, penalties, logprobs, structured output ([Module 11](/learn/m11/sampling-strategies)) |
+| one process, one GPU | API server, engine core and workers; tensor, pipeline and expert parallelism ([Module 14](/learn/m14/why-parallelize)) |
+
+The scheduling logic is not on this list. The block pool, the two-pass scheduler and the flat batch are the same ideas, nearly line for line.
+
+<Callout type="note" title="Exercises">
+  1. Write it yourself before reading the file: start from `Model.forward` for one request, then add the block pool, then the scheduler,
+     and keep the three checks passing at each stage.
+  2. Add `top_p` sampling, and a `stop` list of strings that ends a request when its decoded text contains one.
+  3. Add request cancellation: `Engine.abort(rid)` removes a request from `waiting` or `running` and frees its blocks. Use it in the 10.7 server
+     when a client disconnects.
+  4. Remove the gather: set `BLOCK = 256` and pass the block tables to `varlen_attn` through `block_table` and `seqused_k`. Check
+     the three tests still pass. How much faster is a batch-32 decode step, and how much more memory does the last, partly filled block
+     of each request waste ([9.3](/learn/m09/paged-attention))?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 2: nano-vLLM, mini-sglang and the CPU-only vLLM-style engine, three other small engines to compare with this one." />
+  <SourceCard id="MOHITH" note="Serving-level optimizations: paged KV, continuous batching and prefix caching." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A new request\'s 64-token prompt is entirely in the prefix cache. How many tokens does the mini engine compute for it before it can sample?',
+      options: ['0', '1', '16', '64'],
+      answer: 2,
+      explain: 'The first output token\'s logits come from the last prompt position, so it must go through the model. The lookup covers only (64 − 1) // 16 = 3 full blocks, so the last block\'s 16 tokens are computed.',
+    },
+    {
+      q: 'What does the slot mapping tell the model runner?',
+      options: [
+        'Which GPU each request runs on',
+        'Where in the paged cache each new token\'s K and V should be written',
+        'Which tokens to sample',
+        'The order of requests in the batch',
+      ],
+      answer: 1,
+      explain: 'slot = table[pos // 16] × 16 + pos % 16 for each new token.',
+    },
+    {
+      q: 'Why do the correctness tests compare token ids against a cache-free model rather than read the output?',
+      options: [
+        'Reading is slow',
+        'A wrong slot or a stale block degrades the model only slightly and still produces fluent text',
+        'The model is too small to judge',
+        'Token ids are shorter',
+      ],
+      answer: 1,
+      explain: 'Bugs in KV bookkeeping are silent. Exact agreement with a reference, in FP32, is the only convincing test.',
+    },
+  ]}
+/>

@@ -1,0 +1,238 @@
+---
+summary: "Almost every LLM client speaks one protocol: OpenAI's chat completions API, streamed as server-sent events. This lab builds a server for it in the standard library around the mini engine, tests it with the official openai client, and load-tests it at rising concurrency. It then gives the commands to deploy a real 7–8B model behind vLLM on a rented GPU, what to check in its startup log, and how to point the same load test at it."
+duration: 45 min
+objectives:
+  - Describe the OpenAI chat completions API, including streaming with server-sent events
+  - Build a server that keeps HTTP and tokenization off the engine's thread, as vLLM does
+  - Load-test any OpenAI-compatible server and read TTFT, ITL and throughput as concurrency rises
+  - Deploy a 7–8B model with vllm serve and check its KV capacity, limits and metrics
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+An engine is useful once something can call it. In practice that something speaks the **OpenAI API**: the `openai` Python and JavaScript
+clients, LangChain, agent frameworks, benchmarking tools and most chat front ends all do. vLLM, SGLang, TensorRT-LLM, llama.cpp and Ollama
+all serve it. Serve the same API and any of those clients can switch to your server by changing a base URL.
+
+This lab has two parts. Part 1 builds and measures a server on this course's laptop GPU, around the mini engine of
+[10.8](/learn/m10/mini-engine). Part 2 deploys a real 7–8B model with vLLM, which needs a GPU with 24 GB or more.
+
+## The protocol
+
+A chat request is a JSON `POST` to `/v1/chat/completions`:
+
+```json
+{"model": "smollm2-135m",
+ "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "What is a GPU?"}],
+ "max_tokens": 128, "temperature": 0.7, "stream": true}
+```
+
+The server turns `messages` into one prompt with the model's **chat template** (for SmolLM2 and many others, ChatML:
+`<|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n`), tokenizes it, and generates. With `"stream": false` it returns one JSON object
+with the whole message and a `usage` block of token counts. With `"stream": true` it returns **server-sent events**: a `text/event-stream`
+response with one `data: {…}` line per chunk, each carrying a `delta` of new text, and a final `data: [DONE]`. Streaming is why users see
+text appear token by token, and why time to first token and inter-token latency are separate metrics ([13.1](/learn/m13/serving-metrics)).
+
+## Part 1: a server around the mini engine
+
+`labs/m10/10.7/server.py` is about 250 lines of the standard library (asyncio, json, threading) with the same split as vLLM's API server and
+engine core ([10.5](/learn/m10/vllm-v1-architecture)), using a thread instead of a process:
+
+- **The asyncio side** parses HTTP, applies the chat template, tokenizes, and streams. Each request gets an `asyncio.Queue` for its tokens.
+- **The engine thread** loops on `Engine.step()`. Between steps it moves new requests from a thread-safe inbox into the engine, and after
+  each step it puts every request's new token ids on that request's queue with `loop.call_soon_threadsafe`.
+- **Detokenization is incremental.** A byte-level BPE token can end in the middle of a UTF-8 character, so decoding token by token would
+  print broken characters. The server decodes the whole output each time, holds back text that ends in the replacement character `U+FFFD`,
+  and sends only the new part.
+
+It serves `GET /v1/models`, `POST /v1/chat/completions` and `/v1/completions` (both with and without streaming), `GET /health`, and
+`GET /metrics` in Prometheus text format, named after the vLLM metrics that [10.9](/learn/m10/requests-take-hours) tells you to watch.
+
+```bash
+python labs/m10/10.7/server.py --port 8000 --enable-prefix-caching
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "smollm2-135m", "messages": [{"role": "user", "content": "What is a GPU? One sentence."}], "max_tokens": 40, "temperature": 0}'
+```
+
+```text title="output"
+{"id": "chatcmpl-e42b42145dd04e499972b17f", "object": "chat.completion", "created": 1796104771, "model": "smollm2-135m",
+ "choices": [{"index": 0, "message": {"role": "assistant", "content": "A GPU (Graphics Processing Unit) is a specialized computer component
+ designed to process and render 3D graphics and video games."}, "finish_reason": "stop", "logprobs": null}],
+ "usage": {"prompt_tokens": 38, "completion_tokens": 27, "total_tokens": 65}}
+```
+
+The real test of compatibility is the official client, unmodified, with only its base URL changed:
+
+```python
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="none")
+s = c.chat.completions.create(model="smollm2-135m", messages=[{"role": "user", "content": "Count to five."}],
+                              max_tokens=20, temperature=0, stream=True)
+print("".join(ch.choices[0].delta.content or "" for ch in s if ch.choices))
+```
+
+The models list, chat, streaming chat and legacy completions all worked with `openai` 3.61. (The answer was "I'm counting to five.", which
+says more about a 135M-parameter model than about the server.)
+
+### Load-testing it
+
+`labs/m10/10.7/load_test.py` keeps a fixed number of requests in flight (a *closed loop*: each finished request is replaced at once),
+streams every response, and records when each chunk arrives. Every request asks for exactly 128 tokens with `ignore_eos`, an extension
+vLLM and this server accept, so runs are comparable. It uses only the standard library, so you can run it from any machine.
+
+```bash
+python labs/m10/10.7/load_test.py --url http://127.0.0.1:8000 --concurrency 1 4 16 64
+```
+
+```text title="output (RTX 3050 Laptop, mini engine with prefix caching)"
+ conc  reqs  out tok/s  TTFT p50  TTFT p99  ITL p50  ITL p99  e2e p50
+    1    16         89      12ms      13ms   10.8ms   21.9ms    1.40s
+    4    16        321      38ms      48ms   11.7ms   23.6ms    1.56s
+   16    64      1,140      87ms     135ms   12.7ms   26.0ms    1.76s
+   64   256      1,784     176ms     558ms   32.2ms   87.3ms    4.47s
+```
+
+This is the curve every serving system draws. From 1 to 16 concurrent requests, throughput grows 13× while the gap between tokens barely
+moves (10.8 → 12.7 ms): batching is nearly free ([10.1](/learn/m10/continuous-batching)). From 16 to 64 throughput grows only 1.6× more and
+the gap rises to 32 ms, because the decode step has stopped being cheap (attention over 64 contexts, [10.8](/learn/m10/mini-engine)'s
+profile). The time to first token rises too, as new requests share steps with more of them. Where you operate on this curve is a choice
+between cost per token and latency per user; [Module 13](/learn/m13/load-testing) shows how to make it with proper tools.
+
+<Callout type="warning" title="What this server leaves out">
+  No authentication, no request timeouts, and no cancellation: if a client disconnects, its request keeps generating until it finishes.
+  vLLM aborts the request in the engine when the HTTP connection closes, which matters under overload, when clients time out and retry
+  ([10.9](/learn/m10/requests-take-hours)). Exercise 3 of 10.8 adds it.
+</Callout>
+
+## Part 2: a 7–8B model with vLLM 🔴
+
+<Callout type="note" title="Not measured on this course's hardware">
+  The commands below follow vLLM's current documentation and source, but this course's GPU (6 GB) can't run them, so there are no measured
+  numbers here yet. If you run them, please post your startup log and load-test table to
+  [issue #14](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/14).
+</Callout>
+
+**The model.** `Qwen/Qwen3-8B`: 8.2B parameters, Apache 2.0, no access request needed. In BF16 its weights take about 16.4 GB. It has
+36 layers with 8 KV heads of dimension 128 (GQA, [9.2](/learn/m09/mqa-gqa-mla)), so each token of context costs
+$36 \times 2 \times 8 \times 128 \times 2 = 147{,}456$ bytes, 144 KiB, of KV cache ([9.1](/learn/m09/kv-cache-size)).
+
+**The GPU.** A 24 GB card (L4, A10G, RTX 4090) works with a limited context: at `--gpu-memory-utilization 0.90`, 21.6 GB minus 16.4 GB of
+weights and 1–2 GB of activations and CUDA graphs leaves roughly 3–4 GB, about 25,000 tokens of KV. A 48 GB card (L40S, A6000) or an 80 GB
+A100/H100 leaves room for hundreds of thousands of tokens and many more concurrent users. Any cloud GPU rental with CUDA drivers will do.
+
+```bash
+python -m venv vllm-env && source vllm-env/bin/activate
+pip install vllm                                    # pulls a matching PyTorch; needs a supported Python version
+vllm serve Qwen/Qwen3-8B \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.90 \
+  --api-key "$(openssl rand -hex 16)"               # print it first, or set it from an environment variable
+```
+
+**Read the startup log.** Two lines tell you what the deployment can hold, before any traffic:
+
+```text
+GPU KV cache size: <N> tokens, Maximum concurrency for 8,192 tokens per request: <X>x
+```
+
+The first is the KV pool; the second divides it by `--max-model-len`, giving how many maximum-length requests fit at once. If it is below
+your expected concurrency, requests will queue or be preempted ([10.2](/learn/m10/scheduler)). Compare `<N>` with your own estimate from
+the 144 KiB per token above.
+
+**Check it.**
+
+```bash
+curl -s localhost:8000/v1/models -H "Authorization: Bearer $KEY"
+curl -s localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model": "Qwen/Qwen3-8B", "max_tokens": 200,
+  "messages": [{"role": "user", "content": "What is a KV cache? Two sentences."}],
+  "chat_template_kwargs": {"enable_thinking": false}}'
+curl -s localhost:8000/metrics | grep -E "^vllm:(num_requests|kv_cache_usage|num_preemptions)"
+```
+
+Qwen3's chat template turns on its reasoning mode by default, which writes a long `<think>` section before the answer;
+`chat_template_kwargs` passes `enable_thinking: false` to the template. Other models have no such switch, or a different one.
+
+**Load-test it** with the same script as Part 1 (it doesn't send the API key; add the header in `one_request`, or start the server without
+`--api-key` while you test from the same machine), and with vLLM's own benchmark:
+
+```bash
+python labs/m10/10.7/load_test.py --url http://127.0.0.1:8000 --model Qwen/Qwen3-8B --concurrency 1 8 32 128
+vllm bench serve --model Qwen/Qwen3-8B --dataset-name random --random-input-len 1000 --random-output-len 200 \
+  --num-prompts 400 --max-concurrency 32          # see vllm bench serve --help for the current flags
+```
+
+Expect the same shape as Part 1: throughput rising almost linearly at low concurrency while ITL stays flat, then flattening as the step
+grows. Where the knee falls depends on the GPU and the KV pool; that is the number to bring back.
+
+**Before real users arrive.** Put a reverse proxy with TLS in front, keep the API key secret, set `--max-model-len` no higher than your
+product needs (10.9 shows what a few very long prompts do to everyone else), scrape `/metrics` into Prometheus ([13.3](/learn/m13/prometheus-grafana)),
+and decide what the client should do when the server answers 429 or times out.
+
+<Callout type="note" title="Exercises">
+  1. Run `load_test.py` against your server with `--prompt-words 2000`. Which column changes most, and why ([10.3](/learn/m10/chunked-prefill))?
+  2. Start the server without `--enable-prefix-caching` and with it, and send the same 2,000-word system prompt with different questions at
+     concurrency 16. Compare TTFT ([10.4](/learn/m10/prefix-caching-radix)).
+  3. Add a `--max-num-seqs` sweep to the server (4, 16, 64) at concurrency 64. What happens to TTFT and ITL as the cap drops?
+  4. If you have a 24 GB+ GPU: deploy Qwen3-8B as above and post your startup log line and load-test table to
+     [issue #14](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/14).
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Weeks 2 and 4: serving a model with vLLM behind the OpenAI API and measuring it." />
+  <SourceCard id="AIR" note="Section 2: the vLLM concurrency demo and the SGLang cookbook, two ready-made deployments to compare with this one." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why do engines serve the OpenAI chat completions API rather than their own?',
+      options: [
+        'It is the fastest protocol',
+        'Most clients, frameworks and tools already speak it, so switching servers means changing a base URL',
+        'OpenAI requires it',
+        'It supports more models',
+      ],
+      answer: 1,
+      explain: 'vLLM, SGLang, TensorRT-LLM, llama.cpp and Ollama all serve it; the official openai client worked against the lab server unmodified.',
+    },
+    {
+      q: 'Why does the server decode the whole output each time and hold back text ending in U+FFFD?',
+      options: [
+        'To save memory',
+        'A byte-level BPE token can end partway through a UTF-8 character; decoding it alone would emit a broken character',
+        'To apply the chat template',
+        'Because tokenizers are slow',
+      ],
+      answer: 1,
+      explain: 'The next token completes the character, and only then is the text sent.',
+    },
+    {
+      q: 'From concurrency 1 to 16 the lab server\'s throughput grew 13× while ITL went from 10.8 to 12.7 ms. What does that show?',
+      options: [
+        'The server was idle at concurrency 1',
+        'Batched decode steps are nearly free until the step itself grows: more users per step cost almost nothing per user',
+        'The GPU was throttling',
+        'Prefix caching',
+      ],
+      answer: 1,
+      explain: 'The same effect 10.1 measured. Past 16 the step grows and the curve bends.',
+    },
+    {
+      q: 'vLLM logs "Maximum concurrency for 8,192 tokens per request: 3.2x". What does it mean?',
+      options: [
+        'The server can handle 3.2 requests per second',
+        'The KV pool holds 3.2 requests of the maximum length at once; more long requests will queue or be preempted',
+        'Throughput is 3.2× a single request\'s',
+        'It uses 3.2 GPUs',
+      ],
+      answer: 1,
+      explain: 'KV cache size in tokens divided by max-model-len. Short requests fit many more; long ones are limited by this number.',
+    },
+  ]}
+/>

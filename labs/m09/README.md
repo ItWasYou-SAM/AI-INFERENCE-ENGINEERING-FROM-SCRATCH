@@ -15,7 +15,7 @@ change what the KV cache holds. It needs `safetensors`, `tokenizers` and the mod
 
 ```bash
 pip install safetensors tokenizers huggingface_hub
-python -c "from huggingface_hub import snapshot_download as s; s('HuggingFaceTB/SmolLM2-135M-Instruct')"
+python -c "from huggingface_hub import snapshot_download as s; s('HuggingFaceTB/SmolLM2-135M-Instruct', allow_patterns=['*.json', '*.safetensors'])"
 python labs/m09/smollm.py        # prints a perplexity and completes "The capital of France is"
 ```
 

@@ -1,0 +1,227 @@
+---
+summary: "vLLM's V1 engine is the same five parts as the mini engine of 10.8 (a block pool, requests, a scheduler, a model runner and a loop), spread across processes so that HTTP, tokenization and Python bookkeeping never stall the GPU. This chapter follows one request through the current code, from the API server to the GPU and back, and names the file where each step happens."
+duration: 30 min
+objectives:
+  - Draw vLLM V1's processes (API server, engine core, workers) and say what crosses each boundary
+  - Explain the scheduler's single output (tokens per request) and why V1 has no separate prefill phase
+  - Describe the KV cache manager, block pool and prefix-hash chain in the code
+  - Explain the persistent batch, CUDA graph modes and async scheduling, and which CPU cost each one hides
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+The chapters so far took one mechanism at a time. Here they come together in the engine most people deploy. Everything below was
+read from vLLM's `main` branch on 1 December 2026; the paths are relative to `vllm/`, so you can open each file as you read.
+vLLM moves fast, and names change, but this structure has held since V1 became the default engine in 2025.
+
+## Three kinds of process
+
+A single `vllm serve` on one GPU starts at least two processes, and one more per GPU when the model is split across several:
+
+| Process | Main objects | Does |
+|:--|:--|:--|
+| **API server** | FastAPI app, `AsyncLLM` (`v1/engine/async_llm.py`) | HTTP and the OpenAI protocol; chat template and tokenization (`InputProcessor`); detokenization, stop strings and streaming back (`OutputProcessor`) |
+| **Engine core** | `EngineCoreProc` (`v1/engine/core.py`), `Scheduler`, `KVCacheManager` | the busy loop: take new requests, schedule a step, run it, update every request |
+| **Worker**, one per GPU | `Worker` (`v1/worker/gpu_worker.py`), `GPUModelRunner` (`v1/worker/gpu/model_runner.py`) | holds the weights and the KV cache; prepares inputs, runs the model, samples |
+
+The API server and the engine core talk over **ZeroMQ** sockets, with requests and outputs serialized by **msgpack**
+(`v1/engine/core_client.py`). What crosses is small: token ids in, token ids out, plus sampling parameters and finish reasons. Text
+never reaches the engine core. With one GPU the worker runs inside the engine core process; with tensor parallelism
+(Module 14) a `MultiprocExecutor` starts one worker process per GPU and broadcasts each step's schedule to all of them.
+
+Why so many processes? Python runs one thread at a time ([4.8](/learn/m04/when-not-to-use-a-gpu)). Tokenizing a 10,000-token prompt
+takes milliseconds of CPU time; so does detokenizing and streaming a few hundred responses. If that work shared a process with the
+scheduler, every step would wait for it, and the GPU would wait for the step. Splitting the processes lets the API server's work run
+while the engine core keeps the GPU busy. Inside the engine core, two more threads (`process_input_sockets` and
+`process_output_sockets`) do the socket reads, writes and (de)serialization, so the loop itself only touches Python objects.
+
+## The loop
+
+`EngineCoreProc.run_busy_loop` is the heart of the engine, and it is short:
+
+```python
+# v1/engine/core.py (trimmed)
+def run_busy_loop(self):
+    while self._handle_shutdown():
+        self._process_input_queue()      # new requests and aborts from the API server
+        self._process_engine_step()      # one step; outputs go on the output queue
+
+def step(self):
+    scheduler_output = self.scheduler.schedule()
+    future = self.model_executor.execute_model(scheduler_output, non_block=True)
+    grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)    # 11.6
+    model_output = future.result()
+    if model_output is None:
+        model_output = self.model_executor.sample_tokens(grammar_output)
+    return self.scheduler.update_from_output(scheduler_output, model_output)
+```
+
+Schedule, execute, update: the same three phases as `Engine.step()` in the mini engine. Two details are worth noticing. The model
+runs before the grammar mask for structured output is computed, so that CPU work overlaps the forward pass. And the step returns
+outputs per client, which the output thread sends back to the API server.
+
+## The scheduler: one number per request
+
+The scheduler (`v1/core/sched/scheduler.py`) has no prefill phase and no decode phase. Its output, `SchedulerOutput`
+(`v1/core/sched/output.py`), centres on one field:
+
+```python
+num_scheduled_tokens: dict[str, int]     # request id -> how many of its tokens to compute this step
+```
+
+A decoding request gets 1. A new request gets its whole prompt, or a chunk of it. A request with a prefix-cache hit gets only the part
+after the hit. A request resuming after preemption gets everything it lost. All of these are the same thing to the scheduler: a request
+whose `num_computed_tokens` is behind its `num_tokens`, catching up as far as the budget allows. Chunked prefill
+([10.3](/learn/m10/chunked-prefill)) is not a feature bolted on; it is what happens when a request's gap is bigger than the budget.
+
+`schedule()` runs in two passes, which you met in [10.2](/learn/m10/scheduler):
+
+1. **Running requests**, oldest first, each taking `min(gap, budget)` tokens. If the KV cache manager can't allocate their blocks,
+   the scheduler preempts `self.running.pop()` (the newest), frees its blocks, sets `num_computed_tokens = 0` and puts it back with
+   `waiting.prepend_request`.
+2. **Waiting requests**, first come first served (or by priority, with `--scheduling-policy priority`), while the budget, the
+   `max_num_seqs` cap and the free blocks allow.
+
+The budget is `max_num_batched_tokens`. Its default depends on the GPU and on how vLLM was started (`engine/arg_utils.py`): for
+`vllm serve`, 8,192 tokens on an H100 or H200, 16,384 on B200-class GPUs with 160 GB or more, and 2,048 on everything else, A100
+included. `max_num_seqs` defaults to 1,024 on the big GPUs and 256 elsewhere.
+
+Newer options that change the two passes, all off by default: `--long-prefill-token-threshold` caps how many tokens one request may
+take in a step, so one long prompt can't use the whole budget; `watermark` keeps a fraction of blocks free when admitting
+(10.9 shows why that can backfire); and `cache_aware_admission_window` lets requests whose prefix is already cached jump ahead within
+a window of the queue, the idea behind SGLang's scheduling ([10.6](/learn/m10/sglang-vs-vllm)).
+
+## The KV cache manager and the block pool
+
+Three classes stack up under the scheduler:
+
+- **`KVCacheManager`** (`v1/core/kv_cache_manager.py`) answers the scheduler's two questions: `get_computed_blocks(request)` (how
+  much of this prompt is already cached?) and `allocate_slots(request, num_new_tokens)` (give it blocks for this many more tokens, or
+  return `None` if they don't fit).
+- **`KVCacheCoordinator`** keeps one manager per *kind* of attention. A model that mixes full-attention and sliding-window layers
+  ([9.7](/learn/m09/sinks-sliding-window-eviction)) needs fewer blocks for the windowed layers; the coordinator keeps both kinds of block
+  table in step.
+- **`BlockPool`** (`v1/core/block_pool.py`) owns the blocks: their reference counts, a `FreeKVCacheBlockQueue` (a doubly linked list,
+  so a block can be pulled out of the middle in O(1) when a prefix hit claims it), and a map from block hash to block.
+
+Prefix caching is **on by default** (`enable_prefix_caching = True` in `config/cache.py`). Each full block's hash is
+`hash_block_tokens(parent_hash, block_tokens, extra_keys)` in `v1/core/kv_cache_utils.py`, chained so equal hashes mean equal
+prefixes; the default hash is SHA-256. `extra_keys` carries what else must match for KV to be reusable: the LoRA adapter, image
+hashes for multimodal prompts, a cache salt. Freed blocks go to the *end* of the free queue still holding their hash, and new blocks
+come from the *front*, which makes eviction LRU with no separate eviction pass. [10.4](/learn/m10/prefix-caching-radix) has the full
+picture; the mini engine's `BlockPool` is the same design in 60 lines.
+
+## The worker: keeping the CPU off the critical path
+
+By the time a step reaches the GPU, the scheduler's work is done; what is left is turning `SchedulerOutput` into tensors. For a
+decode step on a small batch that preparation can take longer than the forward pass itself. Three techniques keep it from doing so.
+
+**The persistent batch.** The model runner keeps each request's state (token ids, block table row, sampling parameters) in
+preallocated tensors that live across steps (`v1/worker/gpu/states.py`, `block_table.py`). `SchedulerOutput` sends the full data only
+for `scheduled_new_reqs`; for requests already in the batch (`scheduled_cached_reqs`) it sends just the new block ids and token
+counts. Each step then copies a small diff to the GPU rather than rebuilding the batch. The V2 model runner, a 2025 rewrite
+(PR #25266, in the reading list), moved most of this bookkeeping into GPU-side buffers.
+
+**CUDA graphs.** A decode step of a 7B model launches hundreds of kernels; at 5 µs each, launching alone costs more than some of the
+kernels take ([8.7](/learn/m08/torch-compile-cuda-graphs)). vLLM captures graphs for a set of batch sizes at startup and pads each step up to the
+nearest one. The default mode, `FULL_AND_PIECEWISE`, captures the whole forward pass for decode-only batches, and for mixed
+prefill-and-decode batches captures everything *except* attention, whose shapes vary too much to capture.
+
+**Async scheduling.** On by default (`config/vllm.py` turns it on unless something incompatible is set). The
+scheduler plans step $t+1$ while the GPU runs step $t$, before step $t$'s sampled tokens are known. `AsyncScheduler`
+(`v1/core/sched/async_scheduler.py`) does it with placeholders: each decoding request is assumed to produce one token, and the real ids
+are filled in on the GPU, which already has them. Only when a step's output decides something the scheduler needs to know (a request
+hitting its stop token) is a step's work wasted. This is the overlap [4.6](/learn/m04/launch-async-streams) described: the CPU stays
+a step ahead, and only token ids cross the bus.
+
+<Callout type="insight" title="Where the mini engine differs">
+  The mini engine of [10.8](/learn/m10/mini-engine) has every part named here except these three. It rebuilds its input tensors every
+  step, launches about 1,400 kernels and copies one by one, and syncs on `.tolist()` before it schedules again. On SmolLM2 that costs about 10 ms per
+  step, more than the GPU work of a small batch. The difference between a teaching engine and a production one is mostly here, not in
+  the scheduling logic.
+</Callout>
+
+## One request, end to end
+
+1. `POST /v1/chat/completions` reaches the API server. The chat template is applied and the prompt tokenized; `AsyncLLM.generate`
+   sends an `EngineCoreRequest` (token ids and sampling parameters) over ZMQ and starts awaiting its output queue.
+2. The engine core's input thread decodes it and puts it on the input queue. At the top of the next loop iteration it is added to the
+   scheduler's `waiting` queue.
+3. `schedule()` looks up its prefix-cache hit, allocates blocks for the rest of the prompt, and gives it as many tokens as the budget
+   allows. A long prompt takes several steps.
+4. The worker writes its K and V into its blocks through the slot mapping ([9.3](/learn/m09/paged-attention)), runs attention through
+   its block table, and samples a token from the last position's logits.
+5. `update_from_output` appends the token, checks stop conditions, and frees the blocks of finished requests. The output thread sends
+   the new token id back.
+6. The API server's `OutputProcessor` detokenizes incrementally (some tokens are partial UTF-8 characters, and stop strings can span
+   tokens), and the token goes out as a server-sent event. Steps 3–6 repeat until the request finishes.
+
+<Callout type="note" title="Exercises">
+  1. Clone vLLM and find `_preempt_request` in `v1/core/sched/scheduler.py`. What else does it reset besides `num_computed_tokens`, and
+     why does a preempted request with prefix caching on usually not recompute everything?
+  2. In `v1/core/single_type_kv_cache_manager.py`, freeing a request's blocks passes them to the block pool in reverse order. Why? (Read
+     `FreeKVCacheBlockQueue` in `v1/core/kv_cache_utils.py` first.)
+  3. Start `vllm serve` with `--no-async-scheduling` and without, on any small model, and compare output tokens per second at
+     concurrency 1 with `vllm bench serve`. Which concurrency gains the most, and why?
+  4. Map each class of the mini engine (`BlockPool`, `Request`, `Scheduler`, `Model`, `Engine`) to the vLLM file that does its job.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="Dynamic scheduling and batching chapter: the engine-level view of continuous batching and the CPU overheads around it." />
+  <SourceCard id="MOHITH" note="Serving-level optimizations: paged KV, prefix caching and scheduling as one system." />
+  <SourceCard id="AIR" note="Section 2: the nano-vLLM walkthrough and the GPU Model Runner V2 pull request." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does vLLM run the API server and the engine core in separate processes?',
+      options: [
+        'To use two GPUs',
+        'So tokenization, detokenization and HTTP work for many streams never make the scheduling loop, and so the GPU, wait',
+        'Because ZeroMQ requires it',
+        'To isolate crashes',
+      ],
+      answer: 1,
+      explain: 'Python runs one thread at a time per process. Splitting the CPU-heavy front end from the busy loop lets both run at full speed.',
+    },
+    {
+      q: 'What does vLLM V1\'s scheduler decide for each request in a step?',
+      options: [
+        'Whether it is in the prefill or decode phase',
+        'How many of its tokens to compute this step',
+        'Which GPU it runs on',
+        'Its sampling temperature',
+      ],
+      answer: 1,
+      explain: 'num_scheduled_tokens: 1 for a decode, a chunk for a prefill, the uncached remainder after a prefix hit. There are no phases.',
+    },
+    {
+      q: 'Freed KV blocks keep their hash and go to the end of the free queue; new blocks are taken from the front. What does this give you?',
+      options: [
+        'Faster allocation',
+        'LRU eviction of cached prefixes, with no separate eviction pass',
+        'Copy-on-write',
+        'Defragmentation',
+      ],
+      answer: 1,
+      explain: 'A block is only overwritten when it reaches the front, so the longest-unused cached prefixes are evicted first, and a hit can still reclaim a block until then.',
+    },
+    {
+      q: 'With async scheduling, how can the scheduler plan step t+1 before step t\'s tokens are known?',
+      options: [
+        'It guesses the tokens',
+        'It assumes each decoding request produces one token and uses placeholders; the real ids are filled in on the GPU',
+        'It runs the model twice',
+        'It only schedules prefills',
+      ],
+      answer: 1,
+      explain: 'The scheduler needs counts, not ids. Ids stay on the GPU; a step is wasted only when a request turns out to have stopped.',
+    },
+  ]}
+/>
