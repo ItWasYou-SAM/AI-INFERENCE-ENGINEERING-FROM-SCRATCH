@@ -1,0 +1,143 @@
+---
+summary: "Speculative decoding spends extra compute to save memory reads. At batch 1 the GPU has compute to spare and that trade is nearly free. Under load, batching already shares the weight reads, the spare compute is gone, and every rejected draft token takes capacity another request could have used. This chapter derives where the trade flips, measures the speedup falling as the batch grows on real models, and shows how engines turn speculation down when the server gets busy."
+duration: 25 min
+objectives:
+  - Explain why speculation's benefit shrinks as the batch grows, using the roofline
+  - Estimate the batch size where verification stops being free from a GPU's ratio of compute to bandwidth
+  - Read a measured speedup-versus-batch table and identify the crossover
+  - Configure speculation to depend on load, and decide whether to use it at all for a given QPS
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[11.3](/learn/m11/speculative-decoding) measured speculative decoding for one request at a time. A server rarely runs one request at a time.
+This chapter asks what happens as the batch grows, and the answer decides whether speculation belongs in a deployment at all.
+
+## Two ways to share a weight read
+
+Batching and speculation exploit the same fact: a decode step reads all the weights, and the arithmetic to use them is nearly free. Batching
+shares the read among $B$ requests. Speculation shares it among the $k + 1$ positions of each request. A verify step of a batch processes
+$B(k+1)$ tokens.
+
+The roofline ([3.3](/learn/m03/roofline)) says how far that sharing can go. A step stays memory-bound, costing about the time to read the weights,
+until the tokens per step pass the GPU's **ridge point**: its peak FLOP/s divided by its bandwidth. For an H100 in BF16 that is about
+$989\ \text{TFLOP/s} / 3.35\ \text{TB/s} \approx 300$ tokens per step. Past it, the step is compute-bound and its time grows in proportion to the
+tokens.
+
+- **Small batch**: $B(k+1)$ is well below 300. Verifying $k+1$ tokens costs the same as decoding 1, and every accepted draft is a free token.
+- **Large batch**: $B$ alone approaches the ridge. Now each verify step costs about $k+1$ decode steps, and it buys only the accepted tokens,
+  $E = (1 - \alpha^{k+1}) / (1 - \alpha)$ per request ([11.4](/learn/m11/eagle-medusa)). Since $E < k + 1$ whenever any draft is rejected, the
+  rejected drafts are pure waste, and speculation is slower than plain batched decoding.
+
+For $k = 4$, the H100's crossover begins around $B(k+1) \approx 300$, so a batch of about 60; where exactly it lands depends on acceptance,
+on the draft's cost, and on attention, which grows with context and doesn't share weights at all. Hence the name: below some **load** (queries per
+second, and so batch size), speculation lowers latency; above it, it costs throughput, and with it, latency too.
+
+## Measured: speedup vs batch size
+
+The lab decodes the same prompts at batch sizes from 1 to 64, with plain decoding, prompt lookup ($k = 4$) and the 135M draft model
+($k = 2$), on the chat and copy-edit tasks of 11.3. Each speedup compares with plain decoding at the same batch size.
+
+```text title="output (labs/m11/11.5/crossover.py, RTX 3050 Laptop, on battery power)"
+chat
+  batch  plain tok/s    lookup k=4  speedup    draft k=2  speedup
+      1           85            97    1.14x           71    0.83x   (accepted 9% / 67%)
+      4          305           319    1.05x          237    0.78x   (accepted 7% / 64%)
+     16        1,034         1,053    1.02x          856    0.83x   (accepted 10% / 67%)
+     32        1,592         1,549    0.97x        1,420    0.89x   (accepted 11% / 66%)
+     64        2,215         1,884    0.85x        1,811    0.82x   (accepted 11% / 65%)
+
+copy-edit
+  batch  plain tok/s    lookup k=4  speedup    draft k=2  speedup
+      1           84           282    3.34x           80    0.95x   (accepted 67% / 87%)
+      4          291           804    2.77x          284    0.98x   (accepted 66% / 88%)
+     16          726         1,637    2.25x          797    1.10x   (accepted 67% / 88%)
+     32          951         1,995    2.10x        1,017    1.07x   (accepted 67% / 89%)
+     64        1,147         2,177    1.90x        1,139    0.99x   (accepted 67% / 88%)
+```
+
+- **Prompt lookup on copy-editing loses speedup steadily**: 3.34× at batch 1, 1.90× at 64. Acceptance doesn't change (67% throughout); what
+  changes is the price of verification, as each step's $B(k+1)$ tokens grow from 5 to 320.
+- **On chat it crosses over.** With only 9–11% of guesses accepted, speculation is a small win at batch 1 (1.14×), break-even around 16, and a
+  **loss** from 32 on (0.85× at 64): the rejected positions now cost real compute that plain decoding spends on other requests' tokens.
+- **The draft model never helps much.** It loses at batch 1, as 11.3 found, and reaches only 1.10× on copy-editing at batch 16. A plausible
+  reading is that as the batch grows the target's step grows faster than the draft's, lowering $c$, until verification cost takes over; the
+  lab doesn't separate those effects.
+
+This GPU's ridge point is far lower than an H100's (about 13.5 TFLOP/s of FP16 matmul over 168 GB/s is roughly 80 tokens per step), and small
+batches are dominated by launch overhead rather than memory, so the curve is not an H100's curve. The shape is the general one: the same drafter
+is worth less with every request added to the batch, and a drafter with low acceptance turns into a cost.
+
+## Turning speculation down under load
+
+The measurements argue for speculation that depends on load, and engines do it:
+
+- **A batch-size schedule.** vLLM's `num_speculative_tokens_per_batch_size` takes a list of `(min_batch, max_batch, k)` ranges, so a server can
+  draft 4 tokens when it runs a few requests, 2 at moderate load, and none when it is full.
+- **Acceptance-aware drafting.** Draft fewer tokens for requests whose recent drafts were mostly rejected; some drafters (vLLM's adaptive
+  verification for `dspark`) size the verification budget from per-request confidence.
+- **Separate pools.** Latency-sensitive traffic (one user waiting) goes to replicas with speculation and small batches; throughput traffic
+  (batch jobs, evaluation) to replicas without it ([Module 15](/learn/m15/why-disaggregate) covers routing).
+
+<Callout type="insight" title="Decide with your own QPS">
+  Published speedups for speculative decoding are almost always measured at batch 1. Before enabling it, run your load test
+  ([13.4](/learn/m13/load-testing)) at your real concurrency, with and without speculation, and compare goodput at your latency target. Spec-Bench
+  (in the reading list) compares methods on equal terms, but only you know your traffic.
+</Callout>
+
+## Lab: the crossover 🔴
+
+```bash
+python labs/m11/11.5/crossover.py      # about 6 minutes on an RTX 3050
+```
+
+<Callout type="note" title="Exercises">
+  1. Add a batch-size schedule to `SpecDecoder`: $k = 4$ up to batch 8, $k = 2$ up to 32, and no speculation above. Rerun the copy-edit task.
+     Is it at least as fast as the better of plain and speculative at every batch size?
+  2. Using the formula of 11.4 and a verify cost that grows as $\max(1, B(k+1)/R)$ decode steps for a ridge point $R$, plot the predicted speedup
+     against $B$ for $R = 300$, $\alpha = 0.7$, $k = 4$ and $c = 0.05$. Where is the crossover?
+  3. Rerun the lab with 500-token prompts. Attention now takes a larger share of each step; does the crossover move to smaller or larger batches?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 7: speculative decoding under load, and when to disable it." />
+  <SourceCard id="AIR" note="The reading list's Spec-Bench entry, a common benchmark for comparing speculative decoding methods." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does speculative decoding help less as the batch grows?',
+      options: [
+        'Drafts get less accurate',
+        'Batching already shares the weight reads; once a step is compute-bound, verifying k+1 tokens per request costs about k+1 times a decode step',
+        'The KV cache runs out',
+        'Rejection sampling becomes slower',
+      ],
+      answer: 1,
+      explain: 'Speculation turns spare compute into tokens. A full batch has no spare compute left.',
+    },
+    {
+      q: 'An H100 has about 989 TFLOP/s and 3.35 TB/s. About how many tokens per step can it process before a step becomes compute-bound?',
+      options: ['30', 'About 300', '3,000', '30,000'],
+      answer: 1,
+      explain: 'The ridge point, FLOP/s divided by bytes/s, for weights read once per step at 2 bytes and 2 FLOPs per weight per token.',
+    },
+    {
+      q: 'Past the crossover, why is speculation slower than plain decoding rather than just equal?',
+      options: [
+        'Because of rejection sampling overhead',
+        'Rejected draft tokens are computed and thrown away, using capacity that plain decoding spends on useful tokens',
+        'Because the draft model is cached',
+        'It is never slower',
+      ],
+      answer: 1,
+      explain: 'E < k + 1 whenever any draft is rejected, and compute-bound steps cost in proportion to all k + 1.',
+    },
+  ]}
+/>

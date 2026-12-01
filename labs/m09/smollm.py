@@ -26,11 +26,13 @@ from tokenizers import Tokenizer
 REPO = "models--HuggingFaceTB--SmolLM2-135M-Instruct"
 
 
-def model_dir():
+def model_dir(size: str = "135M"):
+    """The local snapshot of SmolLM2-<size>-Instruct (135M by default; Module 11 also uses 360M)."""
     root = os.environ.get("HF_HUB_CACHE", os.path.expanduser("~/.cache/huggingface/hub"))
-    snaps = glob.glob(os.path.join(root, REPO, "snapshots", "*"))
+    repo = REPO.replace("135M", size)
+    snaps = glob.glob(os.path.join(root, repo, "snapshots", "*"))
     if not snaps:
-        raise SystemExit(f"SmolLM2-135M-Instruct not found under {root}; see the docstring of {__file__} to download it")
+        raise SystemExit(f"SmolLM2-{size}-Instruct not found under {root}; see the docstring of {__file__} to download it")
     return snaps[0]
 
 

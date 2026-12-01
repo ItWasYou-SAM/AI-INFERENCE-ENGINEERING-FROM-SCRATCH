@@ -232,10 +232,10 @@ class Scheduler:
 # The model: one forward pass over a flat, mixed batch
 # --------------------------------------------------------------------------------------------------------------------
 class Model:
-    def __init__(self, num_blocks: int, device=None, dtype=None):
+    def __init__(self, num_blocks: int, device=None, dtype=None, size: str = "135M"):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.dtype = dtype or (torch.float16 if self.device == "cuda" else torch.float32)
-        d = model_dir()
+        d = model_dir(size)
         import json
         self.cfg = json.load(open(os.path.join(d, "config.json")))
         self.tok = Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
@@ -272,8 +272,9 @@ class Model:
         return torch.cat([a * cos - b * sin, a * sin + b * cos], dim=-1)
 
     @torch.no_grad()
-    def forward(self, batch: list[tuple[Request, int]]) -> torch.Tensor:
-        """Run every scheduled token through the model; return the logits of each request's last new token."""
+    def forward(self, batch: list[tuple[Request, int]], all_logits: bool = False) -> torch.Tensor:
+        """Run every scheduled token through the model; return the logits of each request's last new token
+        (or, with all_logits, of every new token, in batch order: what speculative decoding's verifier needs, 11.3)."""
         dev = self.device
         ids, pos, q_lens, k_lens, tables = [], [], [], [], []
         for r, n in batch:
@@ -331,6 +332,8 @@ class Model:
             gu = h @ Wl["gate_up"]
             ff = gu.shape[1] // 2
             x = x + (F.silu(gu[:, :ff]) * gu[:, ff:]) @ Wl["down"]
+        if all_logits:
+            return (self.rms(x, self.norm) @ self.embed.T).float()
         last = cu_q[1:].long() - 1                            # each request's last new token
         return (self.rms(x[last], self.norm) @ self.embed.T).float()   # tied embeddings
 

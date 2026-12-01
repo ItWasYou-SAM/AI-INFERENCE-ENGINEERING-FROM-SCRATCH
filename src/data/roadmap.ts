@@ -255,9 +255,9 @@ export const levels: Level[] = [
         tagline: 'How the next token is chosen, and how to choose several at once.',
         sources: [{ id: 'CUDA100', note: 'Days 68, 75, 79, 81' }, { id: 'TTFT', note: 'Week 7' }],
         chapters: [
-          c('11.1', 'sampling-strategies', 'Greedy, top-k, top-p and min-p', { interactive: true, lab: 'cpu' }),
-          c('11.2', 'beam-search', 'Beam search'),
-          c('11.3', 'speculative-decoding', 'Speculative decoding: draft, verify, accept', { interactive: true }),
+          c('11.1', 'sampling-strategies', 'Greedy, top-k, top-p and min-p', { interactive: true, lab: 'gpu-optional' }),
+          c('11.2', 'beam-search', 'Beam search', { lab: 'gpu-optional' }),
+          c('11.3', 'speculative-decoding', 'Speculative decoding: draft, verify, accept', { interactive: true, lab: 'gpu-optional' }),
           c('11.4', 'eagle-medusa', 'EAGLE- and Medusa-style variants'),
           c('11.5', 'speculation-crossover', 'When speculation stops paying off: the QPS crossover', { lab: 'gpu-required' }),
           c('11.6', 'structured-output', 'Structured output: grammars, token masks and XGrammar', { interactive: true, lab: 'cpu' }),

@@ -1,0 +1,177 @@
+---
+summary: "Speculative decoding is only as good as its drafter: it must guess right often and cost almost nothing. A separate small model is neither, as 11.3 measured. The variants that won make the drafter part of the target instead: Medusa adds extra heads to the target's last layer, EAGLE runs a single extra layer on the target's own hidden states, and models trained with multi-token prediction ship their drafter built in. This chapter explains each, the tree verification they use, the model-free drafters that need no training at all, and what vLLM supports today."
+duration: 25 min
+objectives:
+  - State the two properties a drafter needs, and estimate the speedup from its acceptance rate and relative cost
+  - Explain Medusa heads, EAGLE's feature-level drafting (EAGLE-1, -2 and -3), and multi-token prediction (MTP) modules
+  - Explain tree verification and why it raises the tokens accepted per target forward
+  - Choose between model-based and model-free (n-gram, suffix) drafters for a workload
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[11.3](/learn/m11/speculative-decoding) ended with a disappointing measurement: a 135M draft model guessed 52–91% of SmolLM2-360M's tokens and
+still made decoding *slower*, because on that GPU a draft step cost nearly as much as a target step. The fix is not a better small model. It
+is a drafter that costs almost nothing, which in practice means one built into the target.
+
+## What a drafter must do
+
+With draft length $k$, acceptance rate $\alpha$ (the chance each draft token is accepted, treated as independent) and a draft step costing a
+fraction $c$ of a target step, one round produces on average
+
+$$
+E[\text{tokens}] = \frac{1 - \alpha^{k+1}}{1 - \alpha}
+\qquad\text{and costs}\qquad k\,c + 1 \text{ target steps,}
+$$
+
+assuming verifying $k + 1$ tokens costs about one decode step, which 11.3 measured. The speedup at batch 1 is the ratio. For $\alpha = 0.7$ and
+$k = 4$, $E = 2.77$ tokens per round:
+
+| Drafter | $c$ | Speedup |
+|:--|--:|--:|
+| a separate small model costing almost as much as the target (11.3's 135M) | 0.9 | 0.6× |
+| one extra transformer layer plus the target's LM head, on a 32-layer model | ~0.15 | 1.7× |
+| one extra layer on an 80-layer, 70B-class model | ~0.03 | 2.5× |
+| a lookup in the prompt (free, but $\alpha$ depends entirely on the text) | 0 | 2.8× |
+
+Acceptance needs the drafter to **know what the target knows**; cost needs it to be **tiny**. A separate model has neither: it must relearn
+everything, and even a small one runs dozens of layers. The approaches below reuse the target's own computation.
+
+## Medusa: extra heads
+
+**Medusa** (2024) adds $K$ small heads on top of the target's last hidden state. Head $i$ predicts the token $i + 1$ positions ahead, so one
+target forward yields the next token *and* $K$ guesses after it. Each head is small (a single feed-forward layer feeding an output projection), trained in hours on the
+frozen model (Medusa-1) or jointly with it (Medusa-2).
+
+The heads guess each future token **independently** from the same hidden state, without knowing what the earlier heads guessed, so their
+accuracy falls fast with distance. Medusa compensates by taking the top few candidates from each head and verifying many combinations at once
+in a tree (below). Medusa is no longer in vLLM's list of methods; its ideas live on in EAGLE and MTP.
+
+## EAGLE: draft in feature space
+
+**EAGLE** (2024) makes the drafter autoregressive, but over the target's **features** rather than tokens. Its draft model is a **single
+transformer layer**. Its input at each position is the target's last hidden state (the feature the LM head turns into logits) and the
+embedding of the token that was actually sampled there. Its output is a prediction of the *next* hidden state, which the target's own LM head
+turns into a token. Drafting the next guess feeds that predicted feature back in.
+
+Two observations make this work. Hidden states are smoother and more predictable than tokens. And feeding in the sampled token removes the
+ambiguity a feature alone can't resolve: the same feature can lead to "am" or "always", and knowing which one was chosen fixes what comes next.
+
+- **EAGLE-2** (2024) builds the draft **tree** dynamically: it expands the branches the draft is confident about, since the draft's confidence
+  turns out to predict acceptance well.
+- **EAGLE-3** (2025) feeds the drafter features from several of the target's layers (low, middle and top) instead of only the top one, drops the
+  loss that forced it to reproduce the target's features exactly, and trains it on its own multi-step predictions ("training-time test"). Its
+  acceptance keeps improving with more training data, which EAGLE-1's didn't. Published EAGLE-3 heads also often use a reduced draft
+  vocabulary, which cuts the cost of the draft's LM head.
+
+The draft layer's cost relative to the target is about one layer out of dozens, plus the LM head. vLLM's `speculators` project (in the reading
+list) trains EAGLE-3 heads for a given model and packages them in a format vLLM loads directly.
+
+## MTP: the drafter ships with the model
+
+**Multi-token prediction** moves the drafter into pretraining. DeepSeek-V3 (December 2024) trained with extra **MTP modules**: after the main
+model predicts token $t + 1$, a module (one transformer block plus the shared embedding and output head) takes the main model's representation
+and the embedding of token $t + 1$, and predicts token $t + 2$. The extra objective densifies the training signal; at inference, the same module
+is a ready-made, EAGLE-like drafter. DeepSeek reported 85–90% acceptance for the second token, and about 1.8× the tokens per second.
+
+MTP has since become standard for large open models. The list of model types vLLM accepts for the `mtp` method (`config/speculative.py`, December
+2026) has some thirty entries, including DeepSeek, Qwen3-Next and Qwen3.5, GLM-4.5 MoE and GLM-5, MiMo, ERNIE, Kimi K3, LongCat, Nemotron and
+Gemma 4. If a model ships MTP weights, using them is a flag:
+
+```bash
+vllm serve <model> --speculative-config '{"method": "mtp", "num_speculative_tokens": 2}'
+```
+
+## Tree verification
+
+A single chain of $k$ drafts is all-or-nothing after the first mistake. A **tree** hedges: take the top 2–3 candidates at each draft position,
+and verify every path through them in one forward pass. The trick is the attention mask. All tree nodes go into the verify chunk side by side,
+and each node may attend only to the prompt and **its own ancestors** in the tree, not to its siblings. The target then scores every path at
+once, and the longest accepted path wins.
+
+Trees raise the expected tokens per round substantially. They also make the verify chunk larger (dozens of nodes instead of $k + 1$), and a
+larger chunk is no longer free once the GPU is busy: [11.5](/learn/m11/speculation-crossover) measures where that stops paying off.
+
+## Drafters with no model at all
+
+When the output repeats what is already in the context, no learned drafter is needed:
+
+- **N-gram (prompt lookup).** Find the latest earlier occurrence of the last few tokens and propose what followed. 11.3 measured it at 4.4× on a
+  copy-edit task, and 1.2× on chat, where its guesses were rarely right but cost nothing.
+- **Suffix decoding** (NeurIPS 2025, vLLM method `suffix`) extends this with suffix trees over the request's history *and previous outputs*, and
+  matches the longest suffix it can rather than a fixed $n$. It targets agent workloads, where the model rewrites code, repeats tool output and
+  produces similar plans again and again.
+
+<Callout type="insight" title="Which drafter">
+  If the model ships MTP heads, start there. If not, look for a trained EAGLE-3 head (or train one with `speculators`). If the workload copies
+  text (editing, RAG answers that quote, code refactors, agents), measure n-gram or suffix decoding against them on your own traffic. A separate small draft model is the last resort, worthwhile only when it is much cheaper per step than the target.
+</Callout>
+
+vLLM's list also includes newer **block-parallel drafters** (`dflash`, `dspark`) that draft a whole block of tokens in one parallel pass instead
+of one draft step per token. They reduce the $k\,c$ term further, and they are recent enough that the trade-offs are still being measured.
+
+<Callout type="note" title="Exercises">
+  1. Using the table's formula, find the acceptance rate at which a drafter with $c = 0.15$ and $k = 4$ breaks even. What about $c = 0.9$?
+  2. In `labs/m11/spec.py`, replace the 135M draft with an "early exit" draft: the target's first 4 layers followed by its final norm and LM
+     head, with its own KV cache. Measure $\alpha$ and $c$. Why is $\alpha$ so much lower than EAGLE's, although the cost is similar?
+  3. Build the attention mask for a tree with 2 candidates at each of 3 draft positions (14 nodes). How many tokens does the verify chunk hold?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="The reading list's speculative decoding entries: vLLM's speculators project, the SuffixDecoding paper and Spec-Bench." />
+  <SourceCard id="TTFT" note="Week 7: speculative decoding in practice, with draft models and EAGLE heads in vLLM." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why did a 135M draft model make decoding a 360M model slower in 11.3, despite accepting most of its guesses?',
+      options: [
+        'Its guesses were wrong',
+        'A draft step cost almost as much as a target step, so k draft steps plus one verification cost more than the tokens saved',
+        'Verification was inaccurate',
+        'The KV cache was too small',
+      ],
+      answer: 1,
+      explain: 'Speedup = E[tokens] / (k·c + 1). With c ≈ 0.9 it is below 1 for any reasonable acceptance rate.',
+    },
+    {
+      q: 'What does an EAGLE draft layer take as input?',
+      options: [
+        'Only the prompt tokens',
+        'The target\'s top-layer hidden state and the embedding of the token actually sampled at that position',
+        'A separate model\'s logits',
+        'Random noise',
+      ],
+      answer: 1,
+      explain: 'It predicts the next hidden state, which the target\'s own LM head turns into a token. EAGLE-3 also takes lower layers\' features.',
+    },
+    {
+      q: 'Why do Medusa heads lose accuracy quickly for tokens further ahead?',
+      options: [
+        'They are too small',
+        'Each head predicts its position independently from the same hidden state, without knowing what earlier heads guessed',
+        'They use a different tokenizer',
+        'They are trained on less data',
+      ],
+      answer: 1,
+      explain: 'EAGLE and MTP fix this by drafting autoregressively, each guess conditioned on the previous one.',
+    },
+    {
+      q: 'In tree verification, which tokens may a tree node attend to?',
+      options: [
+        'All nodes in the tree',
+        'The context and its own ancestors in the tree, but not its siblings or their descendants',
+        'Only the context',
+        'Only its parent',
+      ],
+      answer: 1,
+      explain: 'Each path then sees exactly the history it would have in plain decoding, so every path is scored correctly in one forward.',
+    },
+  ]}
+/>
