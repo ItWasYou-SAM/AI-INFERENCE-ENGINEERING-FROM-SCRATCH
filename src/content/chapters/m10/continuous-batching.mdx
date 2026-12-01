@@ -1,0 +1,195 @@
+---
+summary: "A decode step reads every weight once whether it serves one request or sixty-four, so serving engines batch. But requests arrive at different times and stop at different lengths. Static batching waits for the slowest request in each batch; continuous batching decides who runs again at every step. On a real model, the same 256 requests finish 1.75× faster, and under live traffic the median wait for a first token drops from 8 seconds to 30 milliseconds."
+duration: 25 min
+objectives:
+  - Explain why batching decode steps raises throughput, and what limits it
+  - Describe static (request-level) batching and the two ways it wastes a batch
+  - Describe continuous (iteration-level) batching and what an engine needs to support it
+  - Read throughput and latency measurements of both on a real model
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import BatchingTimeline from '../../../components/viz/BatchingTimeline.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Module 3 showed that a decode step is memory-bound: to produce one token, the GPU reads every weight of the model from HBM and does
+two FLOPs with each ([3.4](/learn/m03/prefill-vs-decode)). Serve 32 requests in the same step and the weights are read once for all 32.
+The step barely gets slower, and you get 32 tokens instead of one. That is why every serving engine batches.
+
+Batching is easy when requests are identical. Real requests aren't: they arrive one at a time, their prompts differ, and nobody knows how
+long an answer will be until the model emits its end-of-sequence token. This chapter is about what to do with that.
+
+## Measured: what a step costs as the batch grows
+
+The labs in this module run a real model, SmolLM2-135M, through the mini engine you will build in [10.8](/learn/m10/mini-engine). Part 1
+of the lab times one decode step with every request holding 512 tokens of context:
+
+```text title="output (labs/m10/10.1/batching.py, part 1, RTX 3050 Laptop)"
+Part 1: one decode step, every request at 512 tokens of context
+  batch      step   tokens/s
+      1   10.29ms         97
+      2   10.74ms        186
+      4   11.05ms        362
+      8   11.85ms        675
+     16   16.18ms        989
+     32   26.57ms      1,205
+     64   44.80ms      1,429
+    128   76.00ms      1,684
+```
+
+Going from 1 request to 8 costs 15% more time per step and gives 7× the tokens per second. Past that the step grows faster, for two
+reasons that apply to this setup more than to a big model. Each request's attention reads its own 512 tokens of keys and values, so
+attention grows with the batch while the weights don't (at batch 64 that is 0.75 GB of KV per step against 0.27 GB of weights). And
+the 10 ms at batch 1 is mostly the CPU launching about 1,400 small kernels and copies; the weights alone would take 1.6 ms to read. For a 7B model,
+whose 14 GB of weights dominate every step, the curve stays flat much longer.
+
+So batch as many requests as you can. The question is how to keep the batch full.
+
+## Static batching
+
+The simplest approach collects a batch, runs it to completion, then collects the next. This is what `model.generate()` on a padded batch
+does, and it is called **static** or **request-level** batching. It wastes the batch in two ways:
+
+- **Finished requests leave holes.** A batch runs until its *longest* request is done. A request that stops after 20 tokens holds its slot
+  empty for the rest of the batch. With a padded tensor, the GPU even keeps computing that row and throws the result away.
+- **New requests wait for the whole batch.** A request arriving one step after a batch starts waits for every request in it to finish,
+  however long the slowest one takes.
+
+Output lengths in real traffic vary by 10× or more, so both effects are large.
+
+## Continuous batching
+
+The fix, published by the Orca paper (OSDI 2022) as **iteration-level scheduling**, is to make the batching decision every step instead of
+every batch. After each step, finished requests leave and waiting requests join. A slot never stays empty while someone is waiting, and
+a new request waits at most one step to start. Everyone now calls this **continuous batching**.
+
+<Figure label="fig. 10.1" caption="The same 12 requests in 4 slots, batched statically and continuously, one step per column. Drag the time slider, change the lengths, and change the number of slots. Watch the dashed (empty) slot time in the static chart.">
+  <BatchingTimeline client:visible />
+</Figure>
+
+It needs three things from the engine, each the subject of its own chapter:
+
+1. **A step that takes requests at different points.** A new request needs its prompt prefilled, while the others need one token each. Orca's
+   second idea, **selective batching**, handles this: flatten every request's new tokens into one long batch for the layers that treat
+   tokens independently (the QKV and output projections, the MLP), and run attention per request, since each request attends only to its own
+   history. That is exactly the variable-length (`cu_seqlens`) attention of [9.4](/learn/m09/varlen-cu-seqlens). How to mix prefill and decode
+   tokens in one step without hurting either is [10.3](/learn/m10/chunked-prefill).
+2. **KV memory that grows per request.** Requests join and leave every step and their caches grow by a token at a time, so the cache can't
+   be one fixed tensor per batch. Paging ([9.3](/learn/m09/paged-attention)) solves this.
+3. **A scheduler** that decides, every step, who runs, who waits, and who gets evicted when memory runs out: [10.2](/learn/m10/scheduler).
+
+## Measured: the same requests, both ways
+
+Part 2 sends 256 requests at once: real text prompts with a median of 300 tokens, and output lengths drawn from a lognormal with a median
+of 115 tokens, a p99 of 800 and a maximum of 800. Both policies hold at most 32 requests at a time.
+
+```text title="output (part 2)"
+Part 2: 256 requests, all waiting at t = 0. Prompts median 300 tokens; outputs median 115, p99 800, max 800 (42,243 output tokens)
+  policy                   time  output tok/s  avg batch   p50 e2e   p99 e2e
+  static, 32 at a time    71.8s           588        7.8     31.9s     69.7s
+  continuous, up to 32    41.1s         1,028       22.3     17.7s     39.0s
+```
+
+The static batches averaged **7.8** running requests out of 32: most of each batch's time is spent waiting for its one or two longest
+requests. Continuous batching kept 22.3 busy (less than 32 only at the end, as the queue drains) and finished the same work in 57% of the
+time, **1.75×** the throughput. Every request also finished sooner, because none waited for a batch to drain.
+
+Here the static engine is being generous to itself: when a request finishes, it drops out of the batch instead of computing padding.
+A padded `generate()` would spend those steps on wasted rows as well.
+
+Part 3 is closer to a live server: the same requests arrive at random (a Poisson process), 6 per second on average, which is about what
+the continuous engine can sustain.
+
+```text title="output (part 3)"
+Part 3: the same requests arriving at random, 6 per second on average
+  policy                  p50 TTFT  p99 TTFT   p50 e2e   p99 e2e  avg batch
+  static                     8.01s    26.41s     11.4s     31.7s        6.9
+  continuous                 0.03s     0.07s      1.8s     12.5s       11.4
+```
+
+Time to first token (**TTFT**) is where static batching hurts most. A request that arrives while a batch is running waits for that whole
+batch, typically several seconds and up to 26 here. With continuous batching it joins at the next step, and the median TTFT is 30 ms: one
+prefill. The engine is the same and so is the GPU; only the moment of the batching decision changed.
+
+<Callout type="insight" title="Throughput and latency both improve">
+  Many optimizations trade one for the other. This one doesn't, because static batching wastes capacity while requests wait. Continuous
+  batching reclaims that capacity, and uses it to serve the people waiting.
+</Callout>
+
+## Lab: static vs continuous batching 🟢
+
+```bash
+python labs/m10/10.1/batching.py      # about 5 minutes on an RTX 3050; runs on a CPU too, slowly
+```
+
+The lab needs SmolLM2-135M; `labs/m09/README.md` shows how to download it, and `labs/m10/README.md` lists every Module 10 lab.
+
+<Callout type="note" title="Exercises">
+  1. Make every output the same length (set the lognormal's sigma to 0). How close do static and continuous batching get? Compare with the
+     "all similar" setting in the figure.
+  2. Raise the slot count to 64 for both policies. Which policy gains more throughput, and why?
+  3. In part 3, raise the arrival rate to 10 per second. Which latency grows without bound, and for which policy? ([10.9](/learn/m10/requests-take-hours)
+     explains what happens next.)
+  4. Make the static engine honest: keep finished requests in the batch and decode a padding token for them until the batch is done.
+     How much throughput does it lose?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 2: serving with vLLM, where continuous batching is the default you never switch on." />
+  <SourceCard id="MOHITH" note="Serving-level optimizations: iteration-level scheduling and why it beats request-level batching." />
+  <SourceCard id="FREGLY" note="Dynamic scheduling chapter: static, dynamic and continuous batching compared." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does a decode step barely slow down when you add requests to the batch?',
+      options: [
+        'The GPU has spare cores',
+        'Every request in the step shares one read of the model weights, which is most of the step\'s cost',
+        'Attention is free',
+        'The KV cache is shared between requests',
+      ],
+      answer: 1,
+      explain: 'Decode is memory-bound on the weights. A batch of 8 cost 15% more than a batch of 1 in the lab and produced 7× the tokens.',
+    },
+    {
+      q: 'In the lab, static batches of 32 averaged only 7.8 running requests. Why?',
+      options: [
+        'The GPU ran out of memory',
+        'Each batch runs until its longest request finishes; the others finish early and leave their slots empty',
+        'Prefill took most of the time',
+        'The scheduler was slow',
+      ],
+      answer: 1,
+      explain: 'Output lengths had a median of 115 tokens and a maximum of 800, so most slots were empty for most of each batch.',
+    },
+    {
+      q: 'Continuous batching cut the median time to first token from 8 s to 30 ms. Where did the 8 s go before?',
+      options: [
+        'Prefilling the prompt',
+        'Waiting for the running batch to finish before the request could start',
+        'Network latency',
+        'Tokenization',
+      ],
+      answer: 1,
+      explain: 'A request arriving during a static batch waits for that batch\'s slowest request. With continuous batching it joins the next step.',
+    },
+    {
+      q: 'What does "selective batching" (Orca) batch, and what does it not?',
+      options: [
+        'It batches attention but not the MLP',
+        'It flattens all requests\' new tokens for the projections and MLP, and runs attention per request over that request\'s own history',
+        'It batches only requests with equal prompt lengths',
+        'It batches prefills and runs decodes alone',
+      ],
+      answer: 1,
+      explain: 'Linear layers don\'t care which request a token belongs to; attention does. Variable-length attention (9.4) handles the per-request part.',
+    },
+  ]}
+/>

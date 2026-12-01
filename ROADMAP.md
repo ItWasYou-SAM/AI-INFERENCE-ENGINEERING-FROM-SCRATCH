@@ -172,14 +172,14 @@ _Schedulers, batching and prefix caching inside vLLM and SGLang._
 
 **Sources:** `TTFT` (Weeks 2 and 4), `MOHITH` (Serving-level optimizations), `FREGLY` (Dynamic scheduling chapter)
 
-- **10.1** Static vs continuous batching ✨
-- **10.2** The scheduler: admission, preemption and swapping ✨
-- **10.3** Chunked prefill (Sarathi-Serve) ✨
-- **10.4** Prefix caching and RadixAttention ✨
+- **10.1** Static vs continuous batching 🟡 ✨
+- **10.2** The scheduler: admission, preemption and swapping 🟡 ✨
+- **10.3** Chunked prefill (Sarathi-Serve) 🟡 ✨
+- **10.4** Prefix caching and RadixAttention 🟡 ✨
 - **10.5** A walkthrough of the vLLM V1 architecture
 - **10.6** SGLang vs vLLM
 - **10.7** Lab: deploy a 7–8B model behind an OpenAI-compatible API 🔴
-- **10.8** Lab: build a mini engine (paged KV + continuous batching) 🟢
+- **10.8** Lab: build a mini engine (paged KV + continuous batching) 🟡
 - **10.9** Case study: why requests take hours under load 🟢
 
 ### M11 · Decoding and sampling

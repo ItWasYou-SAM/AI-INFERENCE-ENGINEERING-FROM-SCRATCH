@@ -1,0 +1,193 @@
+---
+summary: "Every step, a serving engine's scheduler decides which requests run, how many tokens each computes, and which request loses its memory when the KV cache runs out. This chapter takes the three limits it works under, the admission rule, and the two ways to evict a request: recompute or swap. On a real model, swapping costs a tenth as much per token as recomputing, yet when memory is short, most of the time lost goes to running fewer requests at once, not to redoing work."
+duration: 30 min
+objectives:
+  - Name the three limits a scheduler works under each step, and the vLLM settings for each
+  - Explain FCFS admission and head-of-line blocking
+  - Explain when preemption happens, which request is preempted, and the recompute and swap modes
+  - Read measured preemption costs and say what actually slows an engine down when KV memory is short
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import SchedulerQueue from '../../../components/viz/SchedulerQueue.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Continuous batching ([10.1](/learn/m10/continuous-batching)) decides who runs at every step. The part of the engine that decides is the
+**scheduler**. It keeps two lists, **waiting** and **running**, and each step it hands the model a plan: these requests, this many tokens each.
+
+## Three limits
+
+Every step must fit under three limits. In vLLM each one is a setting:
+
+| Limit | vLLM setting | Why it exists |
+|:--|:--|:--|
+| Tokens computed in one step | `max_num_batched_tokens` (2,048–16,384 by GPU, [10.5](/learn/m10/vllm-v1-architecture)) | a step's time grows with its tokens; a cap keeps steps short for everyone decoding ([10.3](/learn/m10/chunked-prefill)) |
+| Requests in one step | `max_num_seqs` (256 or 1,024) | per-request buffers, CUDA graph sizes and sampling are sized for it |
+| KV blocks | the pool size, from `gpu_memory_utilization` | every token of every running request must have a slot ([9.3](/learn/m09/paged-attention)) |
+
+The first two are fixed caps you choose. The third is the one that moves: a running request takes a new 16-token block every 16 tokens it
+generates, and nobody knows in advance how many it will need.
+
+## Admission: first come, first served
+
+Each step, after the running requests have been given their tokens, the scheduler looks at the waiting queue **from the front** and admits
+requests while all three limits allow. vLLM checks that the new request's whole prompt fits in free blocks before admitting it
+(`scheduler_reserve_full_isl`, on by default), so a chunked prompt can't be admitted and then stranded halfway.
+
+The rule stops at the first request that doesn't fit. If the head of the queue is a 16,000-token document and 400 blocks are free, nothing
+behind it is admitted either, even short requests that would fit. This is **head-of-line blocking**. It is deliberate: skipping ahead would
+let a steady stream of short requests starve long ones forever. [10.9](/learn/m10/requests-take-hours) shows what it costs under overload,
+and what letting requests skip ahead does instead.
+
+`--scheduling-policy priority` replaces arrival order with a per-request priority from the API call; ties go to the earlier request.
+
+## Preemption
+
+Admission checks only what a request needs *now*. As the running requests decode, they keep needing blocks. When one needs a block and
+the free list is empty, the scheduler must take memory from someone: it **preempts** a running request.
+
+**Which one?** vLLM preempts the **most recently admitted** request (`self.running.pop()`). It has done the least work, so the least is lost,
+and older requests keep their place, which keeps the queue fair. SGLang's default picks the request with the fewest generated tokens
+instead, and the longest prompt among those ([10.6](/learn/m10/sglang-vs-vllm)). Either way, the victim goes back to the **front** of the
+waiting queue, ahead of requests that arrived after it.
+
+**What happens to its KV?** There are two options:
+
+- **Recompute.** Free its blocks and forget its KV. When it is readmitted, prefill its prompt *and everything it has generated so far*,
+  as if it were one long prompt, then continue decoding. Its output so far is kept; only the cache is rebuilt.
+- **Swap.** Copy its blocks to CPU memory over PCIe and free them on the GPU. When it is readmitted, copy them back.
+
+vLLM's original engine could do both. V1 only recomputes, which keeps the scheduler and the block manager simple; moving KV to CPU memory
+is now the job of KV offloading connectors ([9.8](/learn/m09/kv-offloading-tiers)). Prefix caching softens recompute: a preempted
+request's freed blocks keep their hashes, and if nobody has overwritten them by the time it is readmitted, its prefill finds them in
+the cache.
+
+<Figure label="fig. 10.2" caption="A toy scheduler with a 20-block pool (4 tokens per block) and at most 4 running requests. Step through it, add requests, and switch between recompute and swap. Watch admission stop at a request that doesn't fit, and preemption send the newest request back to the front of the queue.">
+  <SchedulerQueue client:visible />
+</Figure>
+
+## Measured: what a preemption costs
+
+Part 1 of the lab prices the two modes per token of context, on this GPU, for SmolLM2: recompute is the time to prefill that many tokens;
+swap is the time to copy their KV (all 30 layers, keys and values) to pinned CPU memory and back.
+
+```text title="output (labs/m10/10.2/preemption.py, part 1, RTX 3050 Laptop)"
+Part 1: evicting one request's KV, per token of context
+   tokens  recompute (prefill)  swap out + in (PCIe)
+      512             36.53 µs               3.53 µs   (22.5 KiB/token, 13.0 GB/s)
+    2,048             35.91 µs               3.50 µs   (22.5 KiB/token, 13.2 GB/s)
+    8,000             47.60 µs               3.51 µs   (22.5 KiB/token, 13.1 GB/s)
+```
+
+Swapping is **10× cheaper** here. The ratio comes down to two numbers per token: the FLOPs to recompute it ($2 \times$ parameters) and
+the bytes to move it (its KV). For an 8B model with GQA on an H100, the same arithmetic gives about $16\text{ GFLOP} / 500\text{ TFLOP/s}
+\approx 32$ µs to recompute and $2 \times 128\text{ KiB} / 40\text{ GB/s} \approx 6.5$ µs to swap. Swap still wins per token, by about 5×.
+So why did V1 drop it?
+
+Part 2 answers that. The same 96 requests (median prompt 300 tokens, median output 400) run through KV pools of shrinking size, with up to
+64 running at once. "Tokens redone" counts prefill work beyond each prompt's first computation.
+
+```text title="output (part 2)"
+Part 2: 96 requests at once, up to 64 running; 75,069 tokens of KV if all were resident
+        KV pool  prefix cache    time  avg running  preemptions  tokens redone
+   65,536 tok           off   41.1s         29.8            0              0
+   16,384 tok           off   46.5s         20.6          102         34,800
+   16,384 tok            on   45.8s         20.6          102         24,688
+    8,192 tok           off   56.5s         12.0          103         37,418
+    8,192 tok            on   56.4s         12.0          103         24,794
+```
+
+- **Preemption is common under pressure.** With less than a quarter of the memory the workload wants, there were 102 preemptions for 96 requests.
+- **The redone work is cheap.** 34,800 tokens at 36 µs is about 1.3 s of a 46.5 s run. Making preemption free, which is the most swapping
+  could do, would save at most that.
+- **What costs time is the narrower batch.** The 16,384-token pool averaged 20.6 running requests instead of 29.8, and the 8,192-token pool
+  12.0. Each step still reads all the weights, but serves fewer requests ([10.1](/learn/m10/continuous-batching)). That is where the extra
+  5 and 15 seconds went.
+- **Prefix caching cut the redone work by 29–34%.** Some freed blocks survived until their owner came back. It saved little time,
+  because the redone work was never the main cost.
+
+The same conclusion came out of the scheduler simulator in [10.9](/learn/m10/requests-take-hours): offloading preempted KV removed all
+recompute and barely changed latency. Preemption is a symptom; the disease is too little KV memory for the traffic.
+
+<Callout type="insight" title="The cure for preemption is memory, not a better eviction">
+  If `vllm:num_preemptions_total` is climbing, a faster preemption mode won't help much. Give the pool more memory: raise
+  `gpu_memory_utilization`, quantize the KV cache ([9.6](/learn/m09/kv-cache-quantization)), use a model with fewer KV heads
+  ([9.2](/learn/m09/mqa-gqa-mla)), lower `max_num_seqs` so fewer requests compete for blocks, or add GPUs.
+</Callout>
+
+## Lab: preemption on a real model 🟢
+
+```bash
+python labs/m10/10.2/preemption.py      # about 6 minutes on an RTX 3050
+```
+
+<Callout type="note" title="Exercises">
+  1. In the mini engine (`labs/m10/10.8/mini_engine.py`), change the victim from the newest running request to the one with the fewest
+     generated tokens (SGLang's rule). Rerun part 2. Do preemptions or redone tokens change?
+  2. Implement swap: in `Scheduler.preempt`, copy the victim's blocks to a CPU tensor instead of dropping them, and copy them back on
+     readmission. Check that the outputs still match `reference_greedy`, then compare the run times with recompute.
+  3. Add a watermark: admit only if, after admission, at least 10% of blocks stay free. What happens to preemptions, and to the average
+     batch size, on the 16,384-token pool?
+  4. Lower `max_num_seqs` from 64 to 24 on the 8,192-token pool. Fewer requests run at once, but are there fewer preemptions? Is the run
+     faster or slower?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="Serving-level optimizations: admission, preemption and the recompute-versus-swap trade-off." />
+  <SourceCard id="FREGLY" note="Dynamic scheduling chapter: the scheduler's limits and what to tune." />
+  <SourceCard id="AIR" note="Section 2: the dotieuthien post, which walks through vLLM's preemption code." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'The head of the waiting queue needs 1,000 blocks; 400 are free; the next request needs 20. What does an FCFS scheduler do?',
+      options: [
+        'Admits the 20-block request',
+        'Admits nothing: admission stops at the first request that doesn\'t fit',
+        'Preempts running requests to make room for the head',
+        'Rejects the head request',
+      ],
+      answer: 1,
+      explain: 'Head-of-line blocking. It keeps long requests from starving, at the cost of short requests waiting behind them.',
+    },
+    {
+      q: 'Which request does vLLM preempt when a running request needs a block and none is free, and where does it go?',
+      options: [
+        'The oldest; to the back of the queue',
+        'The most recently admitted; to the front of the waiting queue',
+        'The longest; it is aborted',
+        'A random one; to the back of the queue',
+      ],
+      answer: 1,
+      explain: 'self.running.pop() and waiting.prepend_request: it loses the least work and keeps its place ahead of later arrivals.',
+    },
+    {
+      q: 'A preempted request is recomputed. Which tokens must be prefilled again when it is readmitted?',
+      options: [
+        'Only its prompt',
+        'Its prompt and every token it has generated so far, minus whatever the prefix cache still holds',
+        'Only the generated tokens',
+        'None; its KV is kept on the GPU',
+      ],
+      answer: 1,
+      explain: 'Its output is kept, but the KV of all of it is gone. Freed blocks keep their hashes, so some may be found in the prefix cache.',
+    },
+    {
+      q: 'In the lab, shrinking the KV pool from 65,536 to 8,192 tokens slowed the run from 41 s to 56 s. What caused most of the slowdown?',
+      options: [
+        'Recomputing preempted requests',
+        'Fewer requests running at once, so each step\'s weight read served fewer tokens',
+        'Copying KV over PCIe',
+        'The prefix cache',
+      ],
+      answer: 1,
+      explain: 'Redone work was about 1.3 s. The average running batch fell from 29.8 to 12.0.',
+    },
+  ]}
+/>

@@ -1,0 +1,201 @@
+---
+summary: "SGLang and vLLM solve the same problem with the same ingredients (paged KV, continuous batching, chunked prefill, prefix caching, CUDA graphs) and still make different choices in almost every layer. This chapter compares them part by part from their current source code: how a step is composed, how KV memory is cut up, how the prefix cache is organized, how cautiously requests are admitted, and how CPU work is hidden. It ends with how to choose between them, which is by measuring your own workload."
+duration: 25 min
+objectives:
+  - Compare SGLang's and vLLM's process layouts, step composition and KV granularity
+  - Explain SGLang's admission reserve (new_token_ratio) and retraction versus vLLM's optimistic admission and preemption
+  - Explain cache-aware scheduling (longest prefix match) and when it helps
+  - Plan a fair comparison of the two engines on your own workload
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+SGLang started in 2023 at LMSYS as a frontend language for programs that call an LLM many times, with a runtime whose main idea was
+**RadixAttention**: keep the KV of every prefix in a radix tree, so a program's repeated context is computed once. The runtime became a
+serving engine in its own right, and the two projects have borrowed from each other ever since. vLLM now caches prefixes by default;
+SGLang pages its memory and chunks its prefills.
+
+Both move fast, so this chapter compares them from their source on 30 November and 1 December 2026 (SGLang paths below are relative to
+`python/sglang/srt/`). Treat the specific defaults as a snapshot. The design choices behind them change more slowly.
+
+## Side by side
+
+| | vLLM V1 | SGLang |
+|:--|:--|:--|
+| Processes | API server (tokenizes and detokenizes) · engine core · one worker per GPU | HTTP server with `TokenizerManager` · one `Scheduler` process per GPU, with the model worker inside it · `DetokenizerManager` |
+| A step holds | decodes and prefill chunks, mixed, every step | either a prefill ("extend") batch or a decode batch; mixing is opt-in (`--enable-mixed-chunk`) |
+| KV granularity | blocks of 16 tokens | token-level pool (page size 1 on the common backends; some kernels need 64 or 128) |
+| Prefix cache | chained block hashes, on by default | radix tree, on by default; LRU eviction by default, with other policies available |
+| Admission | blocks for the tokens computed now; the whole prompt must fit (`scheduler_reserve_full_isl`) | also reserves room for expected future output (`new_token_ratio`) |
+| Out of KV mid-decode | preempt the newest request; recompute | retract by length: fewest generated tokens, then longest prompt, first |
+| Queue order | FCFS (or priority); cache-aware window opt-in | FCFS by default; `lpm`, `dfs-weight` and others available |
+| Hiding CPU work | async scheduling with placeholder tokens | overlap scheduler: process step $t-1$'s results while step $t$ runs |
+
+The rest of the chapter takes the rows that matter most for performance, one at a time.
+
+## One process per GPU, and a separate detokenizer
+
+SGLang's split is a little different from vLLM's ([10.5](/learn/m10/vllm-v1-architecture)). The `TokenizerManager` runs in the HTTP server
+and sends tokenized requests to the `Scheduler` over ZeroMQ. With tensor parallelism there is one scheduler process per GPU, each holding its
+shard of the model in the same process (`managers/tp_worker.py`), and all of them make the same scheduling decision. Generated token ids go to
+a third process, the `DetokenizerManager`, which turns them into text and sends it back to the tokenizer manager for streaming. vLLM
+detokenizes in the API server process instead. Both keep text, HTTP and per-token string handling out of the process that drives the GPU,
+which is the point.
+
+## Prefill batches and decode batches
+
+`Scheduler.get_next_batch_to_run` (`managers/scheduler.py`) first tries to build a **prefill batch** from the waiting queue and any
+prompt that is part-way through its chunks. If it can, that batch runs; only if it can't do the running requests take a **decode step**.
+Prefills go first, and a step holds one kind of work. A long prompt is split by `--chunked-prefill-size`, which SGLang sets from GPU
+memory: 2,048 tokens below 20 GB, 4,096 below 60 GB, 8,192 below 160 GB (A100, H100, H200) and 16,384 above that (B200, MI300).
+
+vLLM puts everything in one step, as [10.3](/learn/m10/chunked-prefill) describes. The difference shows up in inter-token latency. With
+prefills first, a burst of new prompts or one long prompt's chunks run ahead of the decodes, and the decoding users wait for them.
+`--enable-mixed-chunk` lets decode tokens ride along in the prefill steps as vLLM's do, and `--prefill-decode-interval N` forces N decode
+rounds after each prefill batch. The default favors time to first token; the options trade some of it back for steadier streams.
+
+## Admission: optimistic or with a reserve
+
+When vLLM admits a request, it allocates blocks for the tokens it will compute now and checks that the whole prompt would fit. It does not
+reserve room for the output. If the pool fills while requests decode, it preempts ([10.2](/learn/m10/scheduler)).
+
+SGLang plans for the output. Its `PrefillAdder` (`managers/schedule_policy.py`) counts, for every running request, the tokens it may still
+generate, times a factor:
+
+$$
+\text{reserved} \;=\; \sum_{\text{running}} \big(\texttt{max\_new\_tokens} - \text{generated}\big) \times \texttt{new\_token\_ratio}
+$$
+
+and admits a new request only if its prompt fits beside that reserve. Requests rarely use their whole `max_new_tokens`, so the ratio
+starts at 0.7 and decays each step towards 0.1 (0.7 × 0.14) over 600 steps (`SGLANG_INIT_NEW_TOKEN_RATIO`,
+`SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR` and `SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS` in `environ.py`). When memory does run out mid-decode, it
+**retracts** requests (`ScheduleBatch.retract_decode` in `managers/schedule_batch.py`) and raises the ratio again, so the next admissions are
+more cautious. Requests run with `ignore_eos` use a ratio of 1, since they will certainly use every token.
+
+The retraction order differs too. vLLM evicts the most recently admitted request. SGLang's default `length` policy evicts the request with
+the **fewest generated tokens** first, breaking ties by **longest prompt**: the request that has the least decode progress to lose, and whose
+memory is largest. A retracted request releases its KV and starts again; the part of its prompt the radix tree still holds is matched
+again on readmission.
+
+This is the same trade-off the watermark in [10.9](/learn/m10/requests-take-hours) explored: memory held back for the future is memory no
+request uses now. SGLang adapts the reserve to what it observes, which avoids the fixed watermark's worst case.
+
+## The prefix cache and the order of the queue
+
+SGLang's `RadixCache` (`mem_cache/radix_cache.py`) stores KV on the edges of a tree whose edges are token sequences. `match_prefix` walks
+the tree for the longest match; nodes in use carry a `lock_ref` so they can't be evicted; and eviction trims least recently used leaves.
+vLLM's chained block hashes find the same matches, up to the last partial block. [10.4](/learn/m10/prefix-caching-radix) measured the
+difference in hit rate: under two percentage points on chat, few-shot and agent workloads.
+
+What a tree gives you cheaply is the ability to ask, for every waiting request, *how much of it is cached right now*, and to reorder the
+queue by the answer. That is SGLang's **cache-aware scheduling**. With `--schedule-policy lpm` (longest prefix match), the scheduler
+serves first the waiting requests with the longest cached prefixes, so requests that share a prefix run while it is still in memory.
+[10.4](/learn/m10/prefix-caching-radix)'s lab measured it: 40 apps' system prompts competing for a cache that holds 15 of them, with
+the reuse going from **38% under FCFS to 70% under LPM**.
+
+Three caveats explain why `fcfs` is SGLang's default today, not `lpm`:
+
+- **It costs a tree walk per waiting request per step.** SGLang falls back to FCFS when more than 128 requests are waiting
+  (`WAITING_QUEUE_PREFIX_MATCH_MAX`), and newer versions can instead bound the reordering to a window of 64.
+- **It can starve requests.** A request whose prefix is never cached can be overtaken indefinitely. The `hrrn` policy adds aging for this.
+- **It only helps when the cache is full.** If everything fits, every order gets the same hits.
+
+vLLM added an opt-in version of the same idea: `cache_aware_admission_window` lets cached requests within the first N of the queue go
+first, and only once the KV cache is at least half full.
+
+## Hiding the CPU
+
+SGLang's **overlap scheduler** (`event_loop_overlap`, on unless `--disable-overlap-schedule`) launches step $t$ on the GPU, then processes
+step $t-1$'s results (appending tokens, checking stop conditions, freeing memory) while it runs, then schedules step $t+1$. vLLM's async
+scheduling does the same with placeholder token ids. Both exist for the reason [10.5](/learn/m10/vllm-v1-architecture) gave: on a fast GPU, a
+decode step of a mid-size model is shorter than the Python that surrounds it.
+
+## Choosing between them
+
+Published benchmarks comparing the two are mostly run by one of the two projects, on the workload that project optimizes for, at one
+version. A few months later both have changed. Use them as hints, and measure your own workload:
+
+1. **Same model, same weights, same precision.** Watch for one engine quietly using FP8 KV or a different attention backend.
+2. **Same limits.** Context length, `max_num_seqs` / `--max-running-requests`, and memory fraction.
+3. **Your traffic.** Your prompt and output length distribution, your arrival pattern, and above all your amount of prefix sharing. An agent
+   workload with long shared transcripts and a single-turn API with unique prompts can rank the two engines in opposite orders.
+4. **The metrics you sell.** Throughput at a TTFT and inter-token latency target (goodput, [13.1](/learn/m13/serving-metrics)), not peak
+   tokens per second. [Module 13](/learn/m13/load-testing) covers the tools.
+
+Both expose an OpenAI-compatible API, so the same load generator and client work against either ([10.7](/learn/m10/deploy-openai-compatible)).
+
+<Callout type="insight" title="Same ingredients, different defaults">
+  The two engines differ less in what they can do than in what they do by default. Most rows of the table above can be flipped with a
+  flag. Before concluding that one engine is faster, check whether the other one was simply run with a default that doesn't suit your
+  workload.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. In `labs/m10/10.4/radix.py`, give the LPM order an aging rule: a request's priority is its cached prefix plus 20 tokens for every
+     window it has waited. How much of the hit rate do you keep, and what is the longest any request waits?
+  2. Add SGLang-style admission to the mini engine of [10.8](/learn/m10/mini-engine): admit only if the free blocks cover the prompt plus
+     `ratio × (max_tokens − generated)` for every running request, with the ratio decaying from 0.7. Rerun the preemption lab of
+     [10.2](/learn/m10/scheduler). Do preemptions disappear, and what happens to the average batch size?
+  3. Change the mini engine to run prefill steps first and decode steps only when there is no prefill, as SGLang does without mixed
+     chunks, and rerun `labs/m10/10.3/chunked_prefill.py`. Compare the decoders' longest gap with the mixed engine.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="AIR" note="Section 2: mini-sglang and the SGLang cookbook, both in the reading list." />
+  <SourceCard id="MOHITH" note="Serving-level optimizations: RadixAttention and prefix-aware scheduling." />
+  <SourceCard id="TTFT" note="Week 4: running and comparing serving engines on one workload." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Without --enable-mixed-chunk, how does SGLang compose a step?',
+      options: [
+        'Decodes and prefill chunks in every step',
+        'Either a prefill batch or a decode batch; a prefill batch goes first whenever one can be built',
+        'Only decodes; prefills run on another GPU',
+        'One request per step',
+      ],
+      answer: 1,
+      explain: 'get_next_batch_to_run builds a prefill batch if it can and otherwise runs a decode step. vLLM mixes both in one step.',
+    },
+    {
+      q: 'What is new_token_ratio for?',
+      options: [
+        'Sampling temperature',
+        'Reserving KV for running requests\' expected future output when deciding whether to admit a new one',
+        'Choosing the chunk size',
+        'Speculative decoding',
+      ],
+      answer: 1,
+      explain: 'Admission counts (max_new_tokens − generated) × ratio per running request. The ratio decays from 0.7 and is raised again after a retraction.',
+    },
+    {
+      q: 'Longest-prefix-match ordering raised cache reuse from 38% to 70% in the 10.4 lab. Why is FCFS still SGLang\'s default?',
+      options: [
+        'LPM is incorrect',
+        'LPM costs a prefix match per waiting request per step, can starve requests, and helps only when the cache cannot hold everything',
+        'LPM needs more GPU memory',
+        'FCFS gives more cache hits',
+      ],
+      answer: 1,
+      explain: 'SGLang even switches LPM off when more than 128 requests wait. The gain depends on the workload; the costs don\'t.',
+    },
+    {
+      q: 'Out of KV mid-decode, which request does SGLang\'s default policy retract first?',
+      options: [
+        'The most recently admitted one',
+        'The one with the fewest generated tokens, and among those the longest prompt',
+        'The oldest one',
+        'A random one',
+      ],
+      answer: 1,
+      explain: 'It loses the least decode progress and frees the most memory. vLLM preempts the most recently admitted request.',
+    },
+  ]}
+/>
