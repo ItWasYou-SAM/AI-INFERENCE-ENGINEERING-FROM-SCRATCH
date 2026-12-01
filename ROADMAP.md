@@ -188,9 +188,9 @@ _How the next token is chosen, and how to choose several at once._
 
 **Sources:** `CUDA100` (Days 68, 75, 79, 81), `TTFT` (Week 7)
 
-- **11.1** Greedy, top-k, top-p and min-p 🟢 ✨
-- **11.2** Beam search
-- **11.3** Speculative decoding: draft, verify, accept ✨
+- **11.1** Greedy, top-k, top-p and min-p 🟡 ✨
+- **11.2** Beam search 🟡
+- **11.3** Speculative decoding: draft, verify, accept 🟡 ✨
 - **11.4** EAGLE- and Medusa-style variants
 - **11.5** When speculation stops paying off: the QPS crossover 🔴
 - **11.6** Structured output: grammars, token masks and XGrammar 🟢 ✨

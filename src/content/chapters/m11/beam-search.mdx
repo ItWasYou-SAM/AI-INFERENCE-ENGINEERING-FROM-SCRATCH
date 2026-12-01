@@ -1,0 +1,182 @@
+---
+summary: "Greedy decoding commits to the best token at every step; beam search keeps the W best partial answers and extends all of them, looking for a sequence that is more likely as a whole. On a real model it does find more likely answers, and shorter ones, at W times the compute. This chapter explains why chat models almost never use it anyway, where it still matters, and how an engine serves it: beams share their prompt's KV blocks, and vLLM now runs beam search as a loop of one-token requests on top of prefix caching."
+duration: 20 min
+objectives:
+  - "Run beam search by hand: scores, expansion, pruning, finished hypotheses and length normalization"
+  - Read measured log-probability, length and cost for greedy and beam widths 2, 4 and 8 on a real model
+  - Explain why the most likely sequence is often not the best text, and why chat serving rarely uses beams
+  - Describe how beams share KV memory, and how vLLM implements beam search today
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Greedy decoding ([11.1](/learn/m11/sampling-strategies)) takes the most likely token at each step. That does not give the most likely
+*sequence*. A token that looks second-best now can lead to a continuation that is much more likely overall. Finding the truly most likely
+sequence would mean searching every path through a 49,152-way branch at each step, which is impossible. **Beam search** is the standard
+compromise.
+
+## The algorithm
+
+Keep **W beams**, each a partial sequence with a score: its total log-probability $\sum_t \log p(y_t \mid y_{<t})$. Each step:
+
+1. Run the model on every beam, giving $W \times V$ candidate extensions, each scored as the beam's score plus the token's log-probability.
+2. Keep the W best candidates. Several may come from the same parent beam; some parents disappear.
+3. A candidate that ends with the end-of-sequence token is **finished**: it leaves the beam and joins a list of hypotheses.
+
+Stop when no unfinished beam can beat the best finished one, or at the length limit. Then return the best finished hypothesis.
+
+One correction is essential. Every token multiplies in a probability below 1, so the raw score favors **short** sequences: an answer that stops
+early is always "more likely" than one that keeps going. Beam search therefore ranks finished hypotheses by a **length-normalized** score,
+$\text{score} / \text{length}^\alpha$, with $\alpha$ around 0.6–1.
+
+```python
+# labs/m11/11.2/beam.py (the core of one step)
+lp = logprobs(model, [b for b, _ in beams])                        # [W, V]
+scores = torch.tensor([s for _, s in beams])[:, None] + lp         # every beam x every token
+top = scores.flatten().topk(2 * W)                                 # 2W, since some may finish
+for v, i in zip(top.values.tolist(), top.indices.tolist()):
+    b, t = divmod(i, lp.shape[1])                                  # which parent, which token
+    (done if t == EOS else nxt).append((beams[b][0] + [t], v))
+```
+
+## Measured: greedy vs beams
+
+The lab answers six short prompts (a fact, a translation, an explanation, a poem, a list, a name) with SmolLM2-360M, greedy and with beams of
+2, 4 and 8, using length-normalized scores with $\alpha = 1$.
+
+```text title="output (labs/m11/11.2/beam.py)"
+  method        mean log p / token  mean length  forwards  beams x forwards
+  greedy                    -0.486         36.8       221               221
+  beam 2                    -0.446         33.7       227               454
+  beam 4                    -0.404         29.3       227               908
+  beam 8                    -0.382         31.7       234              1872
+
+  Translate to French: The cat is sleeping on the warm windowsill.
+    greedy  "Le chat est resté sur la fenêtre d'eau."
+    beam 4  "Le chat est resté sur la fenêtre d'avancement."
+
+  Write a two-line poem about rain.
+    greedy  'Rain, a gentle rain,\nA soothing sound, a calming sight.'
+    beam 4  'Rainy nights, a soothing sound,\nA gentle lullaby for the soul.'
+```
+
+- **Beams find more likely sequences.** The log-probability per token rises from −0.49 to −0.38 at W = 8. The search works.
+- **And shorter ones**, even with length normalization: 37 tokens on average for greedy, 29–34 with beams.
+- **At W times the cost.** Every step runs the model on all W beams: 1,872 sequence-steps at W = 8 for the work greedy did in 221.
+- **More likely is not more correct.** Both French translations are wrong (the cat "remained on the window of water", or "of advancement"). The
+  search optimizes what the model believes; a 360M model's beliefs about French are the limit, and no search fixes that.
+
+## Why chat models don't use beams
+
+**The most likely text is often bad text.** For open-ended generation, maximizing likelihood favors safe, generic and repetitive continuations.
+The paper that introduced top-p sampling (2019) showed human-written text is far *less* likely under a model than beam-search output, and that
+beams fall into loops. The lab's open-ended prompt shows the mild version: beam 4 finds a continuation 1.1 nats more likely than greedy's,
+and it is a stock phrase.
+
+```text title="output (open-ended, no length normalization)"
+    greedy  log p   -16.0  ...'k as coal and eyes that shone like the stars on a clear night. He had a body as long as a mountain and a wings'
+    beam 4  log p   -14.9  ...'al and eyes that shone like the stars on a clear night. He was a fierce and powerful dragon, feared by all who'
+```
+
+**It can't stream.** Until the search ends, any beam can still win, so no token is final. A chat interface that shows text as it is generated
+can't use it.
+
+**It multiplies the cost.** W beams need W times the decode work and up to W times the KV memory of one sequence, which in a
+busy engine means W times fewer users ([10.1](/learn/m10/continuous-batching)).
+
+Beam search remains the right tool where there is one correct output and the model is good at the task: **speech recognition** (Whisper's command-line
+tool decodes with 5 beams by default), **machine translation** with dedicated models, constrained generation where a valid output is rare, and search over
+candidate solutions where a separate checker picks the winner.
+
+## Serving beams
+
+Beams are mostly the same sequence: they share the prompt and usually most of their output. With a paged KV cache ([9.3](/learn/m09/paged-attention))
+they share those blocks too, with reference counts. When a beam forks into two children, both point at the parent's blocks, and only the last,
+partly filled block is copied when one of them writes to it (**copy-on-write**). When a beam is pruned, its references are dropped and blocks
+nobody uses return to the free list.
+
+vLLM V1 no longer has beam search inside the engine. Its implementation (`entrypoints/generate/beam_search/`) runs in the front end as a loop:
+each step it sends every beam as a request for **one token** with **2W logprobs**, picks the W best extensions itself, and sends the next step.
+The repeated prompts cost almost nothing to prefill, because each beam's history is already in the prefix cache ([10.4](/learn/m10/prefix-caching-radix)).
+The engine stays simple, and beam search pays for itself with a feature the engine has anyway.
+
+<Callout type="insight" title="Search outside the model">
+  This pattern, a controller that calls the engine many times and reuses its prefix cache, is also how many "reasoning" and agent systems run
+  search today: generate several candidates, score them with a checker or a reward model, extend the best. Beam search was its first form.
+</Callout>
+
+## Lab: beam search on a real model 🟢
+
+```bash
+python labs/m11/11.2/beam.py      # 25 s on an RTX 3050
+```
+
+It reruns every beam's whole sequence at each step instead of keeping a KV cache, which keeps the code to a page; exercise 2 fixes that.
+
+<Callout type="note" title="Exercises">
+  1. Set $\alpha = 0$ (no length normalization) and rerun the six prompts. What happens to the mean length?
+  2. Give each beam its own block table in the mini engine ([10.8](/learn/m10/mini-engine)) and fork beams by copying the parent's table and
+     incrementing reference counts. How much KV memory do 8 beams use compared with 8 independent requests?
+  3. Implement vLLM's approach: beam search as a loop of one-token requests with logprobs against the 10.7 server, with prefix caching on.
+     How much prefill does the cache save per step?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 7: decoding strategies in a served model, including when beams are worth their cost." />
+  <SourceCard id="CUDA100" note="Day 79: one beam search step (scoring and top-W selection) as a CUDA kernel." />
+  <SourceCard id="MOHITH" note="Serving-level optimizations: sharing KV blocks between sequences with copy-on-write." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does beam search divide each finished hypothesis\'s score by its length (to some power)?',
+      options: [
+        'To make scores positive',
+        'Each token adds a negative log-probability, so without it shorter sequences always score higher',
+        'To speed up the search',
+        'To match the tokenizer',
+      ],
+      answer: 1,
+      explain: 'Raw log-probability always falls as a sequence grows; normalization compares hypotheses per token.',
+    },
+    {
+      q: 'In the lab, beam 8 raised log p per token from −0.49 to −0.38. What did it cost?',
+      options: [
+        'Nothing',
+        'About 8 times the model work: every step runs the model on every beam',
+        'Twice the memory of greedy',
+        'Lower log-probability on some prompts',
+      ],
+      answer: 1,
+      explain: '1,872 sequence-steps against greedy\'s 221.',
+    },
+    {
+      q: 'Why can\'t a chat interface stream beam search output token by token?',
+      options: [
+        'Beams are too slow',
+        'Until the search finishes, any beam can still win, so no token is final',
+        'Beam search has no tokens',
+        'Streaming needs top-p',
+      ],
+      answer: 1,
+      explain: 'The returned sequence is only known at the end.',
+    },
+    {
+      q: 'How does vLLM V1 run beam search?',
+      options: [
+        'Inside the scheduler, with beam groups',
+        'In the front end: each step sends every beam as a one-token request with 2W logprobs, and prefix caching avoids recomputing their histories',
+        'On the CPU',
+        'It does not support beam search',
+      ],
+      answer: 1,
+      explain: 'entrypoints/generate/beam_search/: the engine needs no beam logic, and the prefix cache makes the repeated prompts cheap.',
+    },
+  ]}
+/>

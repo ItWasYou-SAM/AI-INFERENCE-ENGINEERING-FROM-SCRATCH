@@ -1,0 +1,221 @@
+---
+summary: "A decode step reads every weight to produce one token, and checking five tokens costs about the same as producing one. Speculative decoding exploits that: something cheap guesses the next few tokens, the model checks them all in one forward pass, and keeps the ones it agrees with. Done right, the output is exactly what the model alone would have written. This chapter builds it on the Module 10 engine, proves it lossless on real models, and measures when it helps: 4.4× on a copy-editing task with free guesses from the prompt, and slower than plain decoding with a small draft model."
+duration: 35 min
+objectives:
+  - Explain why verifying k draft tokens costs about one decode step, and how one round of draft, verify and accept works
+  - Implement greedy and rejection-sampling acceptance, and explain why rejection sampling keeps the target's distribution exactly
+  - Roll back rejected tokens in a paged KV cache
+  - Measure acceptance, tokens per target forward and speed for a draft model and for prompt lookup, and explain the results
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import SpecDecode from '../../../components/viz/SpecDecode.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Batching ([10.1](/learn/m10/continuous-batching)) makes decode efficient by sharing each weight read among many *requests*. Speculative
+decoding shares it among many *tokens of one request*. That matters most when there is little to batch: one user, a long answer, a GPU
+mostly waiting on memory.
+
+## The idea
+
+A decode step is memory-bound: it reads every weight to process one token, and the arithmetic units idle ([3.4](/learn/m03/prefill-vs-decode)).
+Processing five tokens instead of one reads the same weights. If we already knew the next four tokens, one forward pass over
+`[current, t1, t2, t3, t4]` would give the model's prediction after each of them, and we could check all four at once.
+
+We don't know them, but often something cheap can **guess** them: a small **draft** model, or the prompt itself when the answer copies from it.
+One round of **speculative decoding** (Leviathan et al. and Chen et al., both 2023):
+
+1. **Draft** $k$ tokens $d_1 \ldots d_k$ cheaply.
+2. **Verify**: run the target model once over the last accepted token and $d_1 \ldots d_k$. This is a $k{+}1$-token chunk, exactly like a chunked
+   prefill ([10.3](/learn/m10/chunked-prefill)), and it gives the target's distribution at every position.
+3. **Accept** drafts from the left while the target agrees, stop at the first disagreement, and add **one token from the target itself**: the
+   correction at the first rejected position, or a bonus token after $d_k$ if all were accepted.
+
+Every round makes at least one token of progress, so speculation is never slower *in tokens per target forward*. Whether it is faster in time
+depends on what drafting costs, which the measurements below make concrete.
+
+<Figure label="fig. 11.3" caption="Speculative decoding round by round. Each draft token agrees with the target with probability α. Watch accepted drafts (green), the first rejection (red), the discarded rest, and the target's own token closing every round. The speedup uses the formula of 11.4 with draft cost c.">
+  <SpecDecode client:visible />
+</Figure>
+
+## Accepting without changing the output
+
+**Greedy.** If the target would pick the argmax, accept $d_i$ when it *is* the target's argmax at that position. The accepted tokens are exactly
+the ones the target would have produced one at a time. The lab's acceptance code is a dozen lines:
+
+```python
+# labs/m11/spec.py
+def accept_greedy(target_ids, drafts):
+    """target_ids: the target's argmax at [last token, d1 .. dk]."""
+    out = []
+    for i, d in enumerate(drafts):
+        if target_ids[i] != d:
+            return out + [target_ids[i]]        # the target's correction
+        out.append(d)
+    return out + [target_ids[len(drafts)]]      # all accepted: a bonus token
+```
+
+**Sampling.** With temperature, the target *samples* from $p$; the draft sampled $d_i$ from its own $q$. Accepting only exact matches would be
+wasteful, and accepting everything would produce the draft's distribution. **Rejection sampling** does neither:
+
+- accept $d_i$ with probability $\min\!\big(1,\; p(d_i) / q(d_i)\big)$;
+- if rejected, sample the replacement from the leftover distribution $\text{norm}\big(\max(p - q,\, 0)\big)$.
+
+The proof is short. A token $x$ is output either because the draft proposed it and it was accepted, with probability
+$q(x)\min(1, p(x)/q(x)) = \min(q(x), p(x))$, or because some proposal was rejected and $x$ was drawn from the leftover, which adds exactly
+$p(x) - \min(q(x), p(x))$. The sum is $p(x)$. The output is distributed **exactly** as the target's, whatever the draft is; a bad draft only
+lowers acceptance.
+
+## Rolling back the KV cache
+
+The verify pass writes keys and values for all $k{+}1$ positions into the paged cache ([9.3](/learn/m09/paged-attention)). After a rejection,
+the entries past the accepted prefix are wrong. Nothing needs to be erased: the sequence's `num_computed` is set back to the accepted length,
+and the next round's writes overwrite those slots. The draft model's cache is rolled back the same way. In the mini engine, rollback is one line.
+
+## Measured: lossless, on real models
+
+The target is SmolLM2-360M; the draft is SmolLM2-135M, which shares its tokenizer. The second drafter is **prompt lookup** (n-grams): find the
+latest earlier occurrence of the last three tokens (then two, then one) in the context, and propose what followed it. It costs nothing to run.
+
+```text title="output (labs/m11/11.3/speculative.py, parts 1 and 2)"
+Part 1: greedy speculative == plain greedy, 3 prompts x 48 tokens, FP32
+  draft 135M, k=4      identical: True
+  prompt lookup, k=4   identical: True
+
+Part 2: 20,000 first tokens sampled with rejection sampling (draft proposes from q, target checks with p), temperature 1
+  distance between draft q and target p (total variation):        0.602
+  distance between the speculative samples and p:                0.030
+  distance between 20,000 samples drawn from p itself and p:      0.028   (sampling noise alone)
+```
+
+Greedy speculation reproduces plain greedy decoding token for token. (The check runs in FP32: in FP16, verifying five tokens at once rounds
+differently from decoding them one at a time, and an occasional near-tie can flip, the batch-invariance problem of
+[13.6](/learn/m13/determinism-batch-invariance).) With sampling, the draft's distribution is far from the target's (total variation 0.60), yet the
+tokens that come out of rejection sampling are as close to the target's distribution as 20,000 samples drawn from the target itself.
+
+## Measured: speed
+
+Part 3 times both drafters at batch 1 on two tasks: six open-ended **chat** questions, and six **copy-edit** requests that ask the model to
+repeat a paragraph from the prompt with one word replaced. First, what one forward pass costs:
+
+```text title="output (speculative.py, forward costs and part 3, RTX 3050 Laptop, on battery power)"
+One forward at batch 1 (300 tokens of context), FP16
+  draft 135M, 1 token                  10.00 ms
+  target 360M, 1 token                 11.26 ms
+  target 360M, 5 tokens (verify k=4)   11.88 ms
+
+Part 3: speed at batch 1, greedy, 128 new tokens per prompt, FP16 (6 prompts per task)
+  task      method                 accepted  tok/target fwd  ms/token  speedup
+  chat      plain (target only)           -            1.00     11.60    1.00x
+  chat      draft 135M, k=2             70%            2.39     13.65    0.85x
+  chat      draft 135M, k=4             52%            3.08     17.26    0.67x
+  chat      draft 135M, k=6             42%            3.52     20.99    0.55x
+  chat      prompt lookup, k=4          14%            1.24      9.58    1.21x
+  chat      prompt lookup, k=8           8%            1.26      9.37    1.24x
+  copy-edit plain (target only)           -            1.00     11.60    1.00x
+  copy-edit draft 135M, k=2             91%            2.81     11.76    0.99x
+  copy-edit draft 135M, k=4             86%            4.44     12.15    0.95x
+  copy-edit draft 135M, k=6             80%            5.77     12.91    0.90x
+  copy-edit prompt lookup, k=4          67%            3.48      3.54    3.28x
+  copy-edit prompt lookup, k=8          55%            4.77      2.65    4.38x
+```
+
+- **Verifying is nearly free.** Five tokens cost 11.88 ms against 11.26 ms for one, 6% more.
+- **Prompt lookup wins wherever the text repeats.** On copy-editing it accepts 55–67% of its guesses, produces 3.5–4.8 tokens per target
+  forward, and decodes **4.4×** faster at $k = 8$. Even on chat, where only 8–14% of its guesses are right, it is 1.2× faster, because a wrong
+  guess costs nothing but a few extra positions in the verify chunk.
+- **The 135M draft model is slower than no speculation at all**, even when 91% of its guesses are accepted. A draft step costs 10.00 ms, 89% of
+  a target step, so drafting $k$ tokens costs almost $k$ target steps. With $c = 0.89$, $k = 2$ and $\alpha = 0.7$, the formula of
+  [11.4](/learn/m11/eagle-medusa) predicts $2.19 / 2.78 = 0.79\times$, close to the measured 0.85× (real acceptance isn't independent from token
+  to token, so the measured 2.39 tokens per forward beat the formula's 2.19).
+
+Why is a model with a third of the parameters almost as expensive? On this GPU a decode step of either model is dominated by launching about
+1,400 small kernels from Python ([10.8](/learn/m10/mini-engine)), and the draft has 30 layers to the target's 32. Its cost tracks its depth, not its
+width. With a 70B target and a 1B draft on a datacenter GPU with CUDA graphs, the ratio is closer to 0.05 and draft models do pay off; the
+methods of 11.4 get there by making the drafter a single layer.
+
+These timings were taken on battery power, which slows the GPU's memory clock; absolute times on AC are lower, and the speedups compare runs
+under the same conditions.
+
+## In vLLM
+
+Speculative decoding is one flag, `--speculative-config`, with a `method` (`draft_model`, `ngram`, `suffix`, `eagle3`, `mtp` and others,
+[11.4](/learn/m11/eagle-medusa)) and `num_speculative_tokens`. The engine drafts for every running request, verifies all of them in the same
+step as part of the mixed batch, and rejection-samples on the GPU. It reports acceptance through its metrics, which is the first thing to check
+when speculation doesn't deliver: `vllm:spec_decode_num_draft_tokens_total` and `vllm:spec_decode_num_accepted_tokens_total` give $\alpha$
+directly.
+
+## Lab: speculative decoding 🟢
+
+```bash
+python labs/m11/11.3/speculative.py      # about 3 minutes on an RTX 3050
+```
+
+It needs SmolLM2-135M and SmolLM2-360M; `labs/m11/README.md` has the download.
+
+<Callout type="note" title="Exercises">
+  1. Run part 3 with sampling at temperature 0.8 instead of greedy. How does acceptance change, for the draft model and for prompt lookup?
+  2. Make $k$ adaptive: after each round, raise $k$ by one if every draft was accepted and lower it by one if the first was rejected. Does it beat
+     the best fixed $k$ on both tasks?
+  3. Prompt lookup sometimes finds no match and proposes nothing. Count how often that happens on the chat task, and what a round costs then.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 7: speculative decoding in vLLM, with a draft model and with n-gram lookup." />
+  <SourceCard id="CUDA100" note="Day 81: the speculative decoding verification step as a CUDA kernel." />
+  <SourceCard id="AIR" note="The reading list's speculative decoding entries, including TensorRT-LLM on combining it with guided decoding." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does verifying 5 draft tokens cost about the same as decoding 1 token?',
+      options: [
+        'The draft tokens are cached',
+        'Decode is memory-bound: the step\'s cost is reading the weights, and 5 tokens share one read',
+        'Verification skips attention',
+        'The target runs at lower precision',
+      ],
+      answer: 1,
+      explain: 'The lab measured a 5-token verify chunk within a few percent of a 1-token decode step.',
+    },
+    {
+      q: 'With rejection sampling, the draft proposes token x with q(x) = 0.5, and the target has p(x) = 0.2. What happens?',
+      options: [
+        'x is always accepted',
+        'x is accepted with probability 0.4; if rejected, a replacement is sampled from norm(max(p − q, 0))',
+        'x is always rejected',
+        'x is accepted with probability 0.2',
+      ],
+      answer: 1,
+      explain: 'min(1, p/q) = 0.4. The leftover distribution makes up exactly the probability the acceptance step took away from other tokens.',
+    },
+    {
+      q: 'After a rejection, how does the engine undo the KV it wrote for rejected drafts?',
+      options: [
+        'It zeroes those slots',
+        'It sets the sequence\'s num_computed back to the accepted length; later writes overwrite the stale slots',
+        'It recomputes the whole sequence',
+        'It frees all the sequence\'s blocks',
+      ],
+      answer: 1,
+      explain: 'Entries past num_computed are never read, so rollback costs nothing.',
+    },
+    {
+      q: 'Every round of speculative decoding produces at least one token. Why can it still be slower than plain decoding?',
+      options: [
+        'Because some outputs are wrong',
+        'Because drafting costs time too; if k draft steps plus a verify cost more than the tokens gained, it loses',
+        'Because the KV cache is larger',
+        'It can never be slower',
+      ],
+      answer: 1,
+      explain: 'The 135M draft model in the lab is the example: good acceptance, but each draft step cost almost as much as a target step.',
+    },
+  ]}
+/>

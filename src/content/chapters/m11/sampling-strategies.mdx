@@ -1,0 +1,220 @@
+---
+summary: "A model ends each step with a probability for every token in its vocabulary; the sampler picks one. Greedy takes the most likely, temperature reshapes the distribution, and top-k, top-p and min-p cut off the unlikely tail before drawing. On a real model this chapter measures what each one keeps and what it does to the text: at temperature 1.5, top-p still lets in nearly 4,000 candidate tokens and the output falls apart, while min-p keeps 8 and stays coherent. It ends with how engines run all of this on the GPU without sorting the vocabulary."
+duration: 25 min
+objectives:
+  - Turn logits into a token with greedy decoding, temperature, top-k, top-p and min-p, and say what each one does to the distribution
+  - Explain why top-p adapts badly at high temperature and why min-p doesn't
+  - Read measured diversity, repetition and perplexity for each setting on a real model
+  - Describe where sampling runs in an engine and why it is a GPU kernel problem
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import SamplingFilters from '../../../components/viz/SamplingFilters.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Every decode step ends the same way. The last layer produces one **logit** per vocabulary entry (49,152 for SmolLM2, 128,256 for Llama 3,
+over 150,000 for Qwen3), softmax turns the logits into probabilities ([1.4](/learn/m01/autoregressive-generation)), and the **sampler** chooses
+one token. Everything in this chapter happens between those probabilities and that choice. It doesn't change the model, but it changes
+what the model writes more than most other settings do.
+
+## Greedy and temperature
+
+**Greedy** decoding takes the most likely token every time. It is deterministic and often a good choice for short factual answers, code and
+evaluation. For open-ended text it has a known flaw: the single most likely continuation is bland, and it tends to fall into loops
+([1.6](/learn/m01/tiny-gpt-numpy) showed a toy model doing it).
+
+**Temperature** $T$ divides the logits before softmax:
+
+$$
+p_i = \frac{e^{z_i / T}}{\sum_j e^{z_j / T}}
+$$
+
+$T < 1$ sharpens the distribution towards the top tokens; $T = 1$ leaves the model's distribution alone; $T > 1$ flattens it, giving rare
+tokens more chance. $T \to 0$ becomes greedy. Sampling from the unmodified distribution ($T = 1$) has its own flaw: across 49,152 tokens, the
+very unlikely ones add up. If the bottom 49,000 tokens each have a probability of $10^{-6}$, together they hold about 5%, and a 100-token
+answer draws from that junk about five times.
+
+## Cutting off the tail
+
+Three filters remove the tail before drawing, then renormalize what is left:
+
+- **Top-k** keeps the $k$ most likely tokens. Simple, but $k$ is the same whether the model is sure (one sensible token) or unsure (hundreds).
+- **Top-p** (nucleus sampling, 2019) keeps the smallest set of most likely tokens whose probabilities add up to at least $p$, say 0.9. The
+  set grows and shrinks with the model's uncertainty.
+- **Min-p** (2024) keeps every token whose probability is at least $p_{\min}$ times the top token's. With $p_{\min} = 0.1$ and a top token at
+  60%, everything above 6% survives.
+
+```python
+# labs/m11/11.1/sampling.py
+def sample(logits, temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, gen=None):
+    if temperature == 0:
+        return logits.argmax(-1)
+    probs = torch.softmax(logits / temperature, -1)
+    if top_k:
+        probs = probs.masked_fill(probs < probs.topk(top_k, -1).values[:, -1:], 0)
+    if top_p < 1:
+        sp, idx = probs.sort(-1, descending=True)
+        probs = probs.scatter(-1, idx, sp.masked_fill((sp.cumsum(-1) - sp) >= top_p, 0))
+    if min_p > 0:
+        probs = probs.masked_fill(probs < min_p * probs.max(-1, keepdim=True).values, 0)
+    return torch.multinomial(probs / probs.sum(-1, keepdim=True), 1, generator=gen)[:, 0]
+```
+
+The order matters. Temperature comes first, so the filters see the reshaped distribution, as in vLLM. (vLLM's sampler, in
+`v1/worker/gpu/sample/sampler.py`, runs logit bias, penalties, temperature, min-p, then top-k and top-p; when several filters are combined,
+their order can change which tokens survive.)
+
+<Figure label="fig. 11.1" caption="Real next-token probabilities from SmolLM2-360M for a confident and an open prompt (the 40 most likely tokens). Move the sliders: dashed bars are dropped, the rest are renormalized. On the open prompt, raise the temperature and compare what top-p and min-p keep.">
+  <SamplingFilters client:visible />
+</Figure>
+
+## Measured: what each filter keeps
+
+Part 1 of the lab looks at two real distributions from SmolLM2-360M.
+
+```text title="output (labs/m11/11.1/sampling.py, part 1)"
+  confident: 'The capital of France is' ...   entropy 0.55 nats (= as uncertain as a fair choice among 2)
+   ' Paris' 0.912  ' located' 0.033  ' a' 0.008  ' the' 0.006  ' *' 0.005  ' also' 0.005  ' known' 0.004  ' **' 0.003
+   T=1.0: tokens kept by  top-k 50:   50   top-p 0.9:     1   min-p 0.1:   1
+   T=1.5: tokens kept by  top-k 50:   50   top-p 0.9:   200   min-p 0.1:   2
+
+  open: 'My favourite thing to do on a Sunday is' ...   entropy 3.57 nats (= as uncertain as a fair choice among 36)
+   ' to' 0.399  ' go' 0.116  ' take' 0.039  ' get' 0.027  ' walk' 0.021  ' have' 0.016  ' sit' 0.014  ' spend' 0.013
+   T=1.0: tokens kept by  top-k 50:   50   top-p 0.9:   155   min-p 0.1:   2
+   T=1.5: tokens kept by  top-k 50:   50   top-p 0.9:  3967   min-p 0.1:   8
+```
+
+- **Top-k keeps 50 either way.** On the confident prompt that is 49 tokens of noise behind "Paris".
+- **Top-p adapts at $T = 1$**: 1 token when the model is sure, 155 when it isn't.
+- **Top-p breaks down at high temperature.** At $T = 1.5$ the tail is flattened so much that reaching 90% of the mass takes 200 tokens on the
+  confident prompt and **3,967** on the open one. The filter is still "on", but it no longer removes the junk.
+- **Min-p stays small**: 2 and 8 tokens at $T = 1.5$. It measures each token against the top one, which temperature moves along with the
+  rest, so it keeps cutting the tail where the model's own confidence says to.
+
+## Measured: what it does to the text
+
+Part 2 draws 16 samples of 96 tokens from each of four open-ended chat prompts under nine settings, and measures three things:
+**diversity** (distinct word pairs across the 16 samples of a prompt), **repetition** (repeated 4-grams within one sample), and **perplexity**:
+how surprising the text is to the model itself at $T = 1$. Low perplexity means predictable; very high means the model wouldn't have written it.
+
+```text title="output (part 2)"
+  setting               distinct 2-grams  repeated 4-grams  perplexity   first sample of prompt 1
+  greedy                            0.06              0.8%         1.8   "The lighthouse keeper's name was Emilia, and she had been tending the "
+  T=0.7                             0.63              0.8%         2.5   'The lighthouse keeper, Jack, stood at the base of the towering structu'
+  T=1.0                             0.79              0.7%         6.1   'The lighthouse keeper ambled down the stormy beach on a foggy morn, hi'
+  T=1.0, top-k 50                   0.75              0.6%         4.2   'The lighthouse keeper, Jack, sat on the weathered wooden steps of the '
+  T=1.0, top-p 0.9                  0.71              0.6%         3.3   'The lighthouse keeper, Jack, sat on the weathered wooden steps of the '
+  T=1.0, min-p 0.1                  0.62              0.6%         2.4   'The lighthouse keeper, Jack, sat on the weathered wooden steps of the '
+  T=1.5                             1.00              0.0%      6185.7   'The License Plate Reader Lapaserne spared Egypt on Jairo was known wro'
+  T=1.5, top-p 0.9                  0.98              0.0%       917.2   'The wind rapped against the weathered wooden hull of Jingles beacon as'
+  T=1.5, min-p 0.1                  0.73              0.5%         3.8   'The wind whipped through the creaky wooden door of the old lighthouse,'
+```
+
+- **Greedy writes the same story 16 times** (diversity 0.06). That is what deterministic means.
+- **Filters trade diversity for predictability**, from plain $T = 1$ (0.79, perplexity 6.1) through top-k and top-p to min-p (0.62, 2.4).
+  Three of them begin with the same words: the generator's seed is the same for every setting, and the filters only remove tokens these draws
+  didn't pick.
+- **$T = 1.5$ unfiltered is gibberish** (perplexity over 6,000), and top-p barely helps (917), for the reason part 1 showed.
+- **$T = 1.5$ with min-p 0.1 is the interesting row**: more diverse than any $T = 1$ setting except the unfiltered one, and as coherent as
+  $T = 1$ with top-k (perplexity 3.8). That combination, high temperature for variety and min-p for safety, is what min-p was proposed for.
+
+<Callout type="warning" title="Perplexity is not quality">
+  Low perplexity says the text is what the model expected, not that it is good: greedy's 1.8 is the most predictable and the least varied.
+  These numbers show what each setting does, not which is best; that depends on the task, and judging it needs people or a grader.
+</Callout>
+
+Real deployments add a few more steps around these: **repetition, presence and frequency penalties**, which lower the logits of tokens already
+generated; **logit bias** for particular tokens; and the **grammar mask** of structured output ([11.6](/learn/m11/structured-output)), which goes
+before everything else.
+
+## Sampling on the GPU
+
+The sampler runs once per sequence per step on a full vocabulary row, so in a batch of 256 it handles 256 × 150,000 probabilities every step.
+The textbook top-p sorts each row, which is slow on a GPU ([5.4](/learn/m05/prefix-sum-scan) covers the scan it needs). Engines avoid it:
+
+- **Greedy is a reduction**: an argmax over the row ([5.1](/learn/m05/reduction-trees)).
+- **Drawing needs no cumulative sum.** vLLM samples with the **Gumbel-max trick**: add independent Gumbel noise $-\log(-\log u)$ to each
+  log-probability and take the argmax. The result is distributed exactly like a draw from the softmax, and it is one more reduction.
+- **Filtering can avoid sorting.** FlashInfer's kernels (in the reading list) apply top-k and top-p by **rejection**: draw a token, check whether
+  it passes the filter, and if not, raise a probability threshold and draw again, typically for a few rounds. vLLM can use them for top-k and
+  top-p, and has its own Triton kernel for the same filters.
+- **Everything stays on the GPU.** Only the chosen token ids are copied back to the CPU ([10.5](/learn/m10/vllm-v1-architecture)).
+- **Per-request settings in one batch.** Every request has its own temperature and filters, so the kernels take per-row parameters rather than
+  one setting for the batch.
+
+## Lab: sampling on a real model 🟢
+
+```bash
+python labs/m11/11.1/sampling.py      # 40 s on an RTX 3050; a few minutes on a CPU
+```
+
+It needs SmolLM2-360M-Instruct: run the download in `labs/m09/README.md` with `360M` in place of `135M`. The model loader and the batched
+forward pass are the Module 10 mini engine's ([10.8](/learn/m10/mini-engine)).
+
+<Callout type="note" title="Exercises">
+  1. Add a repetition penalty (divide positive logits of already generated tokens by 1.2, multiply negative ones by 1.2) and rerun greedy.
+     Does repetition fall, and what happens to perplexity?
+  2. Find the top-p value that keeps the same number of tokens as min-p 0.1 on the open prompt at $T = 1$. Is it the same at $T = 1.5$?
+  3. Implement top-p without sorting: binary-search a probability threshold $\tau$ such that the tokens above it hold at least $p$ of the mass.
+     How many passes over the vocabulary does it take?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Day 68 (top-p sampling) and Day 75 (min-p sampling) as CUDA kernels." />
+  <SourceCard id="TTFT" note="Week 7: sampling parameters in a served model and what they change." />
+  <SourceCard id="AIR" note="The reading list's entry on FlashInfer's sorting-free sampling kernels." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What does a temperature of 0.5 do to the next-token distribution?',
+      options: [
+        'Halves every probability',
+        'Sharpens it: logits are doubled before softmax, so likely tokens become even more likely',
+        'Flattens it',
+        'Removes half the vocabulary',
+      ],
+      answer: 1,
+      explain: 'Dividing logits by T < 1 stretches the gaps between them. T → 0 is greedy.',
+    },
+    {
+      q: 'At temperature 1.5, top-p 0.9 kept 3,967 tokens on the open prompt while min-p 0.1 kept 8. Why does top-p stop working?',
+      options: [
+        'It has a bug',
+        'High temperature spreads mass into the long tail, so reaching 90% of the mass requires thousands of tail tokens',
+        'Min-p uses a larger threshold',
+        'Top-p ignores temperature',
+      ],
+      answer: 1,
+      explain: 'Min-p compares each token with the top token, which keeps it relative to the model\'s confidence however flat the tail gets.',
+    },
+    {
+      q: 'Greedy decoding scored the lowest perplexity (1.8) in the lab. Does that make it the best setting?',
+      options: [
+        'Yes, lower perplexity is always better',
+        'No: it means the text is the most predictable to the model; greedy also wrote the same story 16 times',
+        'Yes, for every task',
+        'Perplexity cannot be computed for greedy text',
+      ],
+      answer: 1,
+      explain: 'Perplexity measures surprise, not quality. Which setting is best depends on the task.',
+    },
+    {
+      q: 'How do FlashInfer\'s sampling kernels apply top-p without sorting 150,000 probabilities per row?',
+      options: [
+        'They only look at the first 1,000 tokens',
+        'By rejection: draw a token, check it against the filter, and adjust a threshold and redraw if it fails',
+        'They run on the CPU',
+        'They approximate softmax',
+      ],
+      answer: 1,
+      explain: 'A few rounds of draw-and-check replace a full sort of each row.',
+    },
+  ]}
+/>
