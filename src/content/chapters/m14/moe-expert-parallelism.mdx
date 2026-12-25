@@ -1,0 +1,203 @@
+---
+summary: "A mixture-of-experts layer replaces one big MLP with many small ones and sends each token to only a few of them. The parameters grow and the arithmetic per token doesn't. The catch is that every token now needs different weights. This chapter writes the layer three ways, from a naive loop to the grouped GEMM real engines use, and then spreads the experts over several GPUs and counts the tokens that must travel."
+duration: 30 min
+objectives:
+  - Explain gating, top-k routing, and why MoE separates parameter count from compute per token
+  - Turn irregular per-expert work into one grouped GEMM, and say what the sorting and padding cost
+  - Describe expert parallelism and the dispatch and combine all-to-alls
+  - Compare tensor parallelism and expert parallelism for MoE layers
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import ExpertRouting from '../../../components/viz/ExpertRouting.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+In a dense transformer every token uses every weight. A bigger model knows more, and costs proportionally more to run.
+
+A **mixture of experts** (MoE) breaks that link. The MLP in each layer is replaced by $E$ smaller MLPs, the **experts**, plus a small **router**. For
+each token the router picks the $k$ best experts, and only those run. DeepSeek-V3 has 256 routed experts per MoE layer and uses 8 of them. It stores 671 billion
+parameters and computes with about 37 billion per token.
+
+## The gate
+
+The router is one small matrix. It scores the token against every expert, keeps the top $k$ and turns their scores into weights:
+
+$$
+p = \text{softmax}(x\,W_{\text{gate}}), \qquad
+y = \sum_{e \,\in\, \text{top-}k(p)} \frac{p_e}{\sum_{j \in \text{top-}k} p_j} \; \text{Expert}_e(x)
+$$
+
+Some models use a sigmoid in place of the softmax or add an expert that every token uses, but the structure is the same. Attention is
+untouched. The cost of the gate is negligible. The difficulty is what comes after it.
+
+## Why it's awkward for a GPU
+
+A dense MLP is one matmul: a batch of tokens times one weight matrix. That is the GPU's favourite shape. After routing, each token wants a *different*
+set of matrices, and nobody knows which until the gate has run. The number of tokens per expert is **data-dependent**.
+
+<Figure label="fig. 14.5" caption="Eight tokens and eight experts. Left: which experts the router picked. Right: the same token–expert pairs sorted by expert and padded to equal length.">
+  <ExpertRouting client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. Press **new tokens** a few times and watch the largest group. The padding changes with every batch, although the router hasn't.
+  2. Turn on **popular experts**. The two favourites fill up, and everyone else is padded to match them.
+  3. Turn on **4 GPUs**. Each token's colour is the GPU it starts on, and each row label's colour is the GPU that holds the expert. Every mismatch is a trip
+     over the interconnect.
+</Callout>
+
+## Lab: three ways to run the experts
+
+`labs/m14/14.5/moe.py` implements one MoE layer with 64 experts and top-4 routing, in three ways that give the same output:
+
+- **`masked`**: every expert processes every token, and a mask removes what wasn't wanted. Simple, static shapes, and 16× too much work.
+- **`loop`**: for each expert, collect its tokens, run a small matmul and add the results back.
+- **`grouped`**: sort all (token, expert) pairs by expert, pad the groups to equal length and run **one batched matmul** for all 64 experts.
+
+```python title="labs/m14/14.5/moe.py, the grouped version (shortened)"
+flat, order = idx.flatten().sort(stable=True)          # all (token, expert) pairs, sorted by expert
+count = torch.bincount(flat, minlength=E)
+n = int(count.max())                                   # the largest group decides the padding
+g[flat, slot] = x[order // K]                          # [E, n, d]: one row of tokens per expert
+y = torch.bmm(F.silu(torch.bmm(g, up)), down)          # one grouped GEMM each
+out.index_add_(0, order // K, y[flat, slot] * w)       # scatter back, weighted by the gate
+```
+
+```bash
+python labs/m14/14.5/moe.py        # GPU optional
+```
+
+```text title="output (RTX 3050 Laptop, FP16)"
+64 experts, top-4, on cuda: 67 M expert parameters, 4.2 M used per token
+
+1. same output: loop vs masked 9.8e-04, grouped vs masked 2.0e-03 (values reach 2.3)
+
+2. time per layer
+    tokens  tokens/expert  busiest      masked       loop    grouped  padding
+        16              1        4     3.10 ms    4.48 ms    1.07 ms      75%
+        64              4        9     3.63 ms    4.70 ms    1.06 ms      56%
+       256             16       29     4.70 ms    4.62 ms    1.19 ms      45%
+      1024             64       87    14.83 ms    5.41 ms    1.86 ms      26%
+      4096            256      303    51.29 ms    8.01 ms    5.42 ms      16%
+```
+
+- **The loop is slow at small batches because of launches, not math.** It issues several kernels per expert, and asks the CPU for each group's size. The
+  time hardly changes from 16 to 1,024 tokens: that is the overhead.
+- **Grouping is 4× faster** where decode lives (16–256 tokens per step).
+- **Padding is the price**, and it is worst for small batches: 75% of the batched matmul at 16 tokens is padding. Large batches even out.
+
+Production kernels remove the padding. A **grouped GEMM** in CUTLASS or DeepGEMM accepts a different number of rows per group and assigns tiles across group
+boundaries, so a block that finishes a small expert moves on to the next one. The sort and gather are also fused into the surrounding
+kernels.
+
+## The memory-bound problem
+
+Look at *tokens per expert*. With 256 tokens in the batch, each expert sees 16. For the attention layers this is a batch of 256, and for the MoE
+layers it's a batch of 16. The experts' arithmetic intensity is $k/E$ of what a dense layer would have, so they are memory-bound long after everything else has stopped
+being so. To run efficiently, MoE models need **very large batches**, larger than one server's KV cache can usually hold.
+
+That is the reason for the next step.
+
+## Expert parallelism
+
+An MoE model also rarely fits on one GPU. There are two ways to split its MoE layers:
+
+- **Tensor parallelism**: cut every expert into $G$ slices. Every GPU works on every token, and the 64 experts become 64 thinner experts per GPU. Small
+  matrices become tiny ones.
+- **Expert parallelism** (EP): give each GPU $E/G$ *whole* experts, and send each token to the GPUs that hold its experts.
+
+EP keeps the matmuls whole, and lets each expert serve the tokens of *all* GPUs. In exchange, every MoE layer needs two **all-to-alls**
+([14.1](/learn/m14/collectives-nccl)):
+
+1. **Dispatch**: each GPU sends its token vectors to the experts' GPUs.
+2. Every GPU runs its own experts on everything it received.
+3. **Combine**: the results travel back, and each token's $k$ results are summed with the gate weights.
+
+```text title="output, part 3"
+3. expert parallelism on 8 GPUs, 1024 tokens on each: who sends how many (token, expert) pairs to whom
+   GPU 0 sends to GPUs 0..7: [481, 514, 510, 505, 537, 516, 519, 514]
+   each GPU receives:        [3908, 4329, 4090, 4065, 4088, 4109, 4047, 4132]  busiest / average = 1.06
+   88% of pairs leave their GPU; at 512 x 2 bytes each way that is 7.4 MB per GPU per layer (dispatch + combine)
+```
+
+With 8 GPUs, 7 of 8 pairs have to travel, whatever the router does. For DeepSeek-V3's 7,168-wide hidden state and top-8 routing, one token costs $8 \times
+7168 \times 2$ = 115 KB of dispatch per layer in BF16. That is far more than tensor parallelism moves per token (about one hidden vector each way). EP trades
+**more bytes** for **better matmuls**, and is worth it only with a fast interconnect and an efficient all-to-all.
+
+This lab's router is random, so the load is even (1.06). Real routers have favourites, and then the whole group waits for the GPU that holds
+them. [14.7](/learn/m14/wide-ep-moe-balancing) is about that, and about the kernels and overlap tricks that make EP work at scale.
+
+<Callout type="insight">
+  Tensor parallelism splits the *matrices*. Expert parallelism splits the *set of experts*. TP makes each expert's matmul smaller and EP makes it larger, by collecting
+  tokens from every GPU. For sparse models at scale, larger wins.
+</Callout>
+
+In vLLM, attention is typically data parallel ([14.4](/learn/m14/data-parallel-replicas)) and the experts are spread over all ranks:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V3 --data-parallel-size 8 --enable-expert-parallel
+```
+
+The [expert parallel guide](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment/) lists the available all-to-all backends. Without
+`--enable-expert-parallel`, vLLM treats the expert layers as one tensor-parallel group.
+
+<Callout type="note" title="Exercises">
+  1. In the lab, change the gate's factor from 4 to 20, which makes the router more decisive. What happens to the busiest expert and to the padding?
+  2. Remove the padding from `grouped` for the first matmul by looping over *groups of experts with similar counts*. When does it help?
+  3. An MoE model has 128 experts and top-4. At how many tokens per step does each expert see as many tokens as a dense model's MLP sees at batch 32?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Days 67 and 92: gating and grouped expert kernels." />
+  <SourceCard id="AIR" note="Section 7: Epoch AI's cost model for MoE inference, and AMD's vLLM MoE playbook." />
+  <SourceCard id="FREGLY" note="Multinode chapters: all-to-all communication." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A model has 128 experts per layer and top-4 routing. With 256 tokens in a step, how many does each expert process on average?',
+      options: ['2', '8', '32', '64'],
+      answer: 1,
+      explain: '256 × 4 / 128 = 8.',
+    },
+    {
+      q: 'Why was the per-expert loop slower than the grouped version for small batches?',
+      options: [
+        'It did more arithmetic',
+        'It launched several small kernels per expert and synchronized with the CPU for each group size',
+        'It used FP32',
+        'It gave a different output',
+      ],
+      answer: 1,
+      explain: 'Its time barely changed from 16 to 1,024 tokens, which shows that overhead and not math dominated.',
+    },
+    {
+      q: 'What do the two all-to-alls in expert parallelism do?',
+      options: [
+        'Synchronize the weights and the KV cache',
+        'Send token vectors to the GPUs that hold their experts, then send the results back',
+        'Sum gradients',
+        'Balance the load between experts',
+      ],
+      answer: 1,
+      explain: 'Dispatch and combine. The experts themselves never move during a step.',
+    },
+    {
+      q: 'Why does an MoE model need a larger batch than a dense model to use a GPU well?',
+      options: [
+        'It has more attention heads',
+        'Each expert sees only k/E of the tokens, so its matmul stays memory-bound until the total batch is very large',
+        'Routers need at least 1,000 tokens',
+        'Its KV cache is larger',
+      ],
+      answer: 1,
+      explain: 'The weights of an expert are read for only a few tokens. Expert parallelism helps by collecting tokens from many GPUs.',
+    },
+  ]}
+/>

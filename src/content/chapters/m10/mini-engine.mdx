@@ -195,7 +195,7 @@ That is the honest summary of a 500-line engine: the scheduling is right, and th
 | gathers KV, then calls a contiguous kernel | paged attention kernels (FlashAttention, FlashInfer) that read blocks directly |
 | syncs on `.tolist()` before scheduling again | async scheduling: plans step $t+1$ while step $t$ runs |
 | greedy or temperature sampling | top-k/p/min-p, penalties, logprobs, structured output ([Module 11](/learn/m11/sampling-strategies)) |
-| one process, one GPU | API server, engine core and workers; tensor, pipeline and expert parallelism ([Module 14](/learn/m14/why-parallelize)) |
+| one process, one GPU | API server, engine core and workers; tensor, pipeline and expert parallelism ([Module 14](/learn/m14/collectives-nccl)) |
 
 The scheduling logic is not on this list. The block pool, the two-pass scheduler and the flat batch are the same ideas, nearly line for line.
 

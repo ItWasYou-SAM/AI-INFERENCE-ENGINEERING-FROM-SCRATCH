@@ -1,0 +1,203 @@
+---
+summary: "When a model is split across GPUs, they talk through a handful of standard patterns called collectives. This chapter builds them from plain send and receive, counts every byte, and shows why the ring all-reduce uses each link perfectly and is still the wrong choice for a small message. That one trade, latency against bandwidth, decides how fast tensor parallelism can go."
+duration: 30 min
+objectives:
+  - Describe all-reduce, reduce-scatter, all-gather, broadcast and all-to-all, and where LLM inference uses each
+  - Walk through a ring all-reduce and derive that each GPU sends 2(G−1)/G times the data
+  - Use the alpha-beta model to predict which algorithm wins for a message size
+  - Say what NCCL does for you, and how to see its choices
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import RingCollective from '../../../components/viz/RingCollective.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Everything so far ran on one GPU. Its kernels communicated through memory. Two GPUs don't share memory: if GPU 1 needs a value from GPU 0,
+someone must copy it over a wire that is much slower than HBM. The rest of this module is about arranging the work so that little has
+to be copied.
+
+A **collective** is a communication pattern that a whole group of GPUs performs together. Every GPU calls the same function, and nobody
+continues until its part is done.
+
+## The five patterns
+
+Let $G$ GPUs take part.
+
+| Collective | Before | After | In LLM inference |
+|---|---|---|---|
+| **Broadcast** | one GPU has $x$ | everyone has $x$ | send the sampled token to all ranks |
+| **All-gather** | each has a piece | everyone has all the pieces | assemble logits that were computed in slices |
+| **Reduce-scatter** | each has a full vector | each has one piece of the *sum* | half of an all-reduce |
+| **All-reduce** | each has a full vector | everyone has the full *sum* | twice per layer in tensor parallelism ([14.2](/learn/m14/tensor-parallelism)) |
+| **All-to-all** | each has a different piece for everyone | each has everyone's piece for it | MoE dispatch and combine ([14.5](/learn/m14/moe-expert-parallelism)) |
+
+Prefill/decode disaggregation uses none of these. It needs plain point-to-point copies ([15.2](/learn/m15/kv-transfer)).
+
+## All-reduce, the obvious way
+
+Each of 8 GPUs holds a vector of $S$ bytes, and all of them need the sum. The obvious plan: everyone sends to GPU 0, it adds them up and sends the
+result back. GPU 0 receives $7S$ and sends $7S$ through its one link, while the other links are idle most of the time. Double the number of GPUs and it takes twice as long.
+
+## The ring
+
+The ring fixes this by giving every link the same amount of work at the same time. Cut each vector into $G$ chunks and arrange the GPUs in
+a circle. In every step, each GPU sends one chunk to its right neighbour and receives one from its left.
+
+<Figure label="fig. 14.1" caption="A ring all-reduce on four GPUs. Each chunk shows whose contributions it contains. A green chunk is complete.">
+  <RingCollective client:visible />
+</Figure>
+
+<Callout type="try" title="Step through it">
+  1. **Steps 1–3, reduce-scatter.** A partial sum travels around the ring, and each GPU adds its own contribution. After three steps every
+     GPU has one finished chunk, a different one each.
+  2. **Steps 4–6, all-gather.** The finished chunks travel around the ring once more, being copied instead of added.
+  3. Watch the counter. In every step each GPU sends exactly $S/4$.
+</Callout>
+
+There are $2(G-1)$ steps of $S/G$ bytes, so each GPU sends:
+
+$$
+\text{bytes per GPU} \;=\; 2\,\frac{G-1}{G}\,S \;<\; 2S
+$$
+
+That is less than twice the data, **however many GPUs there are**. No all-reduce can send less in total, so the ring is optimal in bandwidth.
+
+## Lab: count the bytes
+
+`labs/m14/14.1/collectives.py` writes each algorithm from send and receive on simulated GPUs, checks that the result is right and counts:
+
+```bash
+python labs/m14/14.1/collectives.py       # NumPy only
+```
+
+```text title="output, part 1"
+1. 8 GPUs, a vector of S = 131,072 bytes on each. Result checked; bytes sent, in units of S
+
+   collective                       steps  busiest GPU  average GPU
+   all-reduce, naive (via GPU 0)       14        7.00S        1.75S
+   all-reduce, recursive doubling       3        3.00S        3.00S
+   all-reduce, ring                    14        1.75S        1.75S
+   reduce-scatter, ring                 7        0.88S        0.88S
+   all-gather, ring (S = result)        7        0.88S        0.88S
+   all-to-all                           7        0.88S        0.88S
+```
+
+The naive version and the ring send the same number of bytes in total. The difference is who sends them: 7S on one GPU, or 1.75S on each.
+
+**Recursive doubling** takes a different route. Swap your whole vector with a partner 1 away, then 2 away, then 4 away. After $\log_2 G = 3$
+steps everybody has everything. It sends more bytes than the ring, in far fewer steps. Why would anyone want that?
+
+## Latency against bandwidth
+
+Because a message has a fixed cost before its first byte arrives: launching the operation, synchronizing, crossing the wire. The
+**alpha-beta model** gives each message a time of
+
+$$
+t = \alpha + \frac{\text{bytes}}{\beta}
+$$
+
+with $\alpha$ the latency and $\beta$ the bandwidth. A ring pays $\alpha$ 14 times, and doubling pays it 3 times:
+
+```text title="output, part 2"
+2. All-reduce time on 8 GPUs, alpha = 5 us per message, beta = 400 GB/s per GPU and direction (illustrative)
+
+                                1 KB      64 KB       1 MB      16 MB     256 MB
+   naive (via GPU 0)           70 us      72 us     107 us     657 us   9,465 us
+   recursive doubling          15 us      15 us      23 us     141 us   2,028 us
+   ring                        70 us      70 us      75 us     143 us   1,244 us
+```
+
+These constants are made up, but plausible for NVLink, and the pattern holds for any constants: **small messages want few steps, large
+messages want full links.** The two algorithms cross at about 16 MB here.
+
+Now compare that with what inference sends. In tensor-parallel decode, each all-reduce carries one hidden vector per sequence. For a batch of 32 on a
+70B model that is $32 \times 8192 \times 2 = 0.5$ MB. Inference decode lives on the **left** of the table, where bandwidth hardly matters and
+latency is everything. Training sends gradients of hundreds of megabytes and lives on the right. This is why communication advice
+written for training often doesn't carry over.
+
+<Callout type="insight">
+  From 1 KB to 64 KB, sending 64 times more data costs nothing extra. For decode, the *number* of collectives matters
+  more than their size. That is a reason to fuse them, to overlap them with compute, and to use fewer GPUs per replica.
+</Callout>
+
+## NCCL
+
+**NCCL** ("nickel") is NVIDIA's library of these operations, and PyTorch's `torch.distributed` uses it for GPUs. What it adds to the
+textbook algorithms:
+
+- **Topology detection.** It finds out which GPUs are connected by NVLink, which through PCIe and which through a network card, and builds its
+  rings and trees to follow the fast links.
+- **Algorithm choice.** For each message size it estimates the cost of ring, tree and other algorithms, using a cost model like the one above, and
+  picks one. On NVSwitch systems and InfiniBand switches with SHARP, the *switch* can do the adding, so each GPU sends its data only once.
+- **Kernels.** The reductions run on the GPU, and the copies go directly from GPU to GPU.
+- **Stream order.** A collective is queued on a CUDA stream like a kernel ([4.6](/learn/m04/launch-async-streams)), so the CPU doesn't wait for it.
+
+AMD's equivalent is RCCL, with the same interface. PyTorch's **Gloo** backend runs on CPUs, and the next chapter's lab uses it.
+
+Two environment variables answer most questions. `NCCL_DEBUG=INFO` prints the detected topology and the transports at start-up: look for whether GPU pairs
+use NVLink (`P2P`) or fall back to the network or shared memory. `NCCL_DEBUG_SUBSYS` narrows the output. Both are in the
+[NCCL environment variable documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html). That page also lists variables
+that force a specific algorithm. They are for debugging; leave them unset in production.
+
+<Callout type="warning" title="Collectives deadlock">
+  A collective completes only when **every** rank calls it, in the same order. If one rank skips one because its batch was empty or an
+  exception was caught, the others wait forever, at 100% GPU utilization. When a multi-GPU server hangs without an error, suspect this first.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. In the lab, set `alpha` to 1 µs and then 25 µs. Where does the crossover between ring and doubling move?
+  2. Add a two-level all-reduce for 2 servers of 4 GPUs: reduce inside each server, exchange between servers, then broadcast inside. How many bytes
+     cross the slow link, compared with a ring over all 8?
+  3. An all-reduce of 16 KB takes 20 µs. A 70B model has 80 layers and two all-reduces per layer. How much of a 10 ms decode step is
+     communication?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="Distributed networking chapter: collectives, NCCL and topology." />
+  <SourceCard id="CUDA100" note="Days 67 and 92: communication kernels." />
+  <SourceCard id="AIR" note="Section 7: NVSHMEM and UCCL, two alternatives for low-latency communication." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In a ring all-reduce of S bytes over G GPUs, how much does each GPU send?',
+      options: ['S', '2(G − 1)/G × S', '(G − 1) × S', 'S × log₂ G'],
+      answer: 1,
+      explain: '2(G − 1) steps of S/G bytes each. It approaches 2S and does not grow further with G.',
+    },
+    {
+      q: 'Why does the naive all-reduce scale badly, although it sends the same total number of bytes as the ring?',
+      options: [
+        'It computes the wrong sum',
+        'All of its traffic goes through GPU 0\'s link, while the other links sit idle',
+        'It needs a CPU',
+        'It uses more memory',
+      ],
+      answer: 1,
+      explain: 'The busiest GPU sends 7S against 1.75S. The time is set by the busiest link.',
+    },
+    {
+      q: 'A decode step all-reduces 64 KB per layer. Your network team doubles the link bandwidth. What happens?',
+      options: ['Communication time halves', 'Almost nothing: at this size the time is nearly all latency', 'It doubles', 'The model needs fewer all-reduces'],
+      answer: 1,
+      explain: 'In the lab, 64 KB takes the same time as 1 KB. Fewer steps or lower latency would help; bandwidth doesn\'t.',
+    },
+    {
+      q: 'A tensor-parallel server hangs. All GPUs show 100% utilization, and there is no error message. What is the most likely cause?',
+      options: [
+        'The GPUs are overheating',
+        'One rank skipped a collective or called them in a different order, and the others are waiting for it',
+        'The model is too large',
+        'The learning rate is too high',
+      ],
+      answer: 1,
+      explain: 'A waiting collective is a running kernel, so utilization looks full. Every rank must make the same calls in the same order.',
+    },
+  ]}
+/>
