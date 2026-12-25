@@ -1,0 +1,221 @@
+---
+summary: "A decode step reads every weight once, so the bytes per weight set the speed limit. This chapter takes a number apart (sign, exponent, mantissa), walks from FP32 down through BF16, FP16 and the two FP8 formats to INT8 and INT4, and explains what scales and zero points are for. Then it rounds every weight of a real model to each format and measures what is lost."
+duration: 25 min
+objectives:
+  - Read a float's bit layout and say what its exponent and mantissa bits buy (range and precision)
+  - Explain why BF16 replaced FP16 for training, and why FP8 has two variants
+  - Quantize to an integer grid with a scale and zero point, per tensor, per channel or per group, and count the bits that costs
+  - Predict roughly how much error each format adds to a model's weights
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import NumberFormats from '../../../components/viz/NumberFormats.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A decode step reads every weight of the model once to produce one token per sequence ([3.3](/learn/m03/roofline)). At batch sizes where
+decode is memory-bound, its time is roughly *bytes of weights ÷ memory bandwidth*. Halve the bytes per weight and you nearly halve the
+step. That is the whole case for quantization in inference, and it is why this module starts with the formats themselves: what each one
+can store, and what it gives up.
+
+## Taking a float apart
+
+A floating-point number has three fields: a **sign** bit, an **exponent** field $e$, and a **mantissa** (or fraction) field $m$ with $M$
+bits. For a normal number the value is
+
+$$
+x = (-1)^{\text{sign}} \times 2^{\,e - \text{bias}} \times \Big(1 + \frac{m}{2^{M}}\Big)
+$$
+
+The two fields buy different things:
+
+- **Exponent bits buy range.** Each extra bit doubles the number of binades (powers of two) the format can reach.
+- **Mantissa bits buy precision.** Within one binade there are $2^M$ evenly spaced values, so the gap between neighbours is a fixed
+  fraction of the value: $2^{-M}$. That fraction is the **relative step**, about $2^{-M-1}$ of worst-case rounding error.
+
+When the exponent field is all zeros, the leading 1 is dropped and the format gets **subnormal** values that fill the gap down to zero,
+with less and less precision. The lab prints each format's limits:
+
+```text title="output (labs/m12/12.1/formats.py, part 1)"
+  format      bits  sign/exp/man     largest  smallest normal  relative step
+  FP32          32    1 / 8 / 23     3.4e+38         1.18e-38       1.19e-07
+  BF16          16     1 / 8 / 7    3.39e+38         1.18e-38        0.00781
+  FP16          16    1 / 5 / 10    6.55e+04          6.1e-05       0.000977
+  FP8 E5M2       8     1 / 5 / 2    5.73e+04          6.1e-05           0.25
+  FP8 E4M3       8     1 / 4 / 3         448           0.0156          0.125
+  FP4 E2M1       4     1 / 2 / 1           6                1            0.5
+  INT8           8     (integer)         127                -   1 (absolute)
+  INT4           4     (integer)           7                -   1 (absolute)
+```
+
+<Figure label="fig. 12.1" caption="Pick a format and drag the value. The boxes show the bits that get stored, the axis shows every value the format can represent near yours, and the table shows what each format does to the same number.">
+  <NumberFormats client:visible />
+</Figure>
+
+## FP32 → BF16 or FP16
+
+Both 16-bit formats halve the bytes, but they split the bits differently.
+
+- **FP16** keeps 10 mantissa bits (good precision) but only 5 exponent bits. Its largest value is 65,504, and anything bigger becomes
+  infinity.
+- **BF16** ("brain float", from Google) keeps FP32's 8 exponent bits, so it has the same range as FP32, and cuts the mantissa to 7 bits.
+  It is literally the top half of an FP32.
+
+The lab stores the same three numbers in each:
+
+```text title="output (part 1)"
+  70000, pi and 1e-6 stored in each 16-bit format:
+    bfloat16  70144  3.14062  9.98378e-07
+    float16   inf  3.14062  1.01328e-06
+```
+
+FP16 overflows on 70,000. BF16 stores it, a little roughly. Training used FP16 for years with **loss scaling** to keep gradients inside
+its range. BF16 made that unnecessary, which is why models are now trained and shipped in BF16. For inference both work, because a
+trained model's weights and activations are small numbers ([6.7](/learn/m06/tensor-cores-mixed-precision) covered the tensor cores that
+run both at the same speed). Going from FP32 to 16 bits is free in practice. The interesting steps come below 16 bits.
+
+## FP8: two formats, one for each job
+
+At 8 bits there aren't enough bits to have both range and precision, so the standard (from NVIDIA, Arm and Intel, now the OCP FP8
+specification) defines two:
+
+- **E4M3**: 4 exponent bits and 3 mantissa bits. Its relative step is 12.5% and it reaches 448. The common variant, written
+  `float8_e4m3fn`, has no infinities: it gives that bit pattern to more finite values, which is how it reaches 448 instead of 240. This is
+  the format for **weights and activations** in inference.
+- **E5M2**: 5 exponent bits and 2 mantissa bits: FP16's exponent, so FP16's range, with only 2 bits of precision. It was designed
+  for **gradients** in training, which span a wide range. It has infinities and NaNs like FP16.
+
+Neither format can be used naively. A typical SmolLM2 weight is about 0.05 in magnitude:
+
+```text title="output (part 2, last line)"
+  a typical weight: |w| median 0.0498, max 5.938  (FP8 E4M3's smallest normal is 0.0156)
+```
+
+That sits barely above E4M3's normal range, so small weights fall into subnormals with only a bit or two of precision. The fix is a
+**scale**: divide the tensor by $s = \max|W| / 448$ before casting, so its largest value lands on 448 and everything else uses the
+format's best region, then multiply by $s$ when computing. Every low-precision format in this module is used this way: a few bits per
+value, plus a scale shared by many values.
+
+## Integers: a grid you place yourself
+
+INT8 and INT4 have no exponent. Their 256 or 16 values are evenly spaced, one apart. To use them, map the tensor's range onto the grid
+with a **scale** $s$ and, optionally, a **zero point** $z$:
+
+$$
+q = \text{clamp}\!\Big(\text{round}\big(\tfrac{w}{s}\big) + z,\; 0,\; 2^{b} - 1\Big) \qquad\qquad \hat{w} = (q - z)\, s
+$$
+
+With a zero point (**asymmetric**), $[\min, \max]$ maps exactly onto $[0, 2^b - 1]$, which wastes nothing when the values are lopsided.
+Without one (**symmetric**), $z = 0$ and $s = \max|w| / (2^{b-1} - 1)$, which is simpler to compute with. Weights usually get the
+asymmetric form at 4 bits, where every level counts.
+
+The other choice is **granularity**: how many values share one scale.
+
+| Granularity | One scale for | Extra bits per weight (FP16 scale + zero) |
+|---|---|---|
+| Per tensor | the whole matrix | ~0 |
+| Per channel | one output row (960 values here) | 32 / 960 ≈ 0.03 |
+| Per group of 128 | 128 consecutive input values in a row | 32 / 128 = 0.25 |
+| Per group of 32 | 32 values | 32 / 32 = 1 |
+
+Finer groups follow the data more closely: one large weight only stretches the grid of its own group. Groups of 128 are the standard for
+4-bit weights (GPTQ and AWQ checkpoints both default to it), so "INT4" in practice means about **4.25 bits per weight**.
+
+<Callout type="note" title="Floats with a scale, integers with a scale">
+  A float format with a scale and an integer format with a scale differ only in where they put their levels. An integer grid is evenly
+  spaced, so it is most accurate near its largest values. A float grid is denser near zero and has the same *relative* precision
+  everywhere. Which one wins depends on the shape of the data, which the lab measures next.
+</Callout>
+
+## Lab: every weight of a real model, in every format 🟢
+
+`labs/m12/12.1/formats.py` rounds all 315 million linear-layer weights of SmolLM2-360M to each format, compares them with the original
+BF16 values, and reports the signal-to-quantization-noise ratio (SQNR, higher is better; every 10 dB is 10× less error power):
+
+```bash
+python labs/m12/12.1/formats.py
+```
+
+```text title="output (part 2)"
+Part 2: every linear weight of SmolLM2-360M (315M values), rounded to each format
+  format                             bits/weight  weights MB     SQNR
+  BF16                                     16.00         629   exact
+  FP16                                     16.00         629  183.4 dB
+  FP8 E5M2, scale per channel               8.02         315   25.6 dB
+  FP8 E4M3, scale per channel               8.02         315   31.6 dB
+  FP8 E4M3, no scale                        8.00         315   31.5 dB
+  INT8, scale per channel                   8.03         316   41.6 dB
+  INT4, scale per channel                   4.03         159   17.0 dB
+  INT4, scale per group of 128              4.25         167   19.6 dB
+  INT4, scale per group of 32               5.00         197   21.7 dB
+```
+
+- **16 bits are free.** The model was trained in BF16, so BF16 is exact, and FP16 (183 dB) loses only a few tiny values below its range.
+- **E4M3 beats E5M2 by 6 dB**, exactly one mantissa bit's worth. For weights, range is not the problem and precision is.
+- **E4M3 without a scale did almost as well** as with one (31.5 vs 31.6 dB). That is luck: these weights fit E4M3's range already. A
+  model with smaller weights would lose many of them to subnormals, so real FP8 checkpoints always carry scales.
+- **INT8 per channel beats FP8 by 10 dB.** Weights are bell-shaped with a known maximum per row, which suits an evenly spaced grid: INT8
+  spends all 255 levels inside each row's range, while E4M3 keeps only 3 bits of precision at every magnitude. The tables turn for
+  activations, which have outliers (12.2 and [12.7](/learn/m12/microscaling-mxfp8-nvfp4)).
+- **INT4 is where it starts to hurt.** 17 dB per channel is about 2% error power. Groups of 128 buy 2.6 dB for 0.22 more bits, and groups
+  of 32 another 2.1 dB for 0.75 more. The weights shrink from 629 MB to 167 MB.
+
+SQNR says how far the weights moved, not how much the model's answers changed. Some layers matter more than others, and some weights in
+a layer matter more than others. [12.2](/learn/m12/weight-only-vs-wa) measures the model itself, and [12.3](/learn/m12/gptq-awq) shows
+how to round so that the important weights move least.
+
+<Callout type="note" title="Exercises">
+  1. Add a symmetric INT4 row (no zero point, scale $\max|w| / 7$) with groups of 128. How much does the zero point buy?
+  2. Compute the SQNR per layer type (q, k, v, o, gate, up, down). Which type has the most outlying weights, and does it quantize worst?
+  3. Using the decode model of [3.3](/learn/m03/roofline), estimate SmolLM2-360M's decode step time at batch 1 for each row of the table on
+     a GPU with 1 TB/s of bandwidth. What else in the model would stop the INT4 row from reaching its estimate?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="Weight quantization and why bytes per weight set decode speed." />
+  <SourceCard id="TTFT" note="Week 6: quantizing the service, and the formats it chooses between." />
+  <SourceCard id="FREGLY" note="Number formats and low-precision tensor-core paths on Hopper and Blackwell." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'BF16 and FP16 are both 16 bits. What does BF16 give up to keep FP32\'s range?',
+      options: ['Its sign bit', 'Mantissa bits: 7 instead of 10, so it is less precise', 'Subnormal numbers', 'Nothing; it uses more memory'],
+      answer: 1,
+      explain: 'BF16 keeps 8 exponent bits (FP32\'s range) and has 7 mantissa bits. FP16 has 5 exponent bits and 10 mantissa bits, so it overflows above 65,504.',
+    },
+    {
+      q: 'Why are weights stored as FP8 E4M3 rather than E5M2?',
+      options: [
+        'E4M3 has a larger range',
+        'Weights need precision more than range, and E4M3 has one more mantissa bit (half the relative step)',
+        'E5M2 is not supported by any GPU',
+        'E4M3 uses fewer bits',
+      ],
+      answer: 1,
+      explain: 'With a scale, range is not the problem for weights. The extra mantissa bit was worth 6 dB of SQNR in the lab.',
+    },
+    {
+      q: 'INT4 weights with an FP16 scale and FP16 zero point per group of 128. How many bits per weight is that?',
+      options: ['4', '4.125', '4.25', '4.5'],
+      answer: 2,
+      explain: '32 bits of scale and zero point shared by 128 weights is 0.25 bits each, plus 4 bits per code.',
+    },
+    {
+      q: 'On SmolLM2-360M\'s weights, INT8 with a per-channel scale had 10 dB more SQNR than FP8 E4M3 with a per-channel scale. Why?',
+      options: [
+        'Integers are always more accurate than floats',
+        'Weights are bell-shaped with a known per-row maximum, so 255 evenly spaced levels across each row beat 3 bits of relative precision',
+        'E4M3 cannot represent negative numbers',
+        'The INT8 run used more bits per weight',
+      ],
+      answer: 1,
+      explain: 'An evenly spaced grid is ideal when the range is known and there are no outliers. Activations with outlier channels reverse the result.',
+    },
+  ]}
+/>

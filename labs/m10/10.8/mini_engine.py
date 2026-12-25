@@ -244,14 +244,14 @@ class Model:
         self.L, self.H, self.KVH = c["num_hidden_layers"], c["num_attention_heads"], c["num_key_value_heads"]
         self.hd = c["hidden_size"] // self.H
         self.layers = []
-        for l in range(self.L):
+        for l in range(self.L):                               # pop: free each raw tensor as soon as it is used
             p = f"model.layers.{l}."
             self.layers.append(dict(
-                ln1=w[p + "input_layernorm.weight"], ln2=w[p + "post_attention_layernorm.weight"],
-                qkv=torch.cat([w[p + f"self_attn.{n}_proj.weight"] for n in "qkv"]).T.contiguous(),  # fused QKV (8.8)
-                o=w[p + "self_attn.o_proj.weight"].T.contiguous(),
-                gate_up=torch.cat([w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]]).T.contiguous(),
-                down=w[p + "mlp.down_proj.weight"].T.contiguous()))
+                ln1=w.pop(p + "input_layernorm.weight"), ln2=w.pop(p + "post_attention_layernorm.weight"),
+                qkv=torch.cat([w.pop(p + f"self_attn.{n}_proj.weight") for n in "qkv"]).T.contiguous(),  # fused QKV (8.8)
+                o=w.pop(p + "self_attn.o_proj.weight").T.contiguous(),
+                gate_up=torch.cat([w.pop(p + "mlp.gate_proj.weight"), w.pop(p + "mlp.up_proj.weight")]).T.contiguous(),
+                down=w.pop(p + "mlp.down_proj.weight").T.contiguous()))
         self.embed, self.norm = w["model.embed_tokens.weight"], w["model.norm.weight"]
         self.inv_freq = 1.0 / (c["rope_theta"] ** (torch.arange(0, self.hd, 2, dtype=torch.float64, device=self.device) / self.hd))
         # the paged KV cache itself: per layer, num_blocks * BLOCK token slots of [KVH, hd]

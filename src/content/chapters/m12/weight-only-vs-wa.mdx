@@ -1,0 +1,214 @@
+---
+summary: "There are two things to quantize in a linear layer: the weights, which are fixed and known in advance, and the activations, which are computed fresh for every token. Quantizing only the weights saves memory and speeds up memory-bound decode. Quantizing both lets the tensor cores do 8-bit math, which speeds up compute-bound prefill. This chapter explains which scale granularities a matrix multiply allows, shows the outlier channels that make activations hard, and measures both schemes on a real model."
+duration: 25 min
+objectives:
+  - Explain what weight-only (W4A16, W8A16) and weight + activation (W8A8) quantization each speed up, and why
+  - Explain why a weight may have a scale per output channel and an activation a scale per token, but not per input channel
+  - Describe activation outlier channels and why they break per-tensor INT8
+  - Choose between static and dynamic activation scales
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A linear layer computes $Y = XW^\top$: activations $X$ of shape $[M, K]$ (one row per token) times weights $W$ of shape $[N, K]$. Either
+operand can be quantized, and the names say which: **W4A16** means 4-bit weights and 16-bit activations, **W8A8** means 8 bits for both.
+The two choices speed up different things, so this chapter takes them one at a time.
+
+## Weight-only: fewer bytes, same math
+
+Weights are known before the model ever runs, so they can be quantized offline, as carefully as you like ([12.3](/learn/m12/gptq-awq)).
+At run time, a weight-only kernel loads the packed 4- or 8-bit weights, converts them back to FP16 in registers, and then does an ordinary
+FP16 matrix multiply ([12.4](/learn/m12/w4a16-kernel)).
+
+The weights cross the memory bus in 4 bits, but the arithmetic is still FP16. So weight-only quantization helps exactly where reading
+weights is the bottleneck:
+
+- **Decode at small batch is memory-bound** ([3.4](/learn/m03/prefill-vs-decode)): each step streams every weight to do a few FLOPs per
+  byte. Read 4× fewer bytes and the step gets up to 4× faster.
+- **Prefill is compute-bound**: thousands of tokens share each weight read, so bytes don't matter and FLOPs do. Weight-only quantization
+  can't help, and the extra dequantization work can make prefill slightly slower.
+- **Memory** shrinks either way. A 70B model's weights take 140 GB in BF16 and about 37 GB in 4.25-bit INT4. That frees room for the KV
+  cache, and with it for larger batches ([9.1](/learn/m09/kv-cache-size)).
+
+## Weight + activation: 8-bit math
+
+If both operands are 8-bit, the tensor cores can multiply them directly. On A100, INT8 tensor-core throughput is twice FP16's. On H100 and
+Ada GPUs, FP8 is twice BF16's (and on Blackwell, FP4 is twice FP8's). So W8A8 speeds up the compute-bound part, prefill and large-batch
+decode, by up to 2×, and also halves the weight bytes.
+
+The catch is the activations. They are produced fresh for every token, so they have to be quantized on the fly, inside the inference
+loop, with no chance to look at the whole tensor carefully. And they are much harder to quantize than weights.
+
+## Where the scales can go
+
+Here is the constraint that decides every activation scheme. One output element is a dot product along $K$:
+
+$$
+Y_{mn} = \sum_k X_{mk} W_{nk}
+$$
+
+Suppose activations have a scale per row (per token, $s^X_m$) and weights a scale per row (per output channel, $s^W_n$). Both are constant
+along $k$, so they come out of the sum:
+
+$$
+Y_{mn} = s^X_m\, s^W_n \sum_k q^X_{mk}\, q^W_{nk}
+$$
+
+The inner sum is a pure INT8 or FP8 dot product, which the tensor cores compute. The two scales are applied once per output element, in
+the kernel's epilogue, almost for free. But a scale per **input channel** $k$ would sit inside the sum and multiply every term
+differently. The tensor cores can't do that. So the cheap granularities are:
+
+| Operand | Allowed scales | Typical |
+|---|---|---|
+| Weights | per tensor, per output channel ($n$) | per channel |
+| Activations | per tensor, per token ($m$) | per token, computed on the fly |
+
+Group-wise weight scales (12.1) also run along $k$. That is fine for weight-only kernels, which dequantize to FP16 before the multiply,
+and for microscaling hardware, which applies a scale per 16 or 32 values of $k$ inside the instruction
+([12.7](/learn/m12/microscaling-mxfp8-nvfp4)). An ordinary W8A8 GEMM can't use them.
+
+## Activation outliers
+
+Activations have a property weights don't: a few **channels** (fixed positions in the hidden dimension) carry values far larger than all
+the others, for almost every token. Dettmers et al. found that these "outlier features" become systematic in models from about 6.7B
+parameters up (LLM.int8(), 2022), and smaller models have milder versions of them. The lab's first part looks at the input of each linear layer in SmolLM2-360M:
+
+```text title="output (labs/m12/12.2/wa.py, part 1)"
+Part 1: the inputs of each linear layer (4 × 512 tokens), averaged over the 32 layers
+  input of        max ch / median ch  largest |x|  channels > 6× median
+  q, k, v                        19×           10                   7.3
+  o                               5×           10                   0.8
+  gate, up                       16×           28                   2.7
+  down                          144×         3610                  19.5
+  weights, for comparison: the largest |w| in a row is typically 5× the row's median |w|
+```
+
+The input of `down` (the output of SwiGLU, [8.3](/learn/m08/swiglu-mlp)) is the worst: its largest channel is on average 144× the median
+channel, and somewhere in the model one value reaches 3,610. A weight row's largest value is only about 5× its median.
+
+Now quantize that `down` input to INT8 with one scale per tensor. The scale must fit 3,610 into 127 levels, so each level is worth about
+28. The typical activation, a fraction of 1, rounds to zero. Per-token scales help only partly, because the outlier channel is present in
+every token: each token's scale is still set by its own outlier.
+
+## Lab: perplexity under each scheme 🟡
+
+`labs/m12/12.2/wa.py` scores SmolLM2-360M on held-out text (the course's own Module 0–3 chapters) with weights, activations or both
+rounded. Perplexity is the exponent of the average negative log-likelihood per token: lower is better, and a few percent is roughly the
+noise floor of a small model.
+
+```bash
+python labs/m12/12.2/wa.py        # GPU optional; ~30 s on an RTX 3050
+```
+
+```text title="output (part 2)"
+  scheme                                 perplexity   vs FP16
+  FP16 (baseline)                            38.478     +0.0%
+  W8 INT8, per channel                       38.554     +0.2%
+  W8 FP8 E4M3, per channel                   38.967     +1.3%
+  W4 INT4, per channel                       60.331    +56.8%
+  W4 INT4, group 128                         45.841    +19.1%
+  A8 INT8, per tensor                       229.057   +495.3%
+  A8 INT8, per token                         39.871     +3.6%
+  A8 FP8, per tensor                         38.854     +1.0%
+  A8 FP8, per token                          38.685     +0.5%
+  W8A8 INT8 (per channel, per token)         39.918     +3.7%
+  W8A8 FP8 (per channel, per token)          39.208     +1.9%
+  W4A8 (INT4 g128, FP8 per token)            46.177    +20.0%
+```
+
+Reading it from the top:
+
+- **8-bit weights are nearly free.** INT8 per channel costs 0.2%, FP8 1.3%, matching the SQNR order of 12.1.
+- **4-bit weights by plain rounding are not.** Per channel costs 57%, and groups of 128 still cost 19%. Small models are the hardest case
+  for weight quantization (they have no redundancy to spare). [12.3](/learn/m12/gptq-awq) brings this down a lot by rounding smarter.
+- **INT8 activations per tensor fall apart** (+495%). That is the outlier problem above. Per-token scales repair most of it (+3.6%).
+- **FP8 activations barely notice, even per tensor** (+1.0%). FP8's exponent gives it about 18 binades of range, so a 3,610 outlier and a
+  0.1 activation fit under one scale, each with 3 bits of relative precision. This is the practical reason FP8 took over activation
+  quantization once GPUs supported it: no outlier handling, no calibration tricks.
+- **W8A8 FP8 costs 1.9%** for 2× tensor-core throughput on hardware that has it. That is the trade most serving deployments on H100 make.
+- **W4A8 adds almost nothing on top of W4** (20.0% vs 19.1%). Once the weights are 4-bit, the activations are not the weak point.
+
+## Static or dynamic activation scales
+
+A per-token scale has to be computed at run time: find each row's maximum, divide, cast. That is a reduction over the hidden dimension
+for every token entering every linear layer. Kernels fuse it into the previous operation (the RMSNorm or the activation function), so the
+cost is small but not zero.
+
+The alternative is a **static** scale: run a few hundred calibration samples through the model once, record each layer's activation
+maximum, and fix the scale. A static per-tensor scale costs nothing at run time and is exactly what INT8 needs least (one scale for every
+token, outliers included) and FP8 tolerates best. So in practice:
+
+- **FP8**: static or dynamic per-tensor scales both work. Dynamic per-token is the safest default.
+- **INT8**: dynamic per-token scales, plus a trick to move the outliers out of the activations. **SmoothQuant** (Xiao et al., 2022)
+  divides each activation channel by $s_k$ and multiplies the matching weight column by $s_k$. The product $XW^\top$ is unchanged, but the
+  activations become smoother and the weights absorb a little of their range. The $s_k$ are folded into the previous layer's weights,
+  so this costs nothing at run time.
+
+<Callout type="note" title="Who uses what">
+  On an H100, FP8 W8A8 is the default way to quantize a model for throughput: it nearly matches BF16 quality and doubles tensor-core
+  throughput. For single-user latency, where decode is memory-bound, 4-bit weight-only (W4A16) is faster still, because it reads half as
+  many bytes as FP8. On A100, which has no FP8, INT8 W8A8 with SmoothQuant fills the same role. [12.5](/learn/m12/fp8-serving) and
+  [12.6](/learn/m12/quantization-shootout) measure the trade-offs.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Add SmoothQuant to the lab: before quantizing, scale each linear's input channels by $s_k = \max|X_k|^{0.5} / \max|W_{:,k}|^{0.5}$
+     (from calibration data), and multiply the weight columns by $s_k$. How close does INT8 per-tensor get to FP8 per-tensor?
+  2. Quantize the activations of all layers except `down` to INT8 per tensor. How much of the +495% comes from that one layer type?
+  3. Find SmolLM2-360M's outlier channels in the `down` input. Are they the same channel indices in every layer?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 6: choosing a quantization scheme for a vLLM service." />
+  <SourceCard id="MOHITH" note="Weight quantization, and why it helps decode more than prefill." />
+  <SourceCard id="AIR" note="Section 4 of the reading list: the quantization survey and the INT vs FP comparison." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A server runs one user at a time, so every decode step is memory-bound. Which scheme speeds it up most?',
+      options: ['W8A8 FP8', 'W4A16', 'FP16', 'A8 only'],
+      answer: 1,
+      explain: 'Memory-bound decode is limited by bytes of weights read. 4-bit weights are half of FP8\'s bytes. The tensor cores\' 8-bit math speed doesn\'t matter when they are waiting for memory.',
+    },
+    {
+      q: 'Why can activations have one scale per token but not one scale per input channel in a W8A8 GEMM?',
+      options: [
+        'Per-channel scales use too much memory',
+        'A per-token scale is constant along the reduction dimension K, so it factors out of the dot product; a per-input-channel scale multiplies each term differently',
+        'Tokens are processed one at a time',
+        'The tensor cores only support one scale',
+      ],
+      answer: 1,
+      explain: 'Y_mn = s_m s_n Σ_k q_mk q_nk only works if neither scale depends on k.',
+    },
+    {
+      q: 'In the lab, INT8 activations with one scale per tensor raised perplexity by 495%, but FP8 per tensor raised it by only 1%. Why?',
+      options: [
+        'FP8 uses more bits',
+        'Outlier channels force INT8\'s evenly spaced levels to be huge, so normal activations round to zero; FP8\'s exponent covers the outliers and the small values under one scale',
+        'INT8 has no negative numbers',
+        'The FP8 run used calibration',
+      ],
+      answer: 1,
+      explain: 'A 3,610 outlier with 127 INT8 levels makes each level worth about 28. FP8 keeps about 3 bits of relative precision at every magnitude.',
+    },
+    {
+      q: 'What does SmoothQuant change?',
+      options: [
+        'It keeps outlier channels in FP16',
+        'It divides activation channels by a factor and multiplies the matching weight columns by it, moving range from activations into weights without changing the product',
+        'It trains the model to remove outliers',
+        'It uses per-channel activation scales in the GEMM',
+      ],
+      answer: 1,
+      explain: 'X diag(s)⁻¹ · diag(s) Wᵀ = X Wᵀ. The division is folded into the previous layer, so it is free at run time. Keeping outliers in FP16 is LLM.int8().',
+    },
+  ]}
+/>

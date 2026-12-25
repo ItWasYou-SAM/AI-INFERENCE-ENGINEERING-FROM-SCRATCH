@@ -85,8 +85,8 @@ python labs/m00/0.3/check_env.py       # tells you which labs (🟢 🟡 🔴) w
 
 This is an early, growing course:
 
-- ✅ **Written:** Module 0 (0.1–0.3) · Module 1, the LLM forward pass (1.1–1.6) · Module 2, GPU hardware first principles (2.1–2.7) · Module 3, the performance mental model (3.1–3.5) · Module 4, CUDA fundamentals (4.1–4.8) · Module 5, parallel patterns (5.1–5.7) · Module 6, GEMM and memory optimization (6.1–6.9) · Module 7, profiling (7.1–7.5) · Module 8, transformer kernels and compilers (8.1–8.9) · Module 9, KV cache engineering (9.1–9.9) · Module 10, serving engine internals (10.1–10.9) · Module 11, decoding and sampling (11.1–11.6) · 12.7 · Module 13, measurement and benchmarking (13.1–13.6) · Module 14, multi-GPU inference (14.1–14.7) · Module 15, distributed serving and routing (15.1–15.6) · 16.7
-- 📝 **Outlined:** the other 15 chapters, each with its sources already mapped.
+- ✅ **Written:** Module 0 (0.1–0.3) · Module 1, the LLM forward pass (1.1–1.6) · Module 2, GPU hardware first principles (2.1–2.7) · Module 3, the performance mental model (3.1–3.5) · Module 4, CUDA fundamentals (4.1–4.8) · Module 5, parallel patterns (5.1–5.7) · Module 6, GEMM and memory optimization (6.1–6.9) · Module 7, profiling (7.1–7.5) · Module 8, transformer kernels and compilers (8.1–8.9) · Module 9, KV cache engineering (9.1–9.9) · Module 10, serving engine internals (10.1–10.9) · Module 11, decoding and sampling (11.1–11.6) · Module 12, quantization (12.1–12.7) · Module 13, measurement and benchmarking (13.1–13.6) · Module 14, multi-GPU inference (14.1–14.7) · Module 15, distributed serving and routing (15.1–15.6) · 16.7
+- 📝 **Outlined:** the other 9 chapters, each with its sources already mapped.
 
 ## ✎ Built on
 
