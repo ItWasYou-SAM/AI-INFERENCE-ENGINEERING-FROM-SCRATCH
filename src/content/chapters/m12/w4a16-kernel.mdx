@@ -1,0 +1,195 @@
+---
+summary: "A weight-only kernel moves 4-bit weights across the memory bus and does FP16 math, so it should make memory-bound decode up to 4× faster. This chapter writes one in Triton (load the packed codes, unpack, dequantize in registers, multiply on the tensor cores) and measures it against cuBLAS from batch 1 to 1024. It reaches 1.5×, not 4×, and an FP8 weight kernel built the same way reaches 2×. Working out why shows what production kernels like Marlin do differently."
+duration: 30 min
+objectives:
+  - Write a W4A16 matmul kernel (packed layout, unpacking, in-register dequantization, split-K)
+  - Predict the speedup of weight-only quantization at small and large batch from the roofline
+  - Diagnose a dequantizing kernel that is limited by instructions rather than memory
+  - Describe the tricks Marlin uses (offline weight shuffling, LOP3 / magic-number dequantization, async pipelines)
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Weight-only quantization ([12.2](/learn/m12/weight-only-vs-wa)) only pays off if a kernel actually reads 4-bit weights and still feeds the
+tensor cores. This chapter builds that kernel, measures it, and finds out how close it gets to the 4× that the bytes promise.
+
+## What the kernel has to do
+
+$C = AW^\top$, with $A$ of shape $[M, K]$ in FP16 and $W$ of shape $[N, K]$ stored as 4-bit codes with an FP16 scale and zero point per
+group of 128 input values ([12.1](/learn/m12/number-formats)). For each tile of $C$ the kernel loops over $K$ and, at each step:
+
+1. loads a tile of $A$ (FP16), as any GEMM does ([6.1](/learn/m06/tiled-matmul));
+2. loads the packed weights for that tile: eight 4-bit codes per 32-bit word;
+3. **unpacks** each code with a shift and a mask;
+4. **dequantizes** it in registers: $w = (\text{code} - z) \cdot s$, in FP16;
+5. multiplies the two FP16 tiles on the tensor cores and accumulates in FP32.
+
+Only step 2 touches the weights in memory, and it reads a quarter of the bytes FP16 would. Steps 3 and 4 are extra arithmetic that an
+FP16 GEMM doesn't do.
+
+**Layout.** The codes are packed along $K$: `qweight` has shape $[K/8, N]$, and word $(k/8, n)$ holds the codes for $k$ to $k+7$ of output
+column $n$, code $k \bmod 8$ in bits $4(k \bmod 8)$ to $4(k \bmod 8)+3$. Packing along $K$ means the eight codes in one word belong to the
+same dot product, and adjacent threads (adjacent $n$) read adjacent words, so loads coalesce ([4.7](/learn/m04/coalesced-vs-strided)).
+
+```python
+# labs/m12/w4a16.py: the inner loop of _w4a16_kernel
+for k0 in range(pid_k * k_per, (pid_k + 1) * k_per, BK):
+    rk = k0 + tl.arange(0, BK)
+    a = tl.load(A + rm[:, None] * K + rk[None, :], mask=rm[:, None] < M, other=0.0)
+    packed = tl.load(QW + (rk[:, None] // 8) * N + rn[None, :])        # [BK, BN] int32; each loaded 8 times, from L1
+    code = (packed >> ((rk[:, None] % 8) * 4)) & 0xF                    # unpack: shift, mask
+    g = k0 // G                                                         # BK divides G: one group per tile
+    s = tl.load(S + g * N + rn)
+    z = tl.load(Z + g * N + rn)
+    w = (code.to(tl.float16) - z[None, :]) * s[None, :]                 # dequantize in registers
+    acc += tl.dot(a, w)
+```
+
+**Split-K.** At decode, $M$ is 1 to 16, so $C$ has only $N / B_N$ tiles. For a layer with $N = 2048$ and $B_N = 64$ that is 32 tiles,
+barely enough for 20 SMs and nowhere near enough to hide memory latency. The kernel can also split the $K$ loop across `SPLIT_K` programs
+that add their partial sums into $C$ atomically, multiplying the parallelism. Triton's autotuner picks tile sizes and the split for each
+bucket of $M$.
+
+The FP8 version (`_w8a16_kernel`, for [12.5](/learn/m12/fp8-serving)) is the same loop with a different step 3: this GPU has no FP8
+conversion instruction, so it moves E4M3's sign and 7 magnitude bits into FP16's bit positions with two masks and a shift, and folds the
+exponent-bias difference ($2^8$) into the per-channel scale. That is how vLLM's FP8 Marlin path runs FP8 weights on Ampere.
+
+## What to expect
+
+At $M = 1$ the FP16 GEMM is completely memory-bound: 2 FLOPs per 2-byte weight. INT4 with groups of 128 is 4.25 bits per weight, so the
+ideal speedup is $16 / 4.25 = 3.8\times$. FP8 with a per-channel scale is 8 bits, an ideal $2\times$.
+
+As $M$ grows, each weight read is shared by more rows of $A$, and the GEMM's arithmetic intensity grows with it
+([3.2](/learn/m03/arithmetic-intensity)). Past the ridge point it becomes compute-bound, the weight bytes stop mattering, and a
+weight-only kernel can only lose: it does the same FP16 math plus the dequantization.
+
+## Lab: W4A16 and W8A16 against cuBLAS 🔴
+
+`labs/m12/12.4/bench.py` first checks both kernels against a matmul with the dequantized weights, then times them against PyTorch's FP16
+`A @ W` (cuBLAS) on the linear layers of SmolLM2-1.7B and a Llama-3-8B-sized layer. Every call reads its weights from DRAM: the script
+cycles through more copies of the weights than fit in the 2 MB L2.
+
+```bash
+python labs/m12/12.4/bench.py           # needs an NVIDIA GPU and Triton
+```
+
+```text title="output (RTX 3050 Laptop, ~168 GB/s; excerpt)"
+correctness: both kernels match a matmul with the dequantized weights
+             (max error < 0.2% of max |C|)
+
+                          µs per call           vs FP16        W4
+layer            M     FP16    W4A16    W8A16     W4     W8  GB/s
+1.7B gate_up     1    435.6    282.5    217.4  1.54×  2.00×    63
+1.7B gate_up    16    465.5    329.7    269.4  1.41×  1.73×    54
+1.7B gate_up    64    457.5    552.1    328.9  0.83×  1.39×    32
+1.7B gate_up   256   1111.3   1589.1   1274.2  0.70×  0.87×    11
+1.7B gate_up  1024   4611.9   7020.2   5494.7  0.66×  0.84×     3
+
+8B gate_up       1   1460.7    999.0    740.1  1.46×  1.97×    62
+8B gate_up      16   1489.1   1157.6    826.9  1.29×  1.80×    54
+8B gate_up      64   1561.3   1899.6   1092.1  0.82×  1.43×    33
+8B gate_up     256   3771.6   5340.7   4328.5  0.71×  0.87×    12
+8B gate_up    1024  16369.4  24049.7  18289.5  0.68×  0.90×     3
+```
+
+The other four shapes (1.7B qkv, o and down, 8B down) follow the same pattern: W4A16 is 1.4–1.6× faster at $M \le 16$, about 0.8× at
+$M = 64$, and 0.6–0.8× at prefill sizes; W8A16 is 1.5–2.1× faster at $M \le 16$.
+
+- **W8A16 gets its full 2×.** At $M = 1$ on the 8B layer it moves 117 MB in 740 µs: 159 GB/s, the same as cuBLAS's 161 GB/s on the FP16
+  weights. It reads half the bytes at the same bandwidth. That kernel is memory-bound, as intended.
+- **W4A16 gets 1.5×, not 3.8×.** It moves 62 MB in 999 µs: 62 GB/s, well under half the bandwidth. Something other than memory limits it.
+- **The crossover comes early.** By $M = 64$ W4A16 is slower than FP16, and at prefill sizes it loses 25–35%. W8A16 holds on longer
+  because its dequantization is cheaper.
+
+## Why the INT4 kernel is instruction-bound
+
+Count the work per weight. The FP8 path does two masks, a shift and a free bitcast per byte, and each byte is loaded once. The INT4 path
+does a shift, a mask, an integer-to-float conversion, a subtraction and a multiplication per code, and it loads each 32-bit word **eight
+times**: `packed` is a $[B_K, B_N]$ tile in which eight consecutive rows hold the same word (the comment in the code says so). Those
+repeated loads hit L1, but they still cost load instructions and L1 bandwidth.
+
+At $M = 1$ the tensor cores have almost nothing to do: one multiply-add per weight, spread over a whole warp's MMA. The unpacking runs on
+the ordinary integer and FP16 ALUs, which on a 20-SM laptop GPU can't keep up with 336 billion weights per second (168 GB/s of 4-bit
+codes). The kernel runs out of instruction throughput before it runs out of memory bandwidth. On a big datacenter GPU the balance is
+different (more SMs per GB/s), but the same kernel would still waste most of its potential.
+
+## What production kernels do: Marlin
+
+Marlin (Frantar et al., 2024, now used by vLLM for GPTQ, AWQ and FP8 weights on NVIDIA GPUs) reaches close to the ideal ~3.9× up to
+batch sizes of about 16–32. The main differences from the kernel above:
+
+- **Weights shuffled offline.** The packed weights are rearranged once, at load time, into exactly the order in which each thread will
+  consume them in its tensor-core fragments. Every 32-bit load then delivers eight codes that thread actually needs, with no repeated
+  loads and no shuffling in registers ([4.7](/learn/m04/coalesced-vs-strided) mentioned this).
+- **Dequantization in two instructions per pair.** OR a 4-bit code into the low mantissa bits of the FP16 number 1024 (bit pattern
+  `0x6400`). Because FP16's step at 1024 is exactly 1, the result *is* $1024 + \text{code}$, with no conversion instruction. A single
+  fused multiply-add then computes $(x - 1024 - z) \cdot s$. One `LOP3` instruction does the masking and OR-ing for two codes packed into a
+  `half2`, so a pair of weights costs about two instructions.
+- **Asynchronous pipelines.** Weight tiles stream from global memory into shared memory with `cp.async` several stages ahead
+  ([6.6](/learn/m06/latency-hiding-ilp)), so memory and math overlap fully, and the scales are applied as late as possible.
+
+The lesson generalizes beyond INT4: a kernel that reads compressed data is only as fast as its decompression. Low-bit formats move the
+bottleneck from memory to instructions unless the unpacking is designed as carefully as the data layout.
+
+<Callout type="note" title="Exercises">
+  1. Replace the shift / mask / convert / subtract / multiply with the magic-number trick: `(code | 0x6400)` bitcast to FP16, then one
+     multiply-add with precomputed $-(1024 + z)\,s$. How much faster is $M = 1$?
+  2. Remove the repeated loads: load a $[B_K/8, B_N]$ tile of words once and expand it to $[B_K, B_N]$ codes in registers
+     (`tl.reshape` / `tl.interleave`). What happens to the W4 weight GB/s column?
+  3. From the table, find the $M$ at which each kernel's time equals FP16's on the 8B layer. Explain why W8A16's crossover is larger.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="CUDA100" note="Days 29, 51 and 53: quantized and low-precision kernels." />
+  <SourceCard id="FREGLY" note="Low-precision tensor-core paths and dequantization in kernels." />
+  <SourceCard id="AIR" note="Section 4 of the reading list: Gemlite and the low-bit kernel write-ups." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What is the ideal decode (M = 1) speedup of INT4 weights with an FP16 scale and zero point per group of 128 over FP16 weights?',
+      options: ['2×', '3.8×', '4×', '16×'],
+      answer: 1,
+      explain: '16 bits ÷ 4.25 bits ≈ 3.8×, if the kernel is memory-bound like the FP16 one.',
+    },
+    {
+      q: 'In the lab, the W8A16 kernel moved its weights at 159 GB/s but the W4A16 kernel at only 62 GB/s. What limits the W4A16 kernel?',
+      options: [
+        'DRAM bandwidth',
+        'Instruction throughput: unpacking, converting and scaling each code, plus loading each packed word 8 times, costs more ALU work than the GPU can do at full bandwidth',
+        'The tensor cores',
+        'The size of the L2 cache',
+      ],
+      answer: 1,
+      explain: 'A memory-bound kernel would move bytes at close to the DRAM peak, as the FP8 one does. The INT4 one is starved for instructions.',
+    },
+    {
+      q: 'Why is a weight-only kernel slower than FP16 at prefill (M = 1024)?',
+      options: [
+        'It reads more bytes',
+        'The GEMM is compute-bound there, so fewer weight bytes don\'t help, and the dequantization is extra work on top of the same FP16 math',
+        'Prefill can\'t use the tensor cores',
+        'Split-K is disabled at large M',
+      ],
+      answer: 1,
+      explain: 'Past the ridge point bytes stop mattering. W8A8 (8-bit math) is what speeds up prefill.',
+    },
+    {
+      q: 'Marlin ORs a 4-bit code into the bit pattern 0x6400. What does that achieve?',
+      options: [
+        'It compresses the code further',
+        '0x6400 is FP16 1024, whose mantissa step is 1, so the result is exactly 1024 + code: an integer-to-float conversion without a conversion instruction',
+        'It sets the sign bit',
+        'It swaps the code\'s bytes',
+      ],
+      answer: 1,
+      explain: 'A fused multiply-add then subtracts 1024 + zero and applies the scale. Two instructions per pair of weights.',
+    },
+  ]}
+/>

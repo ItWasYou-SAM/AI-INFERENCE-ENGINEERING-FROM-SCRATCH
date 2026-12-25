@@ -1,0 +1,183 @@
+---
+summary: "FP8 is the default way to quantize a model for serving on H100-class GPUs: weights and activations in E4M3, math on the FP8 tensor cores, and often an FP8 KV cache on top. But 'FP8' covers several schemes that differ in where the scales go and when they are computed. This chapter lays them out, explains what each costs at run time, measures their quality on a real model, and shows what an engine does on a GPU without FP8 tensor cores."
+duration: 25 min
+objectives:
+  - Name the common FP8 schemes (per-tensor static, per-tensor dynamic, per-channel + per-token, block-wise) and what each costs at run time
+  - Explain what an FP8 KV cache saves and what its scales are for
+  - Say what an engine does with an FP8 checkpoint on a GPU without FP8 tensor cores
+  - Read an FP8 quality comparison and pick a scheme
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[12.2](/learn/m12/weight-only-vs-wa) found that FP8 activations survive even one scale per tensor, thanks to FP8's exponent. That is why FP8
+W8A8 became the standard serving format once Ada (sm_89) and Hopper (sm_90) GPUs added FP8 tensor cores: it halves the weight bytes like
+any 8-bit format, doubles tensor-core throughput over BF16, and costs about as much quality as INT8 weights alone. This chapter is about
+the choices inside "FP8".
+
+## The schemes
+
+Every FP8 linear layer stores E4M3 weights with some scales, quantizes its input activations to E4M3 with some scales, runs an FP8 GEMM, and
+multiplies the FP32 accumulator by both scales in the epilogue. The schemes differ only in the scales:
+
+| Scheme | Weight scales | Activation scales | Where you meet it |
+|---|---|---|---|
+| Per-tensor, static | 1 per matrix | 1 per layer, calibrated offline | early FP8 checkpoints (AutoFP8, TensorRT-LLM) |
+| Per-tensor, dynamic | 1 per matrix | 1 per layer, computed for each batch | vLLM's `--quantization fp8` on a BF16 model |
+| Per-channel + per-token | 1 per output row | 1 per token, computed on the fly | llm-compressor's `FP8_DYNAMIC` |
+| Block-wise | 1 per 128 × 128 block | 1 per token per 128 channels | DeepSeek-V3, Qwen3 FP8 checkpoints |
+
+Two costs separate them:
+
+- **Dynamic scales cost a reduction.** Before the GEMM, the kernel needs each token's (or the whole batch's) maximum. Per token, that's a
+  row-wise max that can be fused into the previous kernel (the RMSNorm or the SwiGLU). Per tensor, it's a reduction over the whole batch,
+  which needs a separate pass or an atomic, and the GEMM has to wait for it. A static scale costs nothing, but it is only as good as the
+  calibration data: a value above the calibrated maximum is clipped.
+- **Block-wise scales need different math.** A scale that changes along $K$ every 128 values can't be factored out of the dot product
+  ([12.2](/learn/m12/weight-only-vs-wa)'s constraint). Hopper kernels for DeepSeek-V3's format (DeepGEMM, and CUTLASS's blockwise GEMMs) run
+  a separate FP8 MMA for each 128-wide slice of $K$ and apply the scales when adding each partial result into an FP32 accumulator on the CUDA
+  cores. That also fixes a Hopper quirk the DeepSeek-V3 report describes: the FP8 tensor cores accumulate in reduced precision, so long
+  dot products need promoting to FP32 periodically anyway. Blackwell does block scaling in hardware ([12.7](/learn/m12/microscaling-mxfp8-nvfp4)).
+
+## The FP8 KV cache
+
+The KV cache is a separate choice from the weights. Storing K and V in FP8 halves the cache's bytes, so the same memory holds twice as many
+tokens: twice the batch, or twice the context, at the same quality budget ([9.1](/learn/m09/kv-cache-size), and
+[9.6](/learn/m09/kv-cache-quantization) for the general case). It also halves the bytes the attention kernel reads at every decode step,
+which matters most for long contexts, where attention rather than the weights dominates the step.
+
+In vLLM it's `--kv-cache-dtype fp8` (E4M3; E5M2 is also offered). Each layer gets a scale for K and one for V. A checkpoint can carry
+calibrated scales; without them the engine falls back to a default, which works because K and V are usually well inside E4M3's range.
+Attention then either dequantizes K and V back to BF16 inside the kernel (FlashAttention-style kernels on any GPU), or, on Hopper and later,
+can run the attention matmuls themselves in FP8.
+
+## What happens without FP8 tensor cores
+
+Ampere GPUs (A100, RTX 30-series) have no FP8 instructions at all. An engine handed an FP8 checkpoint on them falls back to **weight-only**:
+vLLM's FP8 Marlin kernel reads the E4M3 weights, converts them to FP16 in registers, and runs an FP16 GEMM. The activations stay FP16. That
+keeps the memory saving and the decode speedup, and gives up the 2× math.
+
+[12.4](/learn/m12/w4a16-kernel)'s W8A16 kernel is exactly that fallback, and on this course's RTX 3050 it measured:
+
+```text title="output (labs/m12/12.4/bench.py, the W8A16 column, M = 1)"
+layer             M   FP16 µs  W8A16 µs  W8 speedup
+1.7B qkv          1     169.8      86.7       1.96×
+1.7B gate_up      1     435.6     217.4       2.00×
+1.7B down         1     221.4     109.1       2.03×
+8B gate_up        1    1460.7     740.1       1.97×
+8B down           1     760.2     372.7       2.04×
+```
+
+The full 2× at decode, falling to 0.84–0.9× at prefill sizes. On an H100 running real W8A8, the prefill side flips to a speedup as well.
+
+## Lab: FP8 schemes on SmolLM2-360M 🟡
+
+The FP8 throughput numbers need an sm_89+ GPU, which this course's hardware doesn't have; they are tracked in
+[issue #18](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/18). What any GPU (or a CPU) can measure is what each
+scheme's rounding does to quality. `labs/m12/12.5/fp8_schemes.py` casts weights, activations and K/V to `torch.float8_e4m3fn` and back,
+exactly as each scheme would, and computes in FP16:
+
+```bash
+python labs/m12/12.5/fp8_schemes.py        # GPU optional; ~25 s on an RTX 3050
+```
+
+```text title="output (labs/m12/12.5/fp8_schemes.py)"
+SmolLM2-360M on cuda; static scales from 8,192 calibration tokens, perplexity over 18,432
+
+  weights               activations               KV cache   perplexity   vs FP16
+  FP16                  FP16                      FP16           38.478     +0.0%
+  per tensor            static, per tensor        FP16           39.430     +2.5%
+  per tensor            dynamic, per tensor       FP16           39.364     +2.3%
+  per channel           dynamic, per token        FP16           39.208     +1.9%
+  128 × 128 blocks      dynamic, 1 × 128          FP16           38.877     +1.0%
+  FP16                  FP16                      FP8            38.716     +0.6%
+  per channel           dynamic, per token        FP8            39.462     +2.6%
+
+  largest static scale: layer 3 'down', calibrated max |x| = 3544; anything above that is clipped to it
+```
+
+- **Every scheme is within a few percent of FP16**, even the crudest one. On a 360M model, which is much more fragile than a 7B+ model,
+  that's a strong result. Larger models typically lose well under 1% on benchmarks with any of these.
+- **Static versus dynamic per-tensor scales barely differ** (2.5% vs 2.3%). The calibration saw a maximum of 3,544 in the worst layer, and
+  that was enough. Static scales save the reduction for almost no quality, which is why they were the first FP8 format.
+- **Finer scales help steadily**: per-channel + per-token takes it to 1.9%, and block-wise to 1.0%. Block-wise wins because 128 × 128 blocks
+  are finer than whole rows for the weights, and 1 × 128 groups isolate an outlier channel from the other 127 groups of the same token.
+- **The FP8 KV cache costs 0.6%** on its own and stacks roughly additively with weights and activations (2.6% for everything in FP8). For
+  half the KV memory, that's usually an easy trade.
+
+<Callout type="note" title="Picking a scheme">
+  For a new deployment on Hopper or Ada: an FP8 checkpoint with per-channel weights and dynamic per-token activations, from llm-compressor,
+  is the safe default. If the model publisher ships a block-wise FP8 checkpoint (DeepSeek, Qwen), use it: it was the format the model was
+  validated in. Add `--kv-cache-dtype fp8` when you need more concurrency or longer contexts. On A100, the same FP8 checkpoint still saves
+  memory and speeds up decode through the weight-only fallback, but INT8 W8A8 or 4-bit weights ([12.6](/learn/m12/quantization-shootout))
+  may serve you better.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Make the static scales worse: calibrate on 2 sequences instead of 16, or on unrelated text. When does static start losing clearly to
+     dynamic?
+  2. Run block-wise FP8 with 64 × 64 and 256 × 256 blocks. How much quality does block size buy, and how many scales per weight does each
+     cost?
+  3. Quantize only K to FP8 and leave V in FP16, then the reverse. Which one is more sensitive, and why might that be? (Hint: K goes through
+     a softmax.)
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 6: FP8 weights, activations and KV cache in a vLLM service." />
+  <SourceCard id="FREGLY" note="FP8 tensor cores on Hopper and the precision of their accumulation." />
+  <SourceCard id="AIR" note="Section 4 of the reading list: the FP8 and low-precision serving write-ups." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What does a static per-tensor activation scale save compared with a dynamic one, and what does it risk?',
+      options: [
+        'It saves memory; it risks overflow in the weights',
+        'It saves the run-time max reduction before each GEMM; activations above the calibrated maximum are clipped',
+        'It saves tensor-core work; it risks lower throughput',
+        'Nothing; they are the same',
+      ],
+      answer: 1,
+      explain: 'The scale is fixed from calibration data, so nothing is computed at run time. In the lab the cost was only 0.2 points over dynamic.',
+    },
+    {
+      q: 'Why can\'t a block-wise FP8 GEMM simply apply its scales in the epilogue, like a per-channel one?',
+      options: [
+        'Block scales are too large',
+        'The scales change along the reduction dimension K every 128 values, so they don\'t factor out of the dot product; each 128-wide slice is multiplied separately and scaled as it is accumulated',
+        'Epilogues can\'t read scales',
+        'Block-wise scales are only for activations',
+      ],
+      answer: 1,
+      explain: 'Only scales that are constant along K (per output channel, per token) can be applied once per output element.',
+    },
+    {
+      q: 'What does an FP8 KV cache buy, independently of the weight format?',
+      options: [
+        'Faster GEMMs',
+        'Half the KV bytes: twice the tokens in the same memory, and half the bytes read by attention at every decode step',
+        'Smaller weights',
+        'Lower time-to-first-token for short prompts',
+      ],
+      answer: 1,
+      explain: 'More concurrency or longer contexts, and faster attention where it dominates (long contexts). In the lab it cost 0.6% perplexity.',
+    },
+    {
+      q: 'An FP8 checkpoint is served on an A100, which has no FP8 tensor cores. What does vLLM do?',
+      options: [
+        'Refuses to load it',
+        'Runs it weight-only: FP8 weights are converted to FP16 in registers (FP8 Marlin) and the math is FP16',
+        'Emulates FP8 tensor cores in software at the same speed',
+        'Converts it to INT8 W8A8',
+      ],
+      answer: 1,
+      explain: 'Memory and decode speed are kept (the lab\'s W8A16 kernel measured 2×); the 2× math throughput is not.',
+    },
+  ]}
+/>

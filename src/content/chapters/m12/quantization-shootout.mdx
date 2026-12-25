@@ -1,0 +1,164 @@
+---
+summary: "This chapter puts the whole module on one scale: the same 1.7B model in FP16, FP8 and INT4, on a real engine, measured for speed and quality. FP8 wins on this machine. It is faster than INT4, although it moves twice the bytes, and loses less quality. The interesting part is why, because on a datacenter GPU with production kernels one of those two results flips."
+duration: 35 min
+objectives:
+  - Measure decode and prefill speed of a quantized model at several batch sizes, and explain the trend
+  - Compare quantization schemes by quality with a method that isn't confused by speed
+  - Explain why fewer bytes don't always mean a faster model
+  - Choose a format for a deployment from its batch size, hardware and quality budget
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+So far the module has looked at one thing at a time: rounding error ([12.1](/learn/m12/number-formats)), activations ([12.2](/learn/m12/weight-only-vs-wa)), better rounding ([12.3](/learn/m12/gptq-awq)), and kernels ([12.4](/learn/m12/w4a16-kernel),
+[12.5](/learn/m12/fp8-serving)). A deployment gets all of them at once. The question is a practical one: **which format should I serve?**
+
+## The setup
+
+- **Model**: SmolLM2-1.7B-Instruct, the largest in the family that fits in 6 GB in FP16.
+- **Engine**: the Module 10 mini engine, with every linear layer replaced by a quantized one that runs the kernels of 12.4.
+- **Formats**: FP16; FP8 weights computed in FP16 (W8A16); INT4 weights in groups of 128 (W4A16).
+
+Speed and quality are measured **separately**, for a reason. Speed depends only on the format: a GPTQ checkpoint and a naively rounded one contain the same number of bits and run equally fast. Quality depends only on the values, so it can be measured with fake quantization, without a fast kernel.
+
+```bash
+python labs/m12/12.6/shootout.py --speed        # GPU with 6 GB and Triton; about a minute
+python labs/m12/12.6/shootout.py --quality      # several minutes, most of them for GPTQ
+```
+
+## Speed
+
+```text title="output (RTX 3050 6GB Laptop, sm_86)"
+Part 2: SmolLM2-1.7B on the 10.8 mini engine, NVIDIA GeForce RTX 3050 6GB Laptop GPU
+  linear weights      GB          decode B=1          decode B=4         decode B=16   prefill 1024
+  FP16              3.22   28.0 ms   36 tok/s   32.1 ms  124 tok/s   47.5 ms  337 tok/s         283 ms
+  FP8 (W8A16)       1.61   16.7 ms   60 tok/s   22.9 ms  174 tok/s   38.8 ms  412 tok/s         319 ms
+  INT4 (W4A16)      0.86   19.9 ms   50 tok/s   24.8 ms  161 tok/s   40.4 ms  396 tok/s         388 ms
+  decode: step time, and tokens per second over the whole batch; prefill: time for the whole prompt
+  FP8 vs FP16: decode 1.67×, 1.40×, 1.22×; prefill 0.89×
+  INT4 vs FP16: decode 1.41×, 1.29×, 1.17×; prefill 0.73×
+```
+
+**Decode gets faster, but not in proportion to the bytes.** FP8 halves the weights and gives 1.67× at batch 1, not 2×. Reading 3.22 GB at this GPU's 168 GB/s takes 19 ms, and the FP16 step takes 28. The other 9 ms are kernel launches, norms, attention and sampling, which quantization doesn't touch. Subtract them and FP8 is close to 2×.
+
+**INT4 is slower than FP8**, with half as many bytes to read. This isn't what the theory of memory-bound decode predicts, and [12.4](/learn/m12/w4a16-kernel) found the cause. Our INT4 kernel moves only about 60 GB/s of weights, well below the memory's limit, because it is busy *unpacking* them. The bottleneck has moved from memory to integer instructions.
+
+**The gain shrinks as the batch grows**: from 1.67× at batch 1 to 1.22× at 16. The weights are read once per step, whatever the batch. What grows is the arithmetic and the KV reads, and neither gets cheaper.
+
+**Prefill gets slower.** It is limited by compute, and the kernel now has extra work: dequantize, then do the same FP16 math. INT4 needs 37% more time for a 1,024-token prompt. Weight-only quantization makes TTFT *worse*.
+
+## Quality
+
+```text title="output"
+Part 1: SmolLM2-1.7B perplexity over 18,432 held-out tokens (lower is better)
+  scheme                             perplexity   vs FP16
+  FP16                                   26.980     +0.0%
+  W8A16 FP8, per channel                 27.339     +1.3%
+  W8A8 FP8 (dynamic, per token)          27.469     +1.8%
+  W4A16 INT4 g128, RTN                   32.680    +21.1%
+  W4A16 INT4 g128, GPTQ                  28.625     +6.1%
+```
+
+- **FP8 is nearly free**: 1.3% with quantized weights, and 1.8% with activations as well.
+- **INT4 needs a good method.** Plain rounding costs 21%. GPTQ brings that down to 6%, for the same bytes and the same speed. Nobody should serve RTN at 4 bits.
+- **Size helps less than you might hope.** The 360M model of 12.3 lost 6.4% with the same GPTQ settings, and this one loses 6.1%.
+
+Perplexity is sensitive, which makes it good for *ranking* schemes. It doesn't tell you whether your application still works. For that, run your own evaluation on the exact checkpoint you plan to serve.
+
+## Reading the result
+
+On this machine FP8 is faster than INT4 *and* more accurate. INT4 wins only on memory: 0.75 GB less, which on a 6 GB card is a lot of KV cache.
+
+Don't generalize from that. Two things about this setup are unusual:
+
+1. **The INT4 kernel is a teaching kernel.** It is readable Triton. Production kernels such as Marlin use hand-tuned unpacking and overlap it with memory reads, so they come much closer to the 4× that the bytes allow.
+2. **The GPU has no FP8 tensor cores.** On Hopper or Ada, FP8 weights *and* activations run on hardware with twice the FP16 throughput, so prefill gets faster and not slower.
+
+<Callout type="insight">
+  "INT4 is faster than FP8" is a statement about a kernel, a GPU and a batch size. The number of bits sets the limit. The kernel decides how much of it you get.
+</Callout>
+
+## On a datacenter GPU
+
+From the reasoning in this module, an 8B model on an H100 with production kernels should behave like this:
+
+| | BF16 | FP8 (W8A8) | INT4 (W4A16) |
+|---|---|---|---|
+| Decode at batch 1–8 | 1× | almost 2× | fastest, 2.5–3.5× |
+| Decode at large batch | 1× | fastest | gain shrinks, may fall below 1× |
+| Prefill, TTFT | 1× | up to 2× faster | slightly slower |
+| Quality | reference | about the same | small loss with GPTQ or AWQ |
+| Weight memory | 16 GB | 8 GB | 4–5 GB |
+
+These are **predictions**, not measurements. [Issue #19](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/19) has the commands to test them with vLLM on a 24 GB or larger GPU.
+
+## Choosing
+
+1. **Ada or Hopper GPU, many users**: FP8. It speeds up both phases at almost no loss. This is the default for production.
+2. **One user, or a model that barely fits**: INT4 with GPTQ or AWQ. Local assistants and small GPUs live here.
+3. **Long prompts and short answers** (RAG, classification): FP8 if the hardware has it, otherwise stay in BF16. Weight-only formats slow down the part that dominates.
+4. **A100 or older**: BF16 or INT8 for throughput, and weight-only formats for memory and small batches.
+5. **Blackwell**: also consider FP4 formats with hardware support ([12.7](/learn/m12/microscaling-mxfp8-nvfp4)).
+
+Then measure, on your prompts, at your batch size, with a quality check of your own. This chapter's table took minutes to make and contradicted the obvious guess.
+
+<Callout type="note" title="Exercises">
+  1. Estimate the fixed cost per step from the FP16 and FP8 rows at batch 1. What decode speed would a perfect INT4 kernel reach on this GPU?
+  2. Run the speed test with a context of 2,048 tokens in place of 256. Do the speedups grow or shrink, and why?
+  3. Quantize everything except the first and the last two layers with INT4 RTN. How much of the 21% comes back, and for how many bytes?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 6: serving quantized variants and comparing them." />
+  <SourceCard id="MOHITH" note="Weight quantization and what it does to decode." />
+  <SourceCard id="CUDA100" note="Days 29, 51 and 53: quantized matmul kernels." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the lab, INT4 weights were half the size of FP8 weights, but decode was slower. Why?',
+      options: [
+        'INT4 loses too much quality',
+        'The INT4 kernel is limited by unpacking 4-bit values, not by memory bandwidth',
+        'INT4 weights don\'t fit in the L2 cache',
+        'The GPU throttled',
+      ],
+      answer: 1,
+      explain: 'It moved about 60 GB/s of weights on a GPU that can read 168 GB/s. Fewer bytes only help while memory is the bottleneck.',
+    },
+    {
+      q: 'Why does the decode speedup of FP8 fall from 1.67× at batch 1 to 1.22× at batch 16?',
+      options: [
+        'FP8 can\'t be batched',
+        'The weights are read once per step for any batch, while arithmetic and KV reads grow with the batch and aren\'t reduced',
+        'The larger batch uses FP16',
+        'The KV cache overflows',
+      ],
+      answer: 1,
+      explain: 'Quantized weights shrink one part of the step. The larger the other parts, the smaller the effect.',
+    },
+    {
+      q: 'Why can quality be measured without a fast INT4 kernel?',
+      options: [
+        'Quality doesn\'t matter for INT4',
+        'The output depends only on the rounded values, so they can be stored and computed in FP16',
+        'Perplexity ignores the weights',
+        'All INT4 methods have the same quality',
+      ],
+      answer: 1,
+      explain: 'Fake quantization gives the same numbers. Likewise, speed can be measured with any INT4 values.',
+    },
+    {
+      q: 'You serve long documents with short answers on a GPU without FP8 tensor cores. What does weight-only INT4 do to TTFT?',
+      options: ['Improves it by 4×', 'Makes it worse, because prefill is compute-bound and dequantization is extra work', 'Nothing', 'Improves it by 2×'],
+      answer: 1,
+      explain: 'Prefill took 388 ms against 283 ms in the lab.',
+    },
+  ]}
+/>

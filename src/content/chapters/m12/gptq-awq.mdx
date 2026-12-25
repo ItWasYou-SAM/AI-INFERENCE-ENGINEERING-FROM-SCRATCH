@@ -1,0 +1,224 @@
+---
+summary: "Round-to-nearest makes each weight as close as possible to its original. That is the wrong goal: what matters is the layer's output on real inputs. GPTQ rounds one input column at a time and pushes each rounding error onto the columns not yet rounded, using the inputs' second moments. AWQ notices that the weights multiplying large activations matter most and scales them up before rounding. This chapter derives both, implements them in about 60 lines, and measures them against plain rounding at 4 and 3 bits."
+duration: 30 min
+objectives:
+  - State the layer-wise objective that GPTQ and AWQ both minimize, and why it differs from weight error
+  - Explain GPTQ's column-by-column error compensation and the role of the inverse Hessian
+  - Explain AWQ's per-channel scaling and why it needs no change at run time
+  - Read a quantization comparison and say when each method is the better choice
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[12.2](/learn/m12/weight-only-vs-wa) rounded SmolLM2-360M's weights to INT4 with groups of 128 and lost 19% in perplexity. Rounding to
+nearest makes every weight as close as possible to its original value, independently of all the others. That treats a weight that
+multiplies an activation of 0.01 the same as one that multiplies an activation of 100, and it never lets one weight's error be
+cancelled by another's. Both methods in this chapter fix that by looking at the data the layer actually sees.
+
+## The right objective
+
+A linear layer receives inputs $X$ ($[T, K]$, one row per token) and computes $XW^\top$. What we want to preserve is that output, not $W$
+itself. For a quantized $\hat{W}$ the layer-wise objective is
+
+$$
+\min_{\hat{W}} \;\big\| X W^\top - X \hat{W}^\top \big\|_F^2
+$$
+
+subject to every entry of $\hat{W}$ lying on the quantization grid. $X$ comes from a small **calibration set**: a few hundred sequences
+of ordinary text run through the model. Each output row of $W$ is independent in this objective, and for one row $w$ it expands to
+
+$$
+(w - \hat{w})\, H\, (w - \hat{w})^\top, \qquad H = X^\top X
+$$
+
+$H$ is $[K, K]$: the second moments of the layer's inputs, up to a factor of 2 the Hessian of the objective. Its diagonal says how large
+each input channel's activations are; its off-diagonal terms say which input channels move together. Round-to-nearest minimizes this
+only if $H$ is the identity, that is, only if every input channel is equally large and uncorrelated with the others. Real activations are
+nothing like that (12.2's outlier channels).
+
+## GPTQ: round one column, fix the rest
+
+GPTQ (Frantar et al., 2022) builds on Optimal Brain Quantization. It quantizes the weight matrix **one input column at a time**. After
+rounding column $i$, the error it introduced, $w_i - \hat{w}_i$, can be partly cancelled by adjusting the columns that haven't been
+rounded yet, because $H$ says how those columns' inputs correlate with column $i$'s. The optimal adjustment is
+
+$$
+\delta_{i+1:} \;=\; -\,\frac{w_i - \hat{w}_i}{[H^{-1}]_{ii}}\; [H^{-1}]_{i,\,i+1:}
+$$
+
+Then column $i+1$ is rounded (with its updated values), its error is pushed onto columns $i+2$ onward, and so on to the end. Each weight is
+still rounded to the grid, but the weights that come later absorb the damage done by the weights before them.
+
+The paper's contribution is making this fast enough for 175B-parameter models:
+
+- **One order for every row.** OBQ chose a different, greedy order for each row. GPTQ uses the same column order for all rows, so $H^{-1}$
+  is shared and computed once per layer, instead of once per row.
+- **Lazy batch updates.** Updating every remaining column after every column is memory-bound. GPTQ processes blocks of 128 columns,
+  updating only inside the block, and applies the accumulated update to the rest of the matrix once per block, as one matrix multiply.
+- **Cholesky.** The repeated updates to $H^{-1}$ are numerically fragile. GPTQ precomputes all the rows it will need from a Cholesky
+  factorization of $H^{-1}$, with 1% of the mean diagonal added to $H$ as damping.
+
+With these, the paper quantizes OPT-175B and BLOOM-176B in about four GPU hours. The core loop in `labs/m12/quant.py` is short:
+
+```python
+# labs/m12/quant.py: gptq(), the inner loop over the columns of one block (per-channel case left out)
+for i in range(i2 - i1):
+    if group and (i1 + i) % group == 0:                   # new group: its grid comes from the *updated* weights
+        scale, zero = int_params(W[:, i1 + i:i1 + i + group], bits)
+    w = W1[:, i]
+    q = int_round(w[:, None], scale, zero, bits)[:, 0]
+    Q[:, i1 + i] = q
+    err = (w - q) / Hinv1[i, i]
+    W1[:, i:] -= err[:, None] * Hinv1[i, i:][None, :]      # the columns still to come absorb the error
+    Err1[:, i] = err
+W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]                       # lazy update of everything after this block
+```
+
+`Hinv` is the upper Cholesky factor of $H^{-1}$, so `Hinv[i, i:]` holds exactly the row that the update formula needs.
+
+## AWQ: protect the weights that matter
+
+AWQ (Lin et al., 2023) starts from an observation: keeping just 1% of the weights in FP16, the ones in the input channels with the
+largest *activations*, recovers most of the quality lost to INT4. Choosing by weight magnitude doesn't work nearly as well. But
+mixed-precision weights are awkward for kernels, so AWQ protects those channels differently.
+
+Multiply input column $k$ of $W$ by a factor $s_k > 1$ before quantizing, and divide the input activation $X_{:,k}$ by $s_k$. The product
+doesn't change:
+
+$$
+X W^\top \;=\; \big(X\, \text{diag}(s)^{-1}\big)\,\big(W\, \text{diag}(s)\big)^\top
+$$
+
+But the scaled-up weights now span more of the quantization grid relative to the group's step, so their relative rounding error shrinks.
+The division of $X$ is folded into whatever produced $X$ (the previous RMSNorm's weights, or the previous linear layer), so it costs
+nothing at run time. AWQ sets $s_k = \overline{|X_{:,k}|}^{\,\alpha}$ from the mean activation magnitude of each channel and searches
+$\alpha \in [0, 1]$ on a small grid, keeping whichever minimizes the layer's output error on calibration data. There is no backpropagation
+and no column-by-column reconstruction, which makes AWQ fast and less prone to overfitting its calibration set.
+
+The real AWQ also searches a clipping threshold for each group's range. The lab's version leaves that out (Exercise 2).
+
+## Lab: RTN vs GPTQ vs AWQ 🟡
+
+`labs/m12/12.3/gptq_awq.py` calibrates on 32 sequences of 512 tokens from the course's Module 6–8 chapters and evaluates on Modules 0–3,
+text the calibration never saw. Calibration is **sequential**, as in both papers: layer $l$ is calibrated on the outputs of the
+already-quantized layers before it, so it can compensate for their errors too.
+
+```bash
+python labs/m12/12.3/gptq_awq.py        # ~2.5 minutes on an RTX 3050
+```
+
+First, one layer, to check what each method claims to do:
+
+```text title="output (labs/m12/12.3/gptq_awq.py, part 1)"
+Part 1: layer 12 'down' (960 × 2560), INT4 group 128, error of the layer's output
+  method      weight error  output error
+  RTN                1.14%         0.99%
+  GPTQ               2.53%         0.83%
+  AWQ                1.22%         0.97%
+  (relative squared error; AWQ chose alpha = 0.20)
+```
+
+GPTQ makes the **weights more than twice as wrong** as rounding to nearest, and the **output less wrong**. That is the objective at
+work: it trades weight error for output error, using what it knows about the inputs. AWQ moves the weights only a little away from
+round-to-nearest, in the directions that matter.
+
+Then the whole model:
+
+```text title="output (part 2)"
+  bits             method   perplexity   vs FP16  calibration
+  16 (FP16)        -            38.478     +0.0%
+  4, group 128     RTN          45.841    +19.1%        0.2 s
+  4, group 128     GPTQ         40.941     +6.4%       24.3 s
+  4, group 128     AWQ          42.674    +10.9%       22.8 s
+  4, per channel   RTN          60.331    +56.8%        0.1 s
+  4, per channel   GPTQ         43.269    +12.5%       23.6 s
+  4, per channel   AWQ          47.820    +24.3%       22.3 s
+  3, group 128     RTN         403.037   +947.5%        0.2 s
+  3, group 128     GPTQ         50.984    +32.5%       24.0 s
+  3, group 128     AWQ          67.747    +76.1%       22.7 s
+```
+
+- **Both methods cut the loss of 4-bit groups by half or more**: 19.1% → 6.4% (GPTQ) and 10.9% (AWQ). On a model this small, that's
+  the difference between noticeably worse and usable.
+- **The coarser the grid, the more they help.** Per channel, GPTQ takes 57% down to 12.5%. At 3 bits, rounding to nearest destroys the
+  model (+948%) while GPTQ keeps it working (+32%).
+- **GPTQ beats AWQ everywhere here.** Two things favour it in this lab: the calibration text (course chapters) is close to the test
+  text, which rewards GPTQ's more aggressive fitting, and AWQ is missing its clipping search. The AWQ paper reports that it generalizes
+  better than GPTQ when calibration and test data differ, and on larger models the two are usually within a fraction of a point.
+- **Calibration takes seconds.** About 24 seconds for 360M parameters, against hours of training. On a 70B model it is tens of minutes
+  to a few hours on one GPU.
+
+Both methods produce ordinary INT4 codes with a scale and zero point per group, so their checkpoints run on exactly the same kernels
+([12.4](/learn/m12/w4a16-kernel)), at exactly the same speed. Choosing between them is purely a quality decision.
+
+<Callout type="note" title="In practice">
+  You rarely run these algorithms yourself. Most popular models have GPTQ and AWQ checkpoints on the Hugging Face Hub, and engines load
+  them directly: vLLM picks a Marlin kernel for both on recent NVIDIA GPUs. To make your own, use GPTQModel or vLLM's llm-compressor,
+  which implement GPTQ, AWQ and SmoothQuant. Other options: HQQ needs no calibration data at all, and llama.cpp's GGUF "k-quants" use
+  their own block formats for CPUs and Apple silicon. At 2 bits, vector-quantization methods such as QuIP# and AQLM do much better than
+  any scalar grid.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Turn on GPTQ's **act-order**: quantize columns in decreasing order of $H_{kk}$ (the most active input channels first, while the most
+     columns remain to absorb their error). Does it help at 3 bits?
+  2. Add AWQ's clipping search: for each group, try shrinking the range to 0.9×, 0.8×, ... of its maximum before choosing the scale, and
+     keep the one with the lowest output error. How much of the gap to GPTQ does it close?
+  3. Calibrate GPTQ on 4 sequences instead of 32, and on unrelated text (for example a Python file). How much worse does the test
+     perplexity get?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="MOHITH" note="Weight quantization: why calibrated methods beat rounding." />
+  <SourceCard id="TTFT" note="Week 6: quantizing a model with GPTQ or AWQ and serving it." />
+  <SourceCard id="CUDA100" note="Days 29, 51 and 53: quantized kernels and the formats they consume." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What do GPTQ and AWQ minimize that round-to-nearest does not?',
+      options: [
+        'The number of bits per weight',
+        'The error of the layer\'s output on calibration inputs, ‖XWᵀ − XŴᵀ‖², rather than each weight\'s own error',
+        'The size of the scales',
+        'The training loss',
+      ],
+      answer: 1,
+      explain: 'Round-to-nearest minimizes |w − ŵ| independently per weight, which is only optimal if every input channel is equally large and uncorrelated.',
+    },
+    {
+      q: 'In the lab, GPTQ\'s weights had more than twice RTN\'s weight error, yet lower output error. How?',
+      options: [
+        'It used more bits',
+        'After rounding each column, it adjusts the columns not yet rounded so that their changes cancel the output error, at the cost of moving them further from their originals',
+        'It skipped the most important weights',
+        'It measured error differently',
+      ],
+      answer: 1,
+      explain: 'The update δ = −(w_i − ŵ_i)/[H⁻¹]_ii · [H⁻¹]_i,i+1: deliberately moves later weights to compensate.',
+    },
+    {
+      q: 'AWQ multiplies some weight columns by s_k before quantizing. Why doesn\'t that change the model\'s output?',
+      options: [
+        'The scaling is undone after quantization',
+        'The matching activation channels are divided by s_k, and that division is folded into the previous layer, so XWᵀ is unchanged',
+        'The scales are very close to 1',
+        'Only unimportant columns are scaled',
+      ],
+      answer: 1,
+      explain: '(X diag(s)⁻¹)(W diag(s))ᵀ = XWᵀ. Scaling up the important columns shrinks their relative rounding error.',
+    },
+    {
+      q: 'A GPTQ checkpoint and an RTN checkpoint of the same model, both INT4 with groups of 128. Which decodes faster?',
+      options: ['GPTQ', 'RTN', 'Neither: same format, same kernels, same speed', 'It depends on the calibration set'],
+      answer: 2,
+      explain: 'The methods only choose which codes to store. The format, and therefore the kernel and its speed, is identical.',
+    },
+  ]}
+/>
