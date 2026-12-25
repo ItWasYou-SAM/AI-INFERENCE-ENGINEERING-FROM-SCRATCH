@@ -1,0 +1,236 @@
+---
+summary: "vLLM exports about fifty metrics in Prometheus format. Six of them answer most questions. This chapter explains counters, gauges and histograms, builds a hundred-line Prometheus to see what rate() and histogram_quantile() really compute, watches a small engine run out of KV cache live, and ends with a dashboard layout and three alert rules that work on a real vllm serve unchanged."
+duration: 35 min
+objectives:
+  - Tell counters, gauges and histograms apart, and read vLLM's /metrics output
+  - Explain what rate() and histogram_quantile() compute, and why a histogram percentile is an estimate
+  - Diagnose an overloaded engine from queue, KV and preemption metrics
+  - Write alert rules on symptoms users feel, with a dashboard that explains them
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A load test tells you what the server did on Tuesday. Monitoring tells you what it is doing now. The usual setup has three parts:
+
+- the **engine** keeps running totals in memory and prints them as text at `GET /metrics`;
+- **Prometheus** fetches that page every few seconds (a *scrape*) and stores the samples;
+- **Grafana** queries Prometheus and draws the graphs, and alert rules run inside Prometheus.
+
+The engine never pushes anything and knows nothing about dashboards. You can read its metrics with `curl`.
+
+## Three kinds of metric
+
+```text title="curl -s localhost:8000/metrics (shortened)"
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="smollm2-135m"} 23
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{model_name="smollm2-135m"} 18211
+# TYPE vllm:time_to_first_token_seconds histogram
+vllm:time_to_first_token_seconds_bucket{model_name="smollm2-135m",le="0.1"} 180
+vllm:time_to_first_token_seconds_bucket{model_name="smollm2-135m",le="0.25"} 204
+vllm:time_to_first_token_seconds_bucket{model_name="smollm2-135m",le="+Inf"} 241
+```
+
+- A **gauge** is a current value that goes up and down: requests running, KV cache in use.
+- A **counter** only goes up: tokens generated since start. The number itself is useless. Its *rate of change* is the throughput.
+- A **histogram** is a set of counters, one per bucket. `le="0.25"` counts every observation less than or equal to 0.25 s, so buckets
+  are cumulative. Percentiles are computed from them later.
+
+These become useful through two functions of PromQL, Prometheus's query language:
+
+```text
+rate(vllm:generation_tokens_total[1m])
+histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+```
+
+`rate(x[1m])` is the increase of a counter over the last minute, per second. The second line takes the rate of each bucket over five
+minutes, **adds the buckets of all replicas**, and finds the 95th percentile of the sum. Adding first and taking the percentile last is
+exactly the rule from [13.2](/learn/m13/percentiles-tail-latency).
+
+## Lab: a hundred-line Prometheus 🔴
+
+The chapter's server is the mini engine behind an HTTP API ([10.7](/learn/m10/deploy-openai-compatible)), with four latency histograms
+added under vLLM's own names and bucket boundaries. `watch.py` plays Prometheus: it scrapes, keeps a window of samples, and evaluates
+the two functions. With `--demo` it also sends traffic: 2 requests/s, then 12 requests/s for 20 seconds, then 2 again. The server gets a
+deliberately small KV pool of 9,600 tokens, so it can run out.
+
+```bash
+python labs/m13/13.3/serve.py --port 8000 --num-blocks 600    # terminal 1
+python labs/m13/13.3/watch.py --demo                          # terminal 2, about a minute
+```
+
+The percentile function is the core of it:
+
+```python title="labs/m13/13.3/watch.py (excerpt)"
+rank, lo, below = q * inc[-1][1], 0.0, 0.0          # inc: cumulative bucket increases over the window
+for le, c in inc:
+    if c >= rank:                                   # the q-th observation is in this bucket ...
+        return lo + (le - lo) * (rank - below) / (c - below)     # ... assume they are spread evenly inside it
+    lo, below = le, c
+```
+
+```text title="output from t = 12 s (RTX 3050 Laptop, SmolLM2-135M)"
+   t  running  waiting  KV used  preempt/s   tok/s  queue p95  TTFT p95  ITL p95
+  12        3        0      13%        0.0     195      0.28s     0.04s     24ms
+  15        3        0      13%        0.0     170      0.28s     0.04s     24ms
+  18       14        0      58%        0.0     413      0.28s     0.05s     24ms      ← 12 requests/s starts
+  21       23        3      99%        0.2     706      0.28s     0.06s     25ms
+  24       16        0      66%        0.2     989      0.28s     0.10s     25ms
+  27       23        5      98%        0.3   1,058      0.28s     0.10s     25ms
+  30       23       10      99%        0.7   1,073      0.78s     0.84s     25ms
+  33       23       15      98%        1.2   1,094      0.93s     0.96s     40ms
+  36       25        0     100%        1.7   1,062      1.78s     2.21s     45ms  ALERT: TTFT SLO
+  39        0        0       0%        1.3     886      1.85s     2.29s     46ms  ALERT: TTFT SLO
+  42        1        0       4%        0.8     584      1.91s     2.37s     44ms  ALERT: TTFT SLO
+  45        5        0      20%        0.2     348      0.28s     0.87s     28ms  ALERT: TTFT SLO
+  48        2        0       8%        0.0     216      0.28s     0.04s     24ms
+
+whole run, 297 requests: p95 TTFT from the histogram 1.67 s, measured by the client 1.40 s
+```
+
+Read it as an operator would.
+
+1. **KV fills first.** At t = 21 the pool is at 99% with 23 requests running, and requests start to wait. TTFT is still fine.
+2. **Throughput looks great.** From t = 24 it sits near 1,000 tokens/s, the best of the whole run. A dashboard with only throughput on it
+   would show nothing wrong.
+3. **The queue moves TTFT.** At t = 30 the p95 jumps from 0.10 to 0.84 s. Compare the two columns: nearly all of the TTFT is queue time.
+4. **Preemptions rise**, so some of the work is being done twice ([10.2](/learn/m10/scheduler)).
+5. **The alert is late, and stays late.** It fires at t = 36 and clears after t = 45, although the server was idle at t = 39. Both come from
+   the window: a 9-second average needs time to fill with bad samples, and then to forget them.
+
+### What the histogram can't see
+
+At light load the *queue p95* column says 0.28 s, while the TTFT p95, which includes the queue, says 0.04 s. Both can't be true. The
+queue histogram's first bucket ends at 0.3 s. Every request waited about zero seconds and landed in it, and the function assumes
+observations are spread evenly inside a bucket, so it answers $0.95 \times 0.3 = 0.285$.
+
+The same effect gives the last line: 1.67 s from the histogram against 1.40 s measured by the client, because the bucket boundaries
+around it are 1.0 and 2.5 s. **A histogram percentile is only as precise as the bucket it falls in.** Compare your SLO with the bucket
+list. If the target is 300 ms and the nearest boundaries are 250 and 500 ms, you can't measure it precisely. You can still count exactly
+how many requests were under 250 ms, because that is a boundary.
+
+<Callout type="insight">
+  A more robust SLO metric than a percentile is the fraction of requests under a bucket boundary:
+  `sum(rate(..._bucket{le="0.25"}[5m])) / sum(rate(..._count[5m]))`. It needs no interpolation, and it reads directly as "share of
+  requests that met the target".
+</Callout>
+
+## The metrics that matter
+
+The names below are from the vLLM source and its
+[metrics documentation](https://docs.vllm.ai/en/latest/design/metrics/). The lab server exports all but the prefix-cache pair and
+TPOT.
+
+| Question | Metric |
+|---|---|
+| Are users waiting? | `vllm:time_to_first_token_seconds`, `vllm:request_queue_time_seconds` |
+| Is streaming smooth? | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
+| Is there a backlog? | `vllm:num_requests_waiting` against `vllm:num_requests_running` |
+| Is memory the limit? | `vllm:kv_cache_usage_perc` (0 to 1, despite the name), `vllm:num_preemptions_total` |
+| How much work is done? | `rate(vllm:generation_tokens_total)`, `rate(vllm:prompt_tokens_total)` |
+| Is the cache helping? | `rate(vllm:prefix_cache_hits_total) / rate(vllm:prefix_cache_queries_total)` |
+
+GPU utilization isn't on the list. `nvidia-smi` reports the share of time in which *any* kernel was running, so a server decoding for one
+user shows close to 100% ([7.3](/learn/m07/what-kernel-time-measures)). It can tell you that a GPU is idle. It can't tell you that one
+is full.
+
+**Lay out the dashboard top to bottom as symptom, then cause.** Row one is what users feel: TTFT and ITL percentiles, and errors. Row two
+is why: waiting, running, KV usage, preemptions. Row three is the demand: request rate and prompt and output lengths. When row one turns
+red, you read downwards.
+
+## Alerts
+
+`labs/m13/13.3/alerts.yml` has three rules:
+
+```yaml title="labs/m13/13.3/alerts.yml (shortened)"
+- alert: TTFTSLOBreached
+  expr: histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m]))) > 0.5
+  for: 2m
+- alert: QueueGrowing
+  expr: sum(vllm:num_requests_waiting) > 10 and sum(deriv(vllm:num_requests_waiting[5m])) > 0
+  for: 5m
+- alert: KVCacheExhausted
+  expr: max(vllm:kv_cache_usage_perc) > 0.95 and sum(rate(vllm:num_preemptions_total[5m])) > 0
+  for: 2m
+```
+
+- **Wake someone for the first rule only.** It is a symptom: users are waiting. The other two are explanations, best shown next to it.
+- **Full KV alone isn't a problem.** A well-used server should have a full cache. Full *and preempting* is the problem.
+- **`for:` trades speed for calm.** The condition must hold that long before the alert fires, so one bad scrape doesn't page anyone.
+
+## Running the real thing
+
+With Docker, `compose.yml` starts Prometheus and Grafana against a server on port 8000 of the same machine:
+
+```bash
+vllm serve Qwen/Qwen3-8B --port 8000                   # or the lab server
+docker compose -f labs/m13/13.3/compose.yml up         # Prometheus on :9090, Grafana on :3000
+```
+
+Check `http://localhost:9090/targets` first; the `vllm` job must be **UP**. In Grafana, add Prometheus (`http://prometheus:9090`) as a
+data source and import the dashboard from vLLM's
+[observability example](https://github.com/vllm-project/vllm/tree/main/examples/observability/prometheus_grafana).
+If the server only listens on `127.0.0.1`, a container can't reach it; bind it to an address the Docker network can see, and not to a public one, since
+`/metrics` has no authentication.
+
+<Callout type="warning" title="Not run on the course machine">
+  The Python lab above was measured. The Docker setup was not: the course's development machine has neither Docker nor a GPU large enough
+  for an 8B model in vLLM. A tested run with a dashboard screenshot is an open contribution: see
+  [issue #20](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/20).
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Run the demo with `--window 3` and then `--window 30`. How do the alert's start and end move?
+  2. Add a bucket boundary at 1.5 s to `TTFT_B` in `serve.py`. How close does the histogram's p95 get to the client's?
+  3. Add `prefix_cache_queries_total` and `prefix_cache_hits_total` to the server (the block pool already counts them) and a hit-rate
+     column to `watch.py`.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 3: Prometheus and Grafana on a live vLLM service." />
+  <SourceCard id="AIR" note="Section 2: incident write-ups that were diagnosed from exactly these metrics." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'vllm:generation_tokens_total reads 4,812,330. What does that tell you?',
+      options: [
+        'The server produces 4.8 M tokens per second',
+        'On its own, almost nothing: it is a counter since start-up, and its rate over a window is the throughput',
+        'The KV cache is full',
+        '4.8 M requests have finished',
+      ],
+      answer: 1,
+      explain: 'Counters are read through rate(). They also reset to zero on restart, which rate() handles.',
+    },
+    {
+      q: 'All requests wait about 0 s in the queue, but histogram_quantile(0.95, …) reports 0.285 s. Why?',
+      options: [
+        'The server clock is wrong',
+        'Every observation is in the first bucket (0 to 0.3 s), and the function assumes they are spread evenly inside it',
+        'Prometheus rounds to 0.3',
+        '5% of the requests are slow',
+      ],
+      answer: 1,
+      explain: '0.95 × 0.3 = 0.285. The estimate can be off by as much as the width of the bucket.',
+    },
+    {
+      q: 'In the demo, which column would have hidden the overload if it were the only one on the dashboard?',
+      options: ['waiting', 'KV used', 'tok/s', 'TTFT p95'],
+      answer: 2,
+      explain: 'Throughput was at its highest during the overload. The server was busy; users were waiting.',
+    },
+    {
+      q: 'KV cache usage is 97%, preemptions are zero, and p95 TTFT is within target. What should you do?',
+      options: ['Add replicas immediately', 'Nothing urgent: a full cache without preemptions or queueing is a well-used server', 'Restart the server', 'Lower max_num_seqs'],
+      answer: 1,
+      explain: 'Usage becomes a problem when it causes preemption or queueing. Watch the trend, but don\'t alert on usage alone.',
+    },
+  ]}
+/>

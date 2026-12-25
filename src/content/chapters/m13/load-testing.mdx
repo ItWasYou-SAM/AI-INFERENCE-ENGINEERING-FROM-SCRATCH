@@ -1,0 +1,229 @@
+---
+summary: "A load test should answer one question: how much traffic can this server take before users notice? This chapter builds the test that answers it. It shows why the usual loop of waiting clients can't overload a server, sweeps a real engine with open-loop Poisson traffic until its goodput falls from 11.4 requests per second to zero, and then runs the same experiment with the two standard tools, GuideLLM and vllm bench serve."
+duration: 35 min
+objectives:
+  - Explain the difference between closed-loop and open-loop load, and which question each answers
+  - Find the highest request rate at which a server still meets an SLO
+  - Recognize coordinated omission and measure latency from the scheduled arrival time
+  - Run and read a sweep with GuideLLM and with vllm bench serve
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[13.1](/learn/m13/serving-metrics) defined the metrics and [13.5](/learn/m13/benchmark-pitfalls) lists ways to fool yourself with them. This
+chapter is the experiment in between: put load on a server, raise it, and find the point where it stops being good enough.
+
+## Two ways to generate load
+
+**Closed loop.** Start $C$ workers. Each sends a request, waits for the full answer and sends the next. The number of requests in the
+system is always at most $C$. By Little's law, the request rate follows from how fast the server is:
+
+$$
+\text{rate} \;=\; \frac{C}{\text{average latency}}
+$$
+
+If the server slows down, the workers slow down with it. **A closed loop can't overload a server.** That makes it a good model of a batch
+job with a fixed number of workers, and a poor model of the public.
+
+**Open loop.** Send requests at scheduled times, whatever the server is doing. Real users don't know about each other and don't wait their
+turn, so their arrivals are close to a *Poisson process*: random and independent, with exponentially distributed gaps. If the server falls
+behind, requests pile up, as they would in production.
+
+| | Closed loop | Open loop |
+|---|---|---|
+| You set | concurrency | arrival rate |
+| You discover | the rate | the latency, and whether a queue builds |
+| Under overload | politely slows down | the queue grows without limit |
+| Use it to | measure throughput at a fixed batch size | find how much traffic you can accept |
+
+## Lab: find the limit 🔴
+
+`labs/m13/13.4/sweep.py` does both against any OpenAI-compatible server. Here it tests the course's own server, so it runs on a laptop
+GPU:
+
+```bash
+python labs/m10/10.7/server.py --port 8000                      # terminal 1
+python labs/m13/13.4/sweep.py --url http://127.0.0.1:8000       # terminal 2, about 5 minutes
+```
+
+```text title="output, part 1 (RTX 3050 Laptop, SmolLM2-135M)"
+http://127.0.0.1:8000, prompts of 300 words, 96 output tokens each
+
+Part 1: closed loop
+ users   req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99
+     1     0.8      80      15ms      17ms    12.3ms    14.5ms
+     8     5.9     563      85ms     128ms    13.4ms    14.2ms
+    32    12.7   1,218     158ms     457ms    24.6ms    25.7ms
+```
+
+At 32 users the server does 12.7 requests per second with a TPOT of 25 ms. It is tempting to conclude that it can take 12.7 requests per
+second, and perhaps more. Now the open loop, with an SLO of TTFT ≤ 200 ms and TPOT ≤ 30 ms:
+
+```text title="output, part 2"
+Part 2: open loop, Poisson arrivals for 30 s; SLO: TTFT <= 200 ms and TPOT <= 30 ms
+ offered  done/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  goodput
+   4.0/s     3.7     356      28ms      43ms    13.5ms    14.5ms    100%    3.7/s
+   8.0/s     8.3     795      31ms      51ms    15.0ms    18.3ms    100%    8.3/s
+  10.0/s     9.7     932      35ms      53ms    16.4ms    19.0ms    100%    9.7/s
+  12.0/s    11.9   1,143      45ms      89ms    23.6ms    30.3ms     95%   11.4/s
+  16.0/s    13.2   1,271     126ms    1425ms    45.2ms    53.7ms      4%    0.5/s
+  24.0/s    14.5   1,395    8890ms   19498ms    44.6ms    46.4ms      0%    0.0/s
+```
+
+This table is the most useful thing a load test can produce. Read it by columns.
+
+- **Throughput never stops rising.** The highest tokens per second is in the last row, where the median user waits 8.9 seconds for a first token.
+- **TPOT breaks first.** Between 12 and 16 requests/s it goes from 24 to 45 ms. More requests are running at once, and each step is
+  longer. TTFT is still fine for the median.
+- **Then the batch is full, and TTFT breaks.** The server runs at most 64 requests. At 24/s they are all taken, so new
+  requests queue. TPOT stops getting worse (the batch can't grow), and all of the overload goes into TTFT.
+- **Goodput peaks at 11.4/s and collapses.** At 16/s the server completes *more* requests than at 12/s, and almost none of them count.
+
+The answer to "how much can it take?" is **about 12 requests per second**, for this prompt shape and this SLO. In production you would
+stay well below it, because traffic is burstier than a 30-second test, and because of the $1/(1-\rho)$ curve in
+[13.2](/learn/m13/percentiles-tail-latency).
+
+<Callout type="insight">
+  The cliff is narrow. A 33% increase in traffic, from 12 to 16 requests per second, took this server from 95% of requests within the SLO to
+  4%. Capacity isn't where throughput peaks. It is where goodput does.
+</Callout>
+
+### A trap inside the load generator
+
+A client can be overloaded too. Suppose a request is due at $t = 10.0$ s, but the client is busy and sends it at 12.0 s. If TTFT is
+measured from the moment of *sending*, those two seconds vanish from the results, exactly when things are at their worst. This is
+called **coordinated omission**, and it makes bad servers look good.
+
+The lab measures every latency from the **scheduled** time:
+
+```python title="labs/m13/loadgen.py (excerpt)"
+@property
+def ttft(self): return self.times[0] - self.scheduled       # not self.sent
+```
+
+GuideLLM reports the same idea as *dispatch delay* and *scheduled latency*. If the dispatch delay isn't close to zero, the client is the
+bottleneck. Run the client on another machine or give it more workers.
+
+## Same experiment, standard tools
+
+Write your own load generator once, to understand it. Then use one that others know, so your numbers can be compared.
+
+### GuideLLM
+
+[GuideLLM](https://github.com/vllm-project/guidellm) is now part of the vLLM project, and vLLM's own docs recommend it for
+benchmarking production servers. One command runs a sweep:
+
+```bash
+pip install guidellm
+guidellm run \
+  --backend kind=openai_http,target=http://localhost:8000 \
+  --profile kind=sweep \
+  --constraint kind=max_duration,seconds=60 \
+  --data kind=synthetic_text,prompt_tokens=512,output_tokens=128
+```
+
+The `sweep` profile finds the two ends itself and fills in the rates between them. Other profiles are `synchronous`,
+`concurrent` (closed loop), `constant` and `poisson` (open loop). Two constraints are worth knowing:
+
+- `--constraint kind=over_saturation` stops a run early once concurrency and TTFT keep climbing. Otherwise you pay for minutes of
+  measuring a growing queue.
+- `warmup` and `cooldown` inside `--profile` discard the ramp at both ends, where the batch isn't full yet or is emptying.
+
+### vllm bench serve
+
+It ships with vLLM, so it is always at hand. Rates, burstiness and goodput are flags:
+
+```bash
+vllm bench serve --model Qwen/Qwen3-8B \
+  --dataset-name random --random-input-len 512 --random-output-len 128 --ignore-eos \
+  --request-rate 8 --num-prompts 500 --num-warmups 20 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,95,99 \
+  --goodput ttft:500 tpot:50
+```
+
+<Callout type="warning" title="Mind the default rate">
+  The default `--request-rate` is **infinite**: all prompts are sent at time zero. That measures offline throughput, and its TTFT is just
+  the time to work through the pile. Set a rate for anything about user experience. `--burstiness` below 1 makes arrivals
+  clumpier than Poisson, which is closer to real traffic.
+</Callout>
+
+To compare server settings, `vllm bench sweep serve` restarts the server for each configuration in a JSON file and runs the client
+against each one.
+
+## Designing the test
+
+1. **Write the SLO first.** Otherwise you will choose it after seeing the numbers.
+2. **Use your own traffic shape.** Lengths matter more than anything else. Replay a sample of real prompts if you can, or match the
+   distributions.
+3. **Warm up, then discard.**
+4. **Sweep the rate** from very low to past the knee. The first rows give the unloaded latency, and the knee gives the capacity.
+5. **Run long enough.** At least several times the longest request, and enough requests for the percentile you quote.
+6. **Watch the server while you test.** The metrics of [13.3](/learn/m13/prometheus-grafana) say *why* the knee is there: KV, batch
+   size or compute.
+7. **Repeat** near the knee, where results vary most.
+
+<Callout type="note" title="Not measured here">
+  The two commands above follow the tools' current documentation. They were not run for this chapter, because vLLM with an 8B model doesn't fit
+  on the course's 6 GB GPU. [Issue #14](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/14) collects those numbers.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Run the sweep with `--slo-tpot 60`. Where is the new capacity, and which metric limits it now?
+  2. Restart the server with `--max-num-seqs 24` and sweep again. Compare the 16/s and 24/s rows. Which users are better off?
+  3. Change `ttft` in `loadgen.py` to measure from `sent`, and make the client slow by adding `time.sleep(0.02)` to the arrival loop. How
+     different does the 16/s row look?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 5: load-testing a vLLM service and finding its limit." />
+  <SourceCard id="AIR" note="Section 1: benchmarking tools, including Tokenflood and FlashInfer-Bench." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A closed-loop test with 32 users reports no queueing problems at 12.7 req/s. Why doesn\'t that show the server can handle 16 req/s from the public?',
+      options: [
+        'The model is too small',
+        'Closed-loop clients wait for answers, so they slow down with the server and never push it past its limit',
+        '32 is not a power of ten',
+        'It used a fixed prompt length',
+      ],
+      answer: 1,
+      explain: 'The rate in a closed loop is an outcome. In the open-loop test at 16 req/s, only 4% of requests met the SLO.',
+    },
+    {
+      q: 'At 24 req/s, TPOT was about the same as at 16 req/s, but the median TTFT went from 126 ms to 8.9 s. Why?',
+      options: [
+        'Prefill became slower',
+        'The running batch had reached its maximum of 64, so step time stopped growing and the excess requests waited in the queue',
+        'The KV cache was quantized',
+        'The client was too slow',
+      ],
+      answer: 1,
+      explain: 'With the batch capped, extra load can only wait. The queue is part of TTFT.',
+    },
+    {
+      q: 'A load generator was due to send a request at 10 s, sent it at 12 s and got the first token at 12.5 s. Which TTFT describes the user?',
+      options: ['0.5 s', '2.0 s', '2.5 s', '12.5 s'],
+      answer: 2,
+      explain: 'Measured from the scheduled time. Reporting 0.5 s would be coordinated omission.',
+    },
+    {
+      q: 'You run vllm bench serve with 1,000 prompts and no --request-rate, and report the median TTFT. What did you measure?',
+      options: [
+        'The interactive latency of the server',
+        'Mostly the time to work through a pile of 1,000 prompts that all arrived at once',
+        'The prefill speed of one prompt',
+        'Network latency',
+      ],
+      answer: 1,
+      explain: 'The default rate is infinite. It is a fine offline throughput test, but its TTFT says nothing about users.',
+    },
+  ]}
+/>

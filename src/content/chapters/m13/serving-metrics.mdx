@@ -1,0 +1,185 @@
+---
+summary: "A streaming LLM request has no single latency. It has a wait for the first token, a rhythm for the rest, and an end. This chapter defines the metrics precisely: TTFT, ITL, TPOT, end-to-end latency, throughput and goodput. It shows which part of the engine each one measures, and where benchmark tools disagree about the same name. Goodput is the one to optimize: requests per second that were fast enough to count."
+duration: 25 min
+objectives:
+  - Define TTFT, ITL, TPOT and end-to-end latency from a request's token timestamps, and relate them with one formula
+  - Say which engine phase (queue, prefill, decode) each metric measures and what moves it
+  - Tell output throughput, total throughput and request throughput apart
+  - Compute goodput for a set of requests and an SLO, and explain why throughput can rise while goodput falls
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import ServingMetrics from '../../../components/viz/ServingMetrics.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A web server's latency is one number: the response arrives, and the clock stops. An LLM streams its response over seconds, so one number
+can't describe it. A chatbot that starts after 200 ms and then types at reading speed feels fast even if the whole answer takes 20
+seconds. One that thinks for 10 seconds and then prints everything at once feels broken, although it finished sooner.
+
+So serving uses several metrics. They all come from the same raw data: **the time the request arrived, and the time each output token
+came out**.
+
+## The four latencies
+
+Take a request that arrives at time $t_a$ and streams $N$ output tokens at times $t_1, t_2, \dots, t_N$.
+
+| Metric | Definition | What it measures |
+|---|---|---|
+| **TTFT**, time to first token | $t_1 - t_a$ | queueing + prefill |
+| **ITL**, inter-token latency | $t_{i+1} - t_i$, one value per gap | one engine step, as this user saw it |
+| **TPOT**, time per output token | $(t_N - t_1) / (N - 1)$, one value per request | the average decode speed for this request |
+| **E2E**, end-to-end latency | $t_N - t_a$ | everything |
+
+They are tied together by one identity:
+
+$$
+\text{E2E} \;=\; \text{TTFT} + (N - 1) \times \text{TPOT}
+$$
+
+This is why end-to-end latency on its own is a poor metric. It is dominated by $N$, the length of the answer, which the model and the
+user choose. Two runs with different output lengths have incomparable E2E numbers even on identical servers.
+
+**TTFT is where waiting shows up.** It is the queue time plus the prefill time. On an idle server it's pure prefill: compute-bound and
+roughly proportional to the prompt length ([3.4](/learn/m03/prefill-vs-decode)). On a busy one the queue dominates, and TTFT can grow
+without limit while the GPU works at a normal pace ([10.9](/learn/m10/requests-take-hours)).
+
+**TPOT is where batching shows up.** Every running request gets one token per engine step, so TPOT is about one step time. Steps get
+slower as the batch grows, and they get much slower when someone else's prefill shares the step.
+
+**ITL is TPOT before averaging.** A request with 99 gaps of 10 ms and one of 1,000 ms has a TPOT of 20 ms, which looks healthy. The user
+saw the text freeze for a second. ITL percentiles catch that stall, and chunked prefill ([10.3](/learn/m10/chunked-prefill)) exists to
+remove it.
+
+<Callout type="warning" title="The same name, different formulas">
+  Check the definition before comparing numbers from two tools. `vllm bench serve` computes TPOT without the first token, as above.
+  GuideLLM's [metrics guide](https://github.com/vllm-project/guidellm/blob/main/docs/en/guides/metrics.md) defines *time per output
+  token* **including** the first token, so its value absorbs TTFT; its *inter-token latency* is the one that excludes it. And with speculative decoding, several tokens
+  arrive in one streamed chunk, so the gap between chunks is no longer the gap between tokens. vLLM's
+  [metrics documentation](https://docs.vllm.ai/en/latest/design/metrics.html) makes that distinction for its own histograms.
+</Callout>
+
+## The throughputs
+
+Latency belongs to a request. Throughput belongs to the server:
+
+- **Output tokens per second**: generated tokens, summed over all requests, divided by wall time. This is the decode work.
+- **Total tokens per second**: prompt + output. With long prompts it can be ten or fifty times the output number, because prefill
+  processes thousands of tokens per step. Always check which one a headline uses.
+- **Requests per second**: what capacity planning needs, but only meaningful next to the prompt and output lengths.
+
+Throughput and latency pull against each other through the batch size. A bigger batch shares each read of the weights among more
+requests, so tokens per second go up. It also makes each step longer, so every user's TPOT gets worse
+([10.1](/learn/m10/continuous-batching)). A server doesn't have *a* throughput and *a* latency. It has a **curve**, and each load level
+is a point on it.
+
+## Goodput: throughput that counts
+
+A server that completes 100 requests per second, each after a minute of waiting, has excellent throughput and no happy users. The fix is
+to decide in advance what fast enough means, as a **service-level objective** (SLO), for example:
+
+> TTFT ≤ 500 ms and TPOT ≤ 60 ms.
+
+Then count only the requests that meet it:
+
+$$
+\text{goodput} \;=\; \frac{\text{requests that met every target}}{\text{wall time}}
+$$
+
+The [DistServe paper](https://arxiv.org/abs/2401.09670) popularized this metric for LLM serving, defining it as the highest request rate a
+system sustains while a chosen share of requests (say 90%) meets the SLO. Both benchmark tools of [13.4](/learn/m13/load-testing) report
+it.
+
+<Figure label="fig. 13.1" caption="Sixteen requests on a toy server with six slots. Each admitted prompt costs an 80 ms prefill that stalls everyone; each decode step takes 25 ms plus 4 ms per running request.">
+  <ServingMetrics client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. Start at 0.5 req/s and raise the arrival rate slowly. Throughput climbs with it, until the grey queue lines appear at 4 req/s. After
+     that throughput levels off near 80 tok/s, but TTFT keeps growing.
+  2. Compare **goodput** at 2, 3 and 4 req/s. It peaks around 2 and is nearly gone at 4, while throughput is still rising. The server is
+     busier than ever, and almost none of the work counts.
+  3. At a high rate, click a row in the middle. Its longest ITL is well above its TPOT: that gap is someone else's prefill.
+  4. Keep the rate and loosen only the TTFT target. Then loosen only the TPOT target. Which one is limiting this server?
+</Callout>
+
+## Which knob moves which metric
+
+| You change | TTFT | TPOT / ITL | Output throughput |
+|---|---|---|---|
+| Larger maximum batch | better under load (less queueing) | worse | better, until KV or compute runs out |
+| Smaller prefill chunks | worse | better, especially the ITL tail | about the same |
+| Prefix caching | much better for repeated prefixes | slightly better | better |
+| Weight quantization | about the same or slightly worse | better at small batch | better at small batch |
+| Speculative decoding | same | better at low load | worse at high load ([11.5](/learn/m11/speculation-crossover)) |
+| More replicas | better under load | better | better |
+
+Every row trades something, except the last one, which costs money ([16.1](/learn/m16/cost-per-million-tokens)). That is the reason to
+fix an SLO first. Without it, any configuration can be called the best one by choosing the metric.
+
+## Sensible targets
+
+Targets come from the use, not from the hardware:
+
+- **Reading**: people read a few hundred words per minute, roughly 5–8 tokens per second. A TPOT below about 100 ms already outruns the reader.
+  Coding assistants and voice need more.
+- **Voice**: the first token has to arrive in a few hundred milliseconds, because silence in a conversation is noticeable.
+- **Agents**: nobody watches the tokens, so E2E is what matters, and long outputs make TPOT the lever.
+- **Batch jobs**: no latency target. Maximize throughput and fill the GPU.
+
+[16.2](/learn/m16/slos-goodput) turns targets like these into capacity.
+
+<Callout type="note" title="Exercises">
+  1. A request has TTFT = 400 ms, 201 output tokens and E2E = 6.4 s. What is its TPOT?
+  2. A server emits 1,200 output tokens/s with 40 requests running. What is the TPOT, approximately? Which assumption did you make?
+  3. Find a published benchmark that says "X tokens per second". Work out whether it means output, total, or per-user tokens, and at what
+     concurrency.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 3: instrumenting a service and defining its latency metrics." />
+  <SourceCard id="MOHITH" note="The two phases of inference, which is why there are two latencies." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A request arrives at 0 ms. Its first token comes out at 300 ms and its 101st and last at 3,300 ms. What are its TTFT and TPOT?',
+      options: ['300 ms and 33 ms', '300 ms and 30 ms', '3,300 ms and 30 ms', '300 ms and 3,000 ms'],
+      answer: 1,
+      explain: 'TPOT = (3,300 − 300) / (101 − 1) = 30 ms. Dividing the whole 3,300 ms by 101 tokens would mix TTFT into it.',
+    },
+    {
+      q: 'Median TPOT is a steady 20 ms, but users complain that text freezes for a moment. Which metric should you look at?',
+      options: ['Median TTFT', 'Output tokens per second', 'The p99 of ITL', 'End-to-end latency'],
+      answer: 2,
+      explain: 'TPOT averages all gaps in a request, so one long stall disappears in it. ITL keeps every gap.',
+    },
+    {
+      q: 'As load rises past saturation, throughput stays flat. What happens to goodput?',
+      options: [
+        'It also stays flat',
+        'It falls, because requests keep completing but wait too long in the queue to meet the TTFT target',
+        'It rises',
+        'It equals throughput',
+      ],
+      answer: 1,
+      explain: 'The server finishes the same number of requests per second, but each one has queued for longer, until none are within the SLO.',
+    },
+    {
+      q: 'A vendor reports 50,000 tokens/s on a workload with 4,000-token prompts and 100-token answers. What should you ask first?',
+      options: [
+        'What the GPU temperature was',
+        'Whether prompt tokens are counted: at this ratio only about 1 token in 41 is generated',
+        'Whether the model was quantized',
+        'How many layers the model has',
+      ],
+      answer: 1,
+      explain: '100 / 4,100 of the tokens are output, so 50,000 total tokens/s is about 1,200 output tokens/s.',
+    },
+  ]}
+/>
