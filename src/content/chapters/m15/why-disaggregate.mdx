@@ -1,0 +1,232 @@
+---
+summary: "Prefill is limited by compute and decode by memory bandwidth, yet most servers run both on the same GPUs, where a long prompt freezes everyone else's text. Disaggregation gives each phase its own GPUs. This chapter measures the interference, simulates four GPUs arranged five ways, and reaches an answer that is less dramatic than the headlines: against naive scheduling the split wins clearly, and against well-tuned chunking it mostly doesn't. Then it lists the cases where it does."
+duration: 35 min
+objectives:
+  - Explain how prefill and decode interfere when they share a GPU, and what each does to TTFT and TPOT
+  - Describe prefill/decode disaggregation and the path a request takes through it
+  - Compare it with chunked prefill, and say why neither is always better
+  - Choose a prefill-to-decode ratio from a workload, and recognize a wrong one
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import DisaggTimeline from '../../../components/viz/DisaggTimeline.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A request has two phases that want opposite things ([3.4](/learn/m03/prefill-vs-decode)):
+
+| | Prefill | Decode |
+|---|---|---|
+| Work | the whole prompt at once | one token per step |
+| Limited by | compute | memory bandwidth |
+| Best batch | a few prompts already fill the GPU | as many users as possible |
+| The user sees | TTFT | TPOT |
+
+On a shared GPU they take turns, and they get in each other's way. A 6,000-token prompt keeps the GPU busy for about a quarter of a second. During
+that time, nobody who is decoding receives a token.
+
+There are two answers. **Chunked prefill** ([10.3](/learn/m10/chunked-prefill)) cuts the prompt into pieces and mixes each piece into a decode step.
+**Disaggregation** sends the prompt to a different GPU altogether.
+
+<Figure label="fig. 15.1" caption="One second on two GPUs. A prompt arrives every 250 ms while users are decoding. The bottom row shows when one of those users receives tokens.">
+  <DisaggTimeline client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. **Shared, whole prompts** at 4,000 tokens: the user's text stops for 161 ms, twice in this second. Drag the prompt to 6,000 and the pause grows to about 240.
+  2. **Chunks of 256**: the longest pause falls to 11 ms. The new request's first token comes a little later, because its prefill now shares steps.
+  3. **Split**: the decoding GPU never sees a prompt, and its rhythm is perfectly even. But GPU 0 is idle half of the time, and GPU 1 does all of the
+     decoding.
+</Callout>
+
+## How a disaggregated request travels
+
+1. The router sends the prompt to a **prefill** worker, which processes it and produces the first token.
+2. The prompt's **KV cache moves** to a **decode** worker. That is the price of the design: 131 KB per token for an 8B model, or 0.8 GB for a 6,000-token prompt.
+   [15.2](/learn/m15/kv-transfer) is about this step.
+3. The decode worker continues from the second token, in a batch that contains nothing but decodes.
+
+Each side can now be tuned alone: its own batch size, its own tensor-parallel width, its own number of replicas, and even its own type of GPU.
+
+The idea was developed in parallel by [Splitwise](https://arxiv.org/abs/2311.18677) and [DistServe](https://arxiv.org/abs/2401.09670). DistServe reported up to 7.4×
+more requests within its latency targets than the systems it compared with.
+
+## Lab: four GPUs, five layouts
+
+`labs/m15/15.1/disagg.py` simulates four GPUs with a cost model of an 8B model on an H100. For each layout it searches for the highest request rate at which 90%
+of the requests get a first token within 1 s and a TPOT of at most 15 ms:
+
+```bash
+python labs/m15/15.1/disagg.py         # Python only, about 4 minutes
+```
+
+```text title="output (a simulation)"
+chat (1,000 in, 250 out); the latency columns are at 26 req/s
+   layout                       goodput   TTFT p90   TPOT p90  worst gap p90              GPU busy
+   4 shared, whole prompts         26/s      96 ms    14.6 ms         204 ms      99% 100% 97% 98%
+   4 shared, chunks of 512         32/s     106 ms    12.5 ms          24 ms      100% 99% 98% 98%
+   1 prefill + 3 decode            18/s   18760 ms     9.2 ms          21 ms      96% 99% 99% 100%
+   2 prefill + 2 decode            32/s     160 ms    12.3 ms          25 ms      64% 51% 100% 98%
+   3 prefill + 1 decode            16/s      94 ms    34.1 ms          61 ms      52% 35% 22% 100%
+
+long prompts (6,000 in, 150 out); the latency columns are at 7 req/s
+   layout                       goodput   TTFT p90   TPOT p90  worst gap p90              GPU busy
+   4 shared, whole prompts          5/s     537 ms    17.4 ms         745 ms       99% 99% 98% 99%
+   4 shared, chunks of 512          8/s     529 ms    12.1 ms          21 ms      100% 98% 99% 98%
+   1 prefill + 3 decode             2/s   61040 ms     7.5 ms          44 ms       99% 92% 87% 83%
+   2 prefill + 2 decode             5/s    1625 ms     7.9 ms          44 ms       86% 82% 99% 99%
+   3 prefill + 1 decode             8/s     643 ms     8.5 ms          45 ms      67% 55% 46% 100%
+```
+
+- **Against whole prompts, the right split wins**: 32 against 26 for chat, and 8 against 5 for long prompts. The worst gap between tokens falls from
+  204 or 745 ms to under 50.
+- **The wrong split is a disaster.** With one prefill GPU, TTFT goes to 19 seconds for chat and a minute for long prompts, while the decode GPUs have room to spare.
+- **The best ratio depends on the workload.** Chat wants 2 + 2 and long prompts want 3 + 1. If your traffic changes during the day, a fixed ratio is wrong for part of it.
+- **Against chunks of 512, the split gains nothing** in this experiment.
+
+The last line needs a closer look.
+
+## The honest comparison
+
+The lab repeats the search for several TPOT targets and lets *both* sides choose their best setting: the chunk size on one side, and the ratio on the other.
+
+```text title="output, continued"
+the TPOT target decides it: goodput of the best layout of each kind
+   workload                             TPOT target           best shared            best split
+   chat (1,000 in, 250 out)                 25.0 ms       50/s (chunk 256)           39/s (2 + 2)
+   chat (1,000 in, 250 out)                 15.0 ms       43/s (chunk 256)           32/s (2 + 2)
+   chat (1,000 in, 250 out)                 10.0 ms       34/s (chunk 128)           18/s (1 + 3)
+   chat (1,000 in, 250 out)                  8.5 ms       20/s (chunk 128)           15/s (1 + 3)
+   long prompts (6,000 in, 150 out)         25.0 ms       11/s (chunk 512)            8/s (3 + 1)
+   long prompts (6,000 in, 150 out)         15.0 ms       11/s (chunk 256)            8/s (3 + 1)
+   long prompts (6,000 in, 150 out)         10.0 ms        8/s (chunk 128)            8/s (3 + 1)
+   long prompts (6,000 in, 150 out)          8.5 ms        8/s (chunk 128)            6/s (3 + 1)
+```
+
+Well-tuned chunking is as good or better everywhere. The reason is an assumption in the cost model: a step takes the *larger* of two times, reading the weights (7 ms) and computing the prompt tokens.
+A chunk of up to 175 tokens hides behind the weight read and is **free**. A decode step has unused compute, and a small chunk uses it. Splitting the phases gives that up: the decode GPUs' compute sits idle, and so does the prefill GPUs' bandwidth.
+
+Is a small chunk really free? `labs/m15/15.1/mixed_step.py` times it on a real engine:
+
+```text title="output (labs/m15/15.1/mixed_step.py, RTX 3050 Laptop)"
+SmolLM2-135M, 16 requests decoding with 512 tokens of context each: 14.9 ms per step
+
+  chunk   mixed step    added   chunk alone  added / alone
+     32      14.4 ms  -0.6 ms       11.5 ms           -5%
+     64      15.4 ms  +0.4 ms       10.8 ms            4%
+    128      17.2 ms  +2.3 ms       11.1 ms           20%
+    256      19.5 ms  +4.6 ms       11.2 ms           41%
+    512      28.9 ms +14.0 ms       18.8 ms           75%
+   1024      46.3 ms +31.4 ms       37.8 ms           83%
+```
+
+It is, up to about 64 tokens, and at 512 you pay 75% of its stand-alone cost. On this small model the fixed cost of a step is mostly kernel launches and not weight reads, but the effect is the same: a decode step has slack, and a
+small chunk fits into it.
+
+This agrees with what vLLM's
+[disaggregated prefill documentation](https://docs.vllm.ai/en/latest/features/disagg_prefill/) says in capitals: "Disaggregated prefill DOES NOT improve throughput."
+Its stated benefits are tuning TTFT and ITL separately and controlling tail ITL.
+
+<Callout type="insight">
+  A speedup always has a baseline. "Disaggregation serves several times more requests" is measured against prefill that blocks decode. Against chunked prefill with a
+  well-chosen chunk size, much of that gain is already taken.
+</Callout>
+
+## When it does pay
+
+The simulation leaves out the reasons large deployments use it anyway:
+
+- **You don't have to find the right chunk size.** The best one was 128, 256 or 512 depending on the row. The same vLLM page calls disaggregation "a much more reliable way to control tail ITL",
+  because in practice the right chunk size is hard to find.
+- **The phases can use different parallelism.** Prefill can run at TP2 while decode runs at TP8. For mixture-of-experts models this matters most: every expert-parallel step waits for
+  the whole group, so one long prefill stalls *every* decode in the cluster ([14.7](/learn/m14/wide-ep-moe-balancing)).
+- **They can use different hardware.** Decode needs bandwidth and memory, and prefill needs FLOPs. Older or cheaper GPUs can take one of the two.
+- **They scale separately.** Longer prompts need more prefill workers, and longer answers need more decode workers.
+- **Very strict TPOT targets with bursts of long prompts**, where any shared step is too much.
+
+The [llm-d project](https://github.com/llm-d/llm-d) lists reports from cloud providers of 10–30% and of up to 70% higher throughput for complete disaggregated deployments. These are vendor
+results for whole configurations, including routing and parallelism, and not for the split alone.
+
+A reasonable order of work: tune chunked prefill first, because it is one flag. Consider disaggregation when you run many GPUs, serve a large MoE model, or can't meet the ITL target with any chunk size.
+
+## What the link must carry
+
+```text title="output, end"
+the same 3 + 1 layout, long prompts, over slower links
+    400 Gb/s: moving 6,000 tokens of KV takes    16 ms, goodput 8/s
+    100 Gb/s: moving 6,000 tokens of KV takes    63 ms, goodput 8/s
+     25 Gb/s: moving 6,000 tokens of KV takes   252 ms, goodput 8/s
+     10 Gb/s: moving 6,000 tokens of KV takes   629 ms, goodput 0/s
+```
+
+The transfer happens after the first token, so it shows up as one long gap before the second. On a fast network it disappears next to the prefill itself. On an ordinary 10 Gb/s network it breaks the design. The simulator gives every request the full bandwidth, so real networks need more margin than this.
+
+<Callout type="note" title="Not measured here">
+  A real disaggregated deployment needs at least two GPUs that can run vLLM. [15.2](/learn/m15/kv-transfer) moves a real KV cache between two engines on one GPU. Multi-GPU numbers are an open contribution: see
+  [issue #24](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/24).
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. In `sim.py`, replace the `max` in the step cost with a sum, so that nothing overlaps. How does the comparison change? Which of the two is closer to the measured table?
+  2. Double all output lengths. What is the best split now?
+  3. Mix the two workloads half and half. Is there a ratio that serves both well?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ROUTER" note="Why the router treats prefill and decode workers as separate pools." />
+  <SourceCard id="FREGLY" note="Disaggregated prefill/decode chapters." />
+  <SourceCard id="ICP" note="Sections 3.3 and 7.5: what disaggregation does and does not claim." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What problem do chunked prefill and disaggregation both solve?',
+      options: [
+        'The KV cache is too large',
+        'A long prefill on a shared GPU stops all decoding users from receiving tokens',
+        'Weights take too long to load',
+        'The tokenizer is slow',
+      ],
+      answer: 1,
+      explain: 'In the simulation, the worst gap falls from 204–745 ms to 20–50 ms with either.',
+    },
+    {
+      q: 'Why can a small prefill chunk be almost free on a decode step?',
+      options: [
+        'It is skipped',
+        'Decode leaves most of the compute idle while it waits for memory, and the chunk uses that compute',
+        'Small chunks use lower precision',
+        'The chunk is processed on the CPU',
+      ],
+      answer: 1,
+      explain: 'On the real engine, 64 extra prompt tokens added 0.4 ms to a 14.9 ms step.',
+    },
+    {
+      q: 'A 1 prefill + 3 decode deployment has a TTFT of 19 seconds and healthy TPOT. What is wrong?',
+      options: [
+        'The network is too slow',
+        'Too few prefill workers for this traffic: prompts queue while the decode side has capacity to spare',
+        'The decode batch is too large',
+        'The KV cache is in FP16',
+      ],
+      answer: 1,
+      explain: 'A split fleet is only as fast as its scarcer half. 2 + 2 fixed it for the same traffic.',
+    },
+    {
+      q: 'A blog post reports 5× more goodput from disaggregation. What should you check first?',
+      options: [
+        'The colour of the charts',
+        'Whether the shared baseline used chunked prefill with a tuned chunk size',
+        'Whether it used Kubernetes',
+        'The number of layers in the model',
+      ],
+      answer: 1,
+      explain: 'Most of the interference disappears with good chunking, so the baseline decides the size of the claim.',
+    },
+  ]}
+/>

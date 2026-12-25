@@ -1,0 +1,186 @@
+---
+summary: "The vLLM Router is a small Rust program between clients and vLLM workers. This chapter reads it from the outside in: what happens to a request, which policy it uses by default and with which thresholds, how it runs a prefill/decode split, and which of its defaults you should change. It was checked against the source in December 2026, including one behaviour of consistent hashing that surprises people."
+duration: 25 min
+objectives:
+  - Follow a request through the router, in the aggregated and in the prefill/decode mode
+  - Explain the default cache-aware policy and what its three thresholds do
+  - Predict what consistent hashing does when a worker fails
+  - Read the router's defaults critically, and choose settings for a deployment
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[15.3](/learn/m15/load-balancing-policies) compared policies in a simulator. The [vLLM Router](https://github.com/vllm-project/router) implements them for real. It was
+[released in December 2025](https://vllm.ai/blog/2025-12-13-vllm-router-release) as a fork of the SGLang Model Gateway, is written in Rust, and speaks the same OpenAI-compatible API as the workers behind it. A client can't tell the difference.
+
+<Callout type="note" title="Version">
+  Everything here comes from the project's documentation and source at commit `e74ed54` (25 December 2026). The project changes quickly. Its
+  [CLI reference](https://github.com/vllm-project/router/blob/main/docs/cli_reference.md) lists the current flags and defaults.
+</Callout>
+
+## Starting it
+
+```bash
+pip install vllm-router
+vllm-router --worker-urls http://gpu1:8000 http://gpu2:8000 --port 30000
+```
+
+On Kubernetes, workers aren't listed by hand. The router watches for pods with a given label, and adds and removes them as they come and go:
+
+```bash
+vllm-router --service-discovery --selector app=vllm-worker --service-discovery-namespace default
+```
+
+## The path of a request
+
+1. **Receive.** An HTTP request arrives. If authentication is configured, the token is checked.
+2. **Filter.** Only *available* workers are considered: those that pass their health checks and whose circuit breaker is closed ([15.5](/learn/m15/resiliency)).
+3. **Choose.** The policy picks one of them.
+4. **Forward.** The request goes out, and the router counts it as in flight on that worker.
+5. **Stream.** Tokens are passed on as they arrive. The router doesn't collect the response.
+6. **Account.** When the stream ends, the count goes down, and success or failure is recorded for the breaker.
+
+The load the router uses is mostly this count of its **own** requests. For power of two, the source adds the load reported by the worker, which it polls every few seconds, to the local count. A comment explains why: with only the polled number,
+every request in between would go to the same worker that looked empty at the last poll.
+
+If you run two routers, each knows only its own requests. That is another reason to prefer policies that tolerate incomplete information.
+
+## The default policy: cache-aware
+
+If you don't pass `--policy`, you get `cache_aware`. It switches between two rules.
+
+**When the load is balanced, follow the cache.** The router keeps an approximate radix tree of the prompts it has sent to each worker. It finds the worker with the longest matching prefix. If the match covers more than `--cache-threshold` of the prompt (default **0.3**), that
+worker gets the request. Otherwise it goes to the worker with the lowest load.
+
+**When the load is unbalanced, ignore the cache** and use the shortest queue. "Unbalanced" means that both of these are true:
+
+$$
+\text{max} - \text{min} > 64 \qquad\text{and}\qquad \text{max} > 1.5 \times \text{min}
+$$
+
+where max and min are the requests in flight on the busiest and the idlest worker. The numbers are the defaults of `--balance-abs-threshold` and `--balance-rel-threshold`.
+
+Look at the 64. If each worker runs 200 requests at once, a difference of 64 is a third of a batch, which is a sensible limit. If your workers run 20 at once, because the model is large or the contexts are long, a worker can have **three full batches queued** before
+the valve opens. For small batches, lower it to a fraction of what one worker runs.
+
+The tree is a guess. The router doesn't see evictions, so it may send a request to a worker that has already forgotten the prefix. The cost is one normal prefill.
+
+## The other policies
+
+| `--policy` | What it does | Watch out for |
+|---|---|---|
+| `round_robin`, `random` | no state at all | ignores size and cache |
+| `power_of_two` | two random workers, the less loaded one | ignores the cache |
+| `consistent_hash` | same session, same worker | hot spots, and failures (below) |
+| `kv_aware` | scores the reuse *reported by the workers*, plus load | workers must publish KV events |
+
+`consistent_hash` needs a key. The router looks for one in a fixed order: first the headers `X-Session-ID`, `X-User-ID` and `X-Tenant-ID`, then other ID headers, then fields in the body such as `user`. If it finds none, it hashes the whole body. In that case only an *identical* request
+goes to the same place, and a growing conversation moves every turn. If you use this policy, **send the header**:
+
+```bash
+curl http://router:30000/v1/chat/completions -H "X-Session-ID: chat-8341" -H "Content-Type: application/json" -d '{...}'
+```
+
+Note a detail in the order: `X-Request-ID` is on the list. If a proxy in front adds a unique one to every request and there is no session header, every request hashes differently, and the affinity is gone without any error.
+
+<Callout type="warning" title="When a hashed worker fails">
+  In a textbook consistent-hash ring, the sessions of a failed worker spread over the remaining ones. This implementation does something simpler: if the target worker isn't available, the request goes to the **first healthy worker in the list**
+  (`src/policies/consistent_hash.rs`). *All* of the failed worker's sessions land on one replica, which now has twice the load and none of their caches. Plan for that headroom, or use `cache_aware`, which spreads them by load.
+</Callout>
+
+`kv_aware` is the exact version of `cache_aware`. Workers publish an event for every block they store or evict, and the router keeps an index. It needs matching settings on both sides, including the hash function for block keys, which the
+[KV-aware guide](https://github.com/vllm-project/router/blob/main/docs/load_balancing/kv_aware.md) lists.
+
+## Prefill/decode mode
+
+With separate worker pools ([15.1](/learn/m15/why-disaggregate)), the router becomes the coordinator:
+
+```bash
+vllm-router --vllm-pd-disaggregation \
+  --prefill http://p1:8081 --prefill http://p2:8082 \
+  --decode  http://d1:8083 --decode  http://d2:8084 \
+  --prefill-policy cache_aware --decode-policy power_of_two
+```
+
+1. It picks a prefill worker and a decode worker, each with its own policy.
+2. It sends the prompt to the prefill worker and asks for a single token.
+3. The answer contains the parameters that identify the KV cache. The router adds them to the request for the decode worker.
+4. The decode worker fetches the KV directly from the prefill worker ([15.2](/learn/m15/kv-transfer)), and the router streams its tokens to the client.
+
+**The KV never passes through the router.** It handles only the paperwork. That is how one process on a CPU can coordinate transfers of many gigabytes per second.
+
+The two policies above are different on purpose. Prefix caches matter for prefill, so that side follows the cache. The decode side has nothing to look up, so it balances load.
+
+## What the release post measured
+
+The post compares the router with llm-d's default queue-aware balancing and with Kubernetes' built-in round robin. For Llama 3.1 8B on 8 prefill and 8 decode pods, it reports 25% more requests per second than llm-d and 100% more than Kubernetes. For DeepSeek-V3 with one prefill and one decode pod, it is level with llm-d and
+again 100% above Kubernetes.
+
+Read it with [13.5](/learn/m13/benchmark-pitfalls) in mind. These are the authors' measurements of their own project, from one year ago. The Kubernetes balancer doesn't know about prefill and decode at all, so the 100% mostly shows that a P/D deployment needs a router that does.
+
+## Settings to look at first
+
+- **`--balance-abs-threshold`**: lower it if your workers run fewer than about 100 requests at once.
+- **Health checks**: every 60 seconds by default, and three failures mark a worker as unhealthy. A worker that hangs can therefore stay in the pool for minutes. The circuit breaker reacts faster, but only to requests that fail.
+- **Request timeout**: 30 minutes by default, which suits long generations and hides stuck ones.
+- **Metrics**: Prometheus on port 29000. It listens only on `127.0.0.1` unless you change `--prometheus-host`.
+
+<Callout type="note" title="Exercises">
+  1. Start two copies of the course's server from [10.7](/learn/m10/deploy-openai-compatible) on two ports with `--enable-prefix-caching`, and put the router in front. Send a five-turn conversation with and without `X-Session-ID`. Compare the TTFTs.
+  2. Your workers run at most 32 requests each. Pick values for the two balance thresholds and justify them.
+  3. Kill one worker while a `consistent_hash` test is running. Which worker's queue grows?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ROUTER" note="The release post: architecture, policies, P/D support and benchmarks." />
+  <SourceCard id="TTFT" note="Week 8: running a router in front of vLLM." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'With the default cache_aware policy, when does the router ignore the prefix cache and use the shortest queue?',
+      options: [
+        'Always',
+        'When the busiest worker has more than 64 requests more than the idlest one and also more than 1.5 times as many',
+        'When the prompt is shorter than 64 tokens',
+        'When a worker restarts',
+      ],
+      answer: 1,
+      explain: 'Both conditions must hold. The absolute one is easy to miss on workers with small batches.',
+    },
+    {
+      q: 'You use consistent_hash, but a chat\'s turns land on different workers. The client sends no session header, and a proxy adds a unique X-Request-ID. What is happening?',
+      options: [
+        'The ring is broken',
+        'The request ID is used as the hash key, so every turn hashes differently',
+        'The workers are unhealthy',
+        'Consistent hashing doesn\'t support chat',
+      ],
+      answer: 1,
+      explain: 'The router takes the first key it finds in a fixed order. Send X-Session-ID, which has the highest priority.',
+    },
+    {
+      q: 'In prefill/decode mode, what does the router do with the KV cache?',
+      options: [
+        'It receives it and forwards it',
+        'It stores it in Redis',
+        'It only passes on the parameters that let the decode worker fetch it directly from the prefill worker',
+        'It compresses it',
+      ],
+      answer: 2,
+      explain: 'The data path is worker to worker. The router carries only the control information.',
+    },
+    {
+      q: 'One of four workers fails under consistent_hash. According to the source, where do its sessions go?',
+      options: ['Spread evenly over the other three', 'All to the first healthy worker', 'They are rejected', 'To a random worker for each request'],
+      answer: 1,
+      explain: 'The fallback is the first healthy worker in the list, so one replica receives the whole share.',
+    },
+  ]}
+/>

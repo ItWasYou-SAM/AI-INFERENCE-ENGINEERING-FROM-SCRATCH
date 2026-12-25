@@ -1,0 +1,195 @@
+---
+summary: "Traffic changes by the hour, and GPUs are too expensive to leave idle. This chapter puts the fleet on Kubernetes and scales it. The hard part is choosing the signal: in a one-hour simulation, scaling on GPU utilization costs almost as much as never scaling at all, and scaling on requests in flight saves more than a quarter. The second hard part is time. A replica that needs ten minutes to start arrives after the users have left."
+duration: 35 min
+objectives:
+  - Name the Kubernetes objects behind an LLM service and what each is for
+  - Explain why GPU utilization is a poor scaling signal for LLM servers, and what to use in its place
+  - Predict how start-up time limits what an autoscaler can do, and list ways to shorten it
+  - Configure KEDA to scale vLLM on Prometheus metrics
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+You have a router ([15.4](/learn/m15/vllm-router)) and workers. Something must start the workers, restart them when they die, replace them during upgrades, and change their number. That is what **Kubernetes** does.
+
+## The pieces
+
+Kubernetes keeps reality equal to a description. You write down "three copies of this container, with one GPU each", and controllers make it so and keep it so.
+
+| Object | Role in an LLM service |
+|---|---|
+| **Pod** | one running vLLM server with its GPUs |
+| **Deployment** | "keep N of these pods running", and rolling upgrades |
+| **Service** | a stable name for a changing set of pods |
+| **Device plugin** | tells Kubernetes about GPUs, so that a pod can request `nvidia.com/gpu: 1` |
+| **Persistent volume** | holds model weights, so that not every pod downloads them |
+| **Startup and readiness probes** | keep traffic away until the model is loaded |
+| **HorizontalPodAutoscaler** | changes N according to a metric |
+
+A model that spans several servers needs one more: a **LeaderWorkerSet**, which treats a group of pods as one unit. If one of them dies, the whole group restarts, because a tensor-parallel group with a missing member is useless.
+
+Don't use a plain Service to spread the traffic. It balances *connections* and knows nothing about load or caches. Put the router between.
+
+The **[vLLM production stack](https://github.com/vllm-project/production-stack)** packages all of this as a Helm chart: engines, a router, Prometheus, Grafana, and optional KV offloading.
+
+## What should trigger scaling?
+
+The autoscaler compares a number with a target and adjusts the replica count. Everything depends on the number.
+
+`labs/m15/15.6/autoscale.py` simulates an hour: a quiet start at 10 requests per second, a ramp to 70, a sudden burst to 100, and a decline. Each engine can run 48 requests at once, and a new one takes three minutes to start.
+
+```bash
+python labs/m15/15.6/autoscale.py       # Python only, about 90 seconds
+```
+
+```text title="output (a simulation)"
+one hour, 10 to 70 requests/s with a burst to 100; target: first token within 1 s
+
+   scaling signal                     start-up  within 1 s   TTFT p99  peak fleet  GPU-hours
+   none: 12 replicas all hour                -     100.0%      0.2 s          12       12.1
+   none: 6 replicas all hour                 -      80.8%     42.2 s           6        6.0
+   GPU utilization at 70%                180 s     100.0%      0.2 s          12       10.9
+   queue depth over 10 per replica       180 s      96.0%     29.7 s          12        7.3
+   requests in flight, 30 per replica    180 s      96.7%      7.2 s          12        8.6
+   requests in flight, 30 per replica     30 s      98.4%      1.4 s          12        6.9
+   requests in flight, 30 per replica    600 s      77.1%    296.1 s          12        8.3
+```
+
+**GPU utilization** looks like a success: 100% within the target. But it used 10.9 GPU-hours, nearly the 12.1 of a fleet that never scales. A continuous-batching engine runs a step whenever it has *any* request, so its GPU shows as busy with one user or with forty ([7.3](/learn/m07/what-kernel-time-measures)). The autoscaler
+sees 100% everywhere, scales to the maximum, and stays there. For a web service, CPU utilization is the default signal. For LLMs, its GPU counterpart carries almost no information.
+
+**Queue depth** (`vllm:num_requests_waiting`) reacts to a real problem, and only once there is one. While the batch has free slots, the queue is empty. When it starts to grow, the fleet is already full, and help is three minutes away. It is the cheapest option here, and has a p99 of 30 seconds.
+
+**Requests in flight** (waiting plus running) rises *before* the fleet is full. A target of 30 per replica, for engines that can take 48, leaves room for growth while new replicas start. Its p99 is four times better than with queue depth, for 18% more GPU time.
+
+<Callout type="insight">
+  Scale on a number that is proportional to demand and that moves before users notice. For LLM engines, that is work in flight: requests, or better still tokens, per replica. The target comes from a load test ([13.4](/learn/m13/load-testing)).
+</Callout>
+
+If your prompts vary a lot in length, count *tokens* waiting to be prefilled and not requests. llm-d's [autoscaling documentation](https://github.com/llm-d/llm-d/tree/main/docs/architecture/autoscaling) describes five signals of this family, including one that scales directly on predicted latency against the SLO. It also states the reason for avoiding the
+obvious one: GPU utilization can sit near 100% whether the server is lightly loaded or saturated.
+
+## Start-up time decides the rest
+
+Compare the last three rows of the table: the same signal with a start-up time of 30, 180 and 600 seconds. With 30 seconds, the autoscaler is better *and* cheaper than with three minutes. With ten minutes, a quarter of the users wait too long, because each new replica answers a question from ten minutes ago.
+
+Where do the minutes go? For a cold pod on a new node:
+
+| Step | Typical | Shorten it with |
+|---|---|---|
+| Get a GPU node from the cloud | 1–10 min, or never | a warm pool of spare nodes |
+| Pull the container image (10+ GB) | 1–3 min | images preloaded on the nodes |
+| Download the weights | 16 GB at 1 GB/s: 16 s; 141 GB over 25 Gb/s: 47 s; from a slow store: many minutes | a local NVMe cache or a shared volume; streaming loaders |
+| Load the weights to the GPU | seconds to a minute | faster disks, parallel loading |
+| Compile, capture CUDA Graphs, warm up | 0.5–2 min | a persistent compile cache |
+| Fill the prefix cache | the first minutes of traffic | loading KV from other replicas or a shared store |
+
+The table's times are orders of magnitude and not measurements. Measure your own, step by step, from the pod's events and vLLM's startup log.
+
+The last row is easy to forget. A new replica has an empty cache, so a KV-aware router avoids it, while a hash-based one sends it sessions whose history it has to recompute. Either way, it isn't immediately worth a full replica.
+
+If you can't make starting fast enough, start earlier: keep some headroom, or scale on a schedule when your traffic follows the clock.
+
+**Scaling to zero** saves the most for a rarely used model, and the first user pays the entire start-up time. vLLM's sleep mode is a compromise: the process stays alive with its weights in CPU memory, and it wakes in seconds.
+
+## Scaling down is the dangerous direction
+
+- **Go slowly.** In the lab, one replica leaves every five minutes. Traffic that drops for a minute often returns.
+- **Drain first** ([15.5](/learn/m15/resiliency)): stop new requests and let the running ones finish. Set `terminationGracePeriodSeconds` above your longest generation.
+- **A removed replica takes its prefix cache with it.** Its conversations start cold elsewhere.
+
+## On a real cluster 🔴
+
+You need a Kubernetes cluster with at least two GPUs, plus `kubectl` and `helm`. The files are in `labs/m15/15.6/`.
+
+```bash
+helm repo add vllm https://vllm-project.github.io/production-stack
+helm install vllm vllm/vllm-stack -f labs/m15/15.6/values.yaml
+kubectl get pods -w                       # wait until the engine is Ready
+
+helm repo add kedacore https://kedacore.github.io/charts
+helm install keda kedacore/keda --namespace keda --create-namespace
+kubectl apply -f labs/m15/15.6/scaledobject.yaml
+```
+
+**KEDA** connects Prometheus to the autoscaler. It evaluates a query, divides the result by a threshold, and hands the outcome to a standard HorizontalPodAutoscaler:
+
+```yaml title="labs/m15/15.6/scaledobject.yaml (excerpt)"
+triggers:
+  - type: prometheus
+    metadata:
+      serverAddress: http://prometheus-operated.monitoring.svc:9090
+      query: sum(vllm:num_requests_waiting) + sum(vllm:num_requests_running)
+      threshold: "30"
+```
+
+With 95 requests in flight and a threshold of 30, it asks for $\lceil 95 / 30 \rceil = 4$ replicas. Prometheus must already be scraping the engines. The production stack's
+[KEDA tutorial](https://github.com/vllm-project/production-stack/blob/main/tutorials/20-keda-autoscaling.md) installs it, and scales on `vllm:num_requests_waiting` alone.
+
+To watch it work, forward the router's port, run the sweep from 13.4 against it, and keep `kubectl get hpa,pods -w` open.
+
+<Callout type="note" title="Not run on the course machine">
+  The simulation above was run. The cluster part wasn't, because it needs Kubernetes with two or more GPUs. It follows the production stack's and KEDA's documentation. A tested run is an open contribution: see
+  [issue #25](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/25).
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. In the lab, change the target from 30 to 15 and to 45 requests per replica. Plot p99 against GPU-hours.
+  2. Add a schedule: at minute 8, add four replicas whatever the signal says. How does it compare with halving the start-up time?
+  3. Measure how long your own server takes from `vllm serve` to the first token. Which row of the table dominates?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ROUTER" note="Kubernetes service discovery for workers." />
+  <SourceCard id="ICP" note="Section 6.3: autoscaling with different kinds of capacity." />
+  <SourceCard id="AIR" note="Section 7: a walkthrough of the vLLM production stack, and the llm-d architecture." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why did scaling on GPU utilization use nearly as many GPU-hours as a fixed maximum fleet?',
+      options: [
+        'The GPUs were defective',
+        'A continuous-batching engine is "busy" with even one request, so the signal stays near 100% and the autoscaler never scales down',
+        'Utilization is measured too rarely',
+        'Larger fleets use less power',
+      ],
+      answer: 1,
+      explain: 'Utilization says that a kernel is running, not how full the batch is.',
+    },
+    {
+      q: 'What is the drawback of scaling on queue depth alone?',
+      options: [
+        'vLLM doesn\'t export it',
+        'The queue is empty until the batch is full, so by the time it grows, users are already waiting and new replicas are minutes away',
+        'It costs more GPU-hours than any other signal',
+        'It can\'t be used with KEDA',
+      ],
+      answer: 1,
+      explain: 'It is a late signal. Requests in flight rises before the fleet is full.',
+    },
+    {
+      q: 'Your replicas take 10 minutes to start, and your traffic doubles within 5. What helps most?',
+      options: [
+        'A more sensitive threshold',
+        'Shorter start-up (cached images and weights), headroom, or scaling on a schedule',
+        'Scaling down faster',
+        'More Prometheus replicas',
+      ],
+      answer: 1,
+      explain: 'No reactive signal can compensate for a delay that is longer than the change itself.',
+    },
+    {
+      q: 'KEDA\'s query returns 100 requests in flight, and the threshold is 30. How many replicas does it ask for?',
+      options: ['3', '4', '30', '100'],
+      answer: 1,
+      explain: '⌈100 / 30⌉ = 4.',
+    },
+  ]}
+/>

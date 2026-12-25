@@ -1,0 +1,13 @@
+# helm repo add vllm https://vllm-project.github.io/production-stack
+# helm install vllm vllm/vllm-stack -f labs/m15/15.6/values.yaml
+servingEngineSpec:
+  runtimeClassName: ""
+  modelSpec:
+    - name: "qwen3"
+      repository: "vllm/vllm-openai"
+      tag: "latest"                    # pin a version for anything you keep
+      modelURL: "Qwen/Qwen3-0.6B"      # small enough for any GPU; change it for real use
+      replicaCount: 1
+      requestCPU: 4
+      requestMemory: "16Gi"
+      requestGPU: 1
