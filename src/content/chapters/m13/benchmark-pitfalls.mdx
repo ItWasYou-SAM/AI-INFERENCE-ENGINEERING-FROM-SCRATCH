@@ -1,0 +1,200 @@
+---
+summary: "One engine, one model and one GPU can produce headline numbers from 82 to 13,797 tokens per second without a line of the engine changing. Only the measurement changes. This chapter reproduces the most common benchmarking mistakes on a real engine, explains how each one happens honestly, and ends with a checklist for a result that someone else can reproduce."
+duration: 25 min
+objectives:
+  - Recognize the common ways an inference benchmark misleads, and estimate how large each effect is
+  - Explain why latency and throughput must come from the same run
+  - Decide whether a measured difference is larger than run-to-run noise
+  - Write down everything another person needs to reproduce a serving benchmark
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Most misleading benchmarks aren't dishonest. Someone ran a tool with its defaults, got a number and published it. The number is real. It
+just answers a different question from the one the reader has.
+
+`labs/m13/13.5/pitfalls.py` runs the Module 10 mini engine five ways. The engine, the model and the GPU are identical in every row:
+
+```bash
+python labs/m13/13.5/pitfalls.py      # GPU recommended; about a minute
+```
+
+All outputs below are from an RTX 3050 6GB Laptop GPU with SmolLM2-135M, on AC power.
+
+## 1. Measuring the warm-up
+
+```text title="output, part 1"
+1. Warm-up: the first request after start-up, then the same shape again
+   first request: TTFT 247 ms;  after warm-up: 18 ms
+```
+
+The first request is **14 times slower**. It pays for loading kernels, growing the memory allocator's pool and filling caches. Engines
+with `torch.compile` or CUDA Graphs ([8.7](/learn/m08/torch-compile-cuda-graphs)) pay more, because they also compile and capture.
+
+In a short test this one request can be your entire p99. Send warm-up requests with the same shapes as the test and throw them away. If
+you care about cold starts, as an autoscaler does ([15.6](/learn/m15/kubernetes-autoscaling)), measure them separately and say so.
+
+## 2. Choosing the workload that flatters you
+
+```text title="output, part 2"
+2. The workload decides the number (64 requests, up to 32 running)
+    prompt  output  output tok/s  total tok/s
+        32     256         1,667        1,876
+       512     128         1,039        5,196
+      2048      32           212       13,797
+```
+
+"This server does 13,797 tokens per second" and "this server does 212 tokens per second" are both true, **of the same run**. The first
+counts prompt tokens and the second counts only generated ones. Across rows, output throughput varies by 8× with the prompt and output lengths.
+
+So a throughput number needs three labels: the input length, the output length, and which tokens were counted. Better still is a workload
+sampled from your own traffic. Fixed lengths also hide the scheduling problems that mixed lengths cause
+([13.2](/learn/m13/percentiles-tail-latency)).
+
+A quieter version of this mistake is letting the model decide when to stop. If one configuration ends its answers earlier, it finishes
+sooner and looks faster. For speed comparisons fix the output length (`--ignore-eos`), and check quality separately.
+
+## 3. Taking latency from one run and throughput from another
+
+```text title="output, part 3"
+3. Latency from one run, throughput from another (512 in, 128 out)
+    running  output tok/s  TPOT p50
+          1            82    11.6ms
+          8           518    13.2ms
+         64         1,159    47.4ms
+```
+
+A page that says "**1,159 tokens/s** throughput, **11.6 ms** per token" describes a server that doesn't exist. The first number is from
+64 concurrent requests and the second from one. At the load that gives 1,159 tokens/s, each user waits 47.4 ms per token.
+
+The honest format is the **curve**: throughput against latency, one point per load level. When comparing two systems, compare
+the curves, or fix one axis: "tokens per second at TPOT ≤ 30 ms".
+
+## 4. Benchmarking the prefix cache by accident
+
+```text title="output, part 4"
+4. Repeated prompts with prefix caching on (one 1,536-token prompt sent 16 times, one at a time, vs 16 different ones)
+   different  median TTFT  53.9 ms   prefix-cache hit rate 0%
+   identical  median TTFT  12.6 ms   prefix-cache hit rate 93%
+```
+
+Prefix caching is on by default in vLLM. Send the same prompt repeatedly, or rerun a test with the same random seed against a server that is
+still up, and you skip nearly all of the prefill. Here TTFT looks 4.3× better. GuideLLM's
+[metrics guide](https://github.com/vllm-project/guidellm/blob/main/docs/en/guides/metrics.md) warns about this case: a previous
+run with the same seed can fill the cache for the next one.
+
+It can go wrong in the other direction too. Random prompts have a hit rate of zero, while real chat traffic shares system prompts and
+history. Report the hit rate with the result. Then the reader can judge whether it resembles their traffic.
+
+## 5. Reporting noise as a speedup
+
+```text title="output, part 5"
+5. Run-to-run spread: the same test eight times (512 in, 64 out, 16 running)
+   output tok/s: 752 757 785 771 749 776 783 767
+   mean 768, spread (max - min) / mean = 4.6%
+```
+
+Nothing changed between those eight runs. If an optimization gives you 3% on this machine, one run before and one run after can't show
+it. Repeat each configuration several times, **alternate** them (A, B, A, B) so that slow drift such as heating affects both, and report
+the spread. This is a laptop, where the clock follows temperature and power. Servers are steadier but not constant.
+
+Before comparing, also check what the machine is doing: the power profile, other processes on the GPU, and thermal throttling. In
+Module 7, the laptop's power-saving profile alone made CPU-bound decode about twice as slow.
+
+## 6. Letting the server set the pace
+
+A closed-loop test (C users, each waiting for an answer) slows down when the server does, so it never sees overload. This is the
+subject of [13.4](/learn/m13/load-testing), and it is the mistake that most often survives into production planning.
+
+## 7. An unfair baseline
+
+"3× faster than vLLM" can mean three times faster than an old version, with default flags, without quantization, against your
+system's tuned configuration with a quantized model. Give the baseline the same effort: a current version, the same precision, the same
+parallelism, the same prefix-cache setting and flags tuned for the same objective. Then publish both command lines, so that a reader who
+knows the other system can correct you.
+
+Speed also isn't free of quality. A comparison between FP16 and INT4 needs a quality number beside it
+([12.6](/learn/m12/quantization-shootout)).
+
+<Callout type="insight">
+  Ask one question of every number, including your own: **what would have to be true for this to be the wrong comparison?** The engine
+  above went from 82 to 13,797 tokens/s without changing.
+</Callout>
+
+## The checklist
+
+A result can be reproduced if it comes with all of these:
+
+| | Record |
+|---|---|
+| **Hardware** | GPU model and count, memory, interconnect, power limit, CPU |
+| **Software** | engine version or commit, driver, CUDA, PyTorch |
+| **Model** | exact name and revision, precision, quantization method |
+| **Server** | the full command line, including the flags you left at default but know matter: max batch, chunk size, prefix caching |
+| **Workload** | dataset or length distributions, seed, output-length rule, prefix-cache hit rate |
+| **Load** | open or closed loop, rates or concurrencies, duration, number of requests, warm-up discarded |
+| **Results** | throughput **and** latency percentiles from the same run, errors, goodput with its SLO, spread over repeats |
+| **Raw data** | per-request timestamps, so that others can compute their own metric |
+
+The capstone's report generator ([C.3](/learn/capstone/route-and-publish)) fills in most of this table automatically. Doing it by hand is
+how fields get forgotten.
+
+<Callout type="note" title="Exercises">
+  1. Find a published inference benchmark and score it against the checklist. Which missing row matters most for its claim?
+  2. Run part 5 while something else uses your CPU, such as a video call. How large must an improvement be before you would believe it?
+  3. Write the most flattering true sentence you can about the mini engine from the outputs above. Then write the most useful one.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 5: benchmarking a service and publishing the result." />
+  <SourceCard id="AIR" note="Section 1: public benchmark methodologies, including Artificial Analysis." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A page advertises 1,159 tokens/s and 11.6 ms per token. The first is from 64 concurrent requests and the second from one. What is wrong?',
+      options: [
+        'Nothing, both were measured',
+        'No single load level gives both: at 1,159 tokens/s each user saw 47.4 ms per token',
+        'Throughput should be in requests per second',
+        'The units are inconsistent',
+      ],
+      answer: 1,
+      explain: 'Each load level is one point on the throughput–latency curve. Combining the best end of each axis describes a server nobody can use.',
+    },
+    {
+      q: 'You run the same benchmark twice with the same seed against the same running server. The second run has a much better TTFT. The likely cause?',
+      options: ['The GPU warmed up to a faster clock', 'The prompts were already in the prefix cache', 'Quantization', 'Fewer output tokens'],
+      answer: 1,
+      explain: 'The same seed means the same prompts. Restart the server, change the seed or report the hit rate.',
+    },
+    {
+      q: 'Your change improves throughput from 768 to 790 tokens/s, one run each, on the lab machine. What do you do?',
+      options: [
+        'Publish a 3% speedup',
+        'Repeat and alternate both versions: the spread between identical runs was already 4.6%',
+        'Discard the change',
+        'Run it once more and take the better result',
+      ],
+      answer: 1,
+      explain: 'A difference smaller than the noise needs repeated, interleaved runs. Picking the best run is another way to be misled.',
+    },
+    {
+      q: 'Why fix the output length (ignore EOS) in a speed comparison between a model and its quantized version?',
+      options: [
+        'It makes the answers better',
+        'Otherwise the version that stops earlier does less work and looks faster',
+        'EOS tokens are slow to generate',
+        'It is required by the OpenAI API',
+      ],
+      answer: 1,
+      explain: 'Quantization can change what the model writes, and so when it stops. Compare speed at equal work, and quality separately.',
+    },
+  ]}
+/>

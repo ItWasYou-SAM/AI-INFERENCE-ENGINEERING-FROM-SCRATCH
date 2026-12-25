@@ -1,0 +1,193 @@
+---
+summary: "The average latency describes nobody. Queues make a few requests far slower than the rest, and those few are the ones users remember. This chapter explains where the tail comes from, why it explodes near full load, and three mistakes that hide it: averaging percentiles across replicas, reading a p99 from a hundred samples, and forgetting that an agent making twenty calls waits for the slowest one."
+duration: 25 min
+objectives:
+  - Define a percentile and explain why means hide the experience of slow requests
+  - Predict how p99 latency grows as a server approaches full utilization
+  - Combine latency data from several replicas correctly
+  - Compute how often a task that fans out into N calls hits the tail
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import TailLatency from '../../../components/viz/TailLatency.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Sort all of today's requests by latency. The **p-th percentile** is the value that p% of them don't exceed. The p50, or median, is the
+request in the middle. The p99 is the point where only 1 request in 100 is slower.
+
+Latency distributions are lopsided. Nothing can finish faster than the work takes, but a request can always wait longer. So there is a
+hard floor on the left and a long **tail** on the right. The mean lands somewhere between the typical request and the unlucky ones and
+describes neither.
+
+## Queues make the tail
+
+Take the simplest possible server. It does one thing at a time, each job takes 1 second on average, and jobs arrive at random. Now vary
+only how busy it is. `labs/m13/13.2/percentiles.py` simulates 400,000 jobs at each load:
+
+```bash
+python labs/m13/13.2/percentiles.py      # NumPy only, a few seconds
+```
+
+```text title="output, part 1"
+1. Queueing makes the tail (one server, Poisson arrivals, 1 s mean service, exponential)
+     load    mean     p50     p95     p99   (time in system, s)
+      50%     2.0     1.4     6.0     9.2
+      70%     3.3     2.3     9.8    15.1
+      80%     5.0     3.5    14.9    23.4
+      90%     9.8     6.8    29.7    43.5
+      95%    18.4    12.6    55.6    83.4
+```
+
+The work never changes: 1 second per job. At 50% load the p99 is 9 seconds, and at 95% it is 83. For this model there is an exact
+answer, with $\rho$ the load and $S$ the mean service time:
+
+$$
+\text{mean time in system} = \frac{S}{1 - \rho}, \qquad \text{p99} = \ln(100) \cdot \frac{S}{1 - \rho} \approx 4.6 \times \text{mean}
+$$
+
+The $1/(1-\rho)$ is the important part. Going from 50% to 80% load costs 2.5× in latency. Going from 80% to 95% costs another 4×. A
+server at 95% utilization isn't using its last 5% as a safety margin. It has already spent it.
+
+An LLM engine isn't this simple. It serves many requests at once, and its service rate changes with the batch. But the shape is the same,
+because the cause is the same: random arrivals bunch up, and each bunch must wait for the one before it. You will see it on a real engine
+in [13.4](/learn/m13/load-testing).
+
+<Figure label="fig. 13.2" caption="Time in system for 40,000 jobs through a single-server queue. Each needs 1 second of work on average. Note the log axis.">
+  <TailLatency client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. Move the load from 50% to 90%. The whole distribution slides right, although no request needs more work.
+  2. Go from 90% to 97%. A few points of extra utilization cost more latency than everything up to 80% did.
+  3. Set the load to 50% and raise the parallel calls to 20. A typical *task* is now about as slow as a p97 call.
+</Callout>
+
+### What makes LLM tails worse
+
+- **Request sizes vary enormously.** One prompt has 50 tokens, the next 50,000. In queueing theory, wait times grow with the *variance*
+  of the job size, not only its mean.
+- **Neighbours share your steps.** A long prefill in your batch slows your next token ([10.3](/learn/m10/chunked-prefill)).
+- **Preemption.** When the KV cache fills up, a request can lose its state and start again ([10.2](/learn/m10/scheduler)).
+- **Cold paths.** The first request after a start, a new prompt length, or an empty prefix cache.
+
+## Mistake 1: averaging percentiles
+
+Three replicas each report their p99, and the dashboard shows the average of the three:
+
+```text title="output, part 2"
+2. Averaging percentiles is wrong. Three replicas, one of them slow and quiet:
+   replica 0: 50,000 requests  p99 = 0.51 s
+   replica 1: 45,000 requests  p99 = 0.51 s
+   replica 2:  5,000 requests  p99 = 3.82 s
+   mean of the three p99s = 1.61 s;  p99 of all requests = 2.09 s
+```
+
+The average of percentiles isn't the percentile of anything. It can be too low, as here, or too high. Weighting by traffic doesn't
+repair it either. The only correct way is to combine the underlying data and take the percentile once.
+
+That is why monitoring systems export **histograms** and not percentiles. Bucket counts can be added across replicas, and the percentile
+is computed from the sum ([13.3](/learn/m13/prometheus-grafana)).
+
+## Mistake 2: a p99 from a hundred requests
+
+By definition, 1% of requests are above the p99. In a test with 100 requests, that's one request. The reported p99 is then simply one of
+the slowest samples you happened to get:
+
+```text title="output, part 4"
+4. A p99 from few samples is mostly noise (true p99 above; 2,000 repeated tests each)
+       50 requests: 90% of tests report a p99 between 0.78 and 1.92 s
+      100 requests: 90% of tests report a p99 between 0.82 and 1.48 s
+      500 requests: 90% of tests report a p99 between 1.02 and 1.39 s
+    2,000 requests: 90% of tests report a p99 between 1.11 and 1.30 s
+   10,000 requests: 90% of tests report a p99 between 1.16 and 1.26 s
+```
+
+The true value is 1.21 s. With 100 requests, two runs of the *same* server can easily differ by 50%. A useful rule: collect at least
+**100 samples beyond the percentile**, so 10,000 requests for a p99. If you can't afford that, report the p95 or p90, and say how many
+requests it came from.
+
+## Mistake 3: forgetting fan-out
+
+An agent that sends 20 parallel LLM calls and waits for all of them doesn't see a typical latency. It sees the **maximum** of 20 draws.
+If each call has a 1% chance of being a p99 call, the chance that at least one is:
+
+$$
+P(\text{hit the tail}) = 1 - 0.99^{N}
+$$
+
+```text title="output, part 3"
+3. Fan-out: an agent that makes N calls waits for the slowest one
+   one call: p50 = 0.30 s, p99 = 1.21 s
+     1 parallel calls: p50 = 0.30 s;   1% of tasks hit at least one p99 call (1 - 0.99^1 = 1%)
+     5 parallel calls: p50 = 0.59 s;   5% of tasks hit at least one p99 call (1 - 0.99^5 = 5%)
+    20 parallel calls: p50 = 0.90 s;  18% of tasks hit at least one p99 call (1 - 0.99^20 = 18%)
+   100 parallel calls: p50 = 1.31 s;  63% of tasks hit at least one p99 call (1 - 0.99^100 = 63%)
+```
+
+At 100 calls, the *median* task is slower than the p99 of a single call. This argument comes from Dean and Barroso's
+[The Tail at Scale](https://research.google/pubs/the-tail-at-scale/), written about web search in 2013, and it applies to agents
+unchanged. The same maximum appears inside the GPU cluster: with tensor or expert parallelism, every step waits for its slowest GPU
+([14.7](/learn/m14/wide-ep-moe-balancing)).
+
+<Callout type="insight">
+  The tail isn't a rare event that happens to other people. For anything made of many calls, the tail of one call is the typical
+  experience of the whole.
+</Callout>
+
+## What to report
+
+- **p50 and p99 (or p95) together.** The p50 shows the engine's normal speed; the gap between them shows queueing and interference.
+- **At a stated load.** A p99 without an arrival rate is meaningless, as the first table shows.
+- **With the sample count.**
+- **Per class**, when classes differ. Mixing 50-token chats with 50,000-token documents gives a p99 that only describes the documents.
+
+<Callout type="note" title="Exercises">
+  1. Use the formula to find the highest load at which the p99 of the simple queue stays under 10× the service time.
+  2. In the lab, replace exponential service times with constant ones. What happens to the p99 at 90% load? What does this say about
+     capping prompt lengths?
+  3. Your agent makes 10 parallel calls and must finish within 2 s in 95% of cases. Which percentile of a single call has to be under 2 s?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Weeks 3 and 5: reading latency distributions from a real service." />
+  <SourceCard id="AIR" note="Section 2: production write-ups in which the tail, not the mean, was the incident." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the simple queue, load rises from 80% to 95%. The work per request is unchanged. What happens to latency?',
+      options: ['It rises by about 15%', 'It roughly quadruples, because latency scales as 1/(1 − load)', 'It stays the same until 100%', 'It doubles'],
+      answer: 1,
+      explain: '1/(1 − 0.80) = 5 and 1/(1 − 0.95) = 20. The lab measured a mean of 5.0 s and 18.4 s.',
+    },
+    {
+      q: 'Four replicas report p99 TTFTs of 0.4, 0.4, 0.5 and 2.7 s. What is the fleet\'s p99?',
+      options: ['1.0 s, the average', '2.7 s, the maximum', 'It can\'t be computed from these numbers; you need the combined samples or histogram buckets', '0.45 s, the median'],
+      answer: 2,
+      explain: 'It depends on how many requests each replica served and on their full distributions. Histogram buckets can be summed; percentiles can\'t.',
+    },
+    {
+      q: 'An agent waits for 50 parallel calls. About how often does it hit at least one call slower than the p99?',
+      options: ['1% of the time', '10%', '40%', '99%'],
+      answer: 2,
+      explain: '1 − 0.99^50 ≈ 0.395.',
+    },
+    {
+      q: 'You benchmark two configurations with 100 requests each and get p99s of 1.0 s and 1.3 s. What can you conclude?',
+      options: [
+        'The first is 30% better',
+        'Very little: with 100 samples the p99 is set by one or two requests, and repeated runs of the same server vary by this much',
+        'The second has a bug',
+        'The first has more throughput',
+      ],
+      answer: 1,
+      explain: 'The lab shows 90% of 100-request tests landing anywhere from 0.82 to 1.48 s for a true p99 of 1.21 s.',
+    },
+  ]}
+/>

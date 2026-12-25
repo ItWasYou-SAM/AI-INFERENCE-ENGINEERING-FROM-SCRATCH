@@ -1,0 +1,10 @@
+# Scrape one vLLM server (or labs/m13/13.3/serve.py) and load the alert rules next to this file.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+rule_files:
+  - alerts.yml
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
