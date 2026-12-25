@@ -1,0 +1,24 @@
+# KEDA reads one number from Prometheus and turns it into a replica count: ceil(value / threshold).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: qwen3-scaler
+spec:
+  scaleTargetRef:
+    name: vllm-qwen3-deployment-vllm      # check the name with: kubectl get deployments
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  pollingInterval: 15
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:   { stabilizationWindowSeconds: 0 }                       # up at once
+        scaleDown:                                                         # down slowly: one replica every 5 minutes
+          stabilizationWindowSeconds: 300
+          policies: [{ type: Pods, value: 1, periodSeconds: 300 }]
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        query: sum(vllm:num_requests_waiting) + sum(vllm:num_requests_running)
+        threshold: "30"                   # requests in flight per replica: take it from your load test (13.4)

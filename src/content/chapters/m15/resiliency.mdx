@@ -1,0 +1,186 @@
+---
+summary: "GPUs fail, servers hang and traffic spikes. What a fleet does in the next second decides whether one broken engine costs you one request or all of them. This chapter simulates two failures. In the first, a broken engine that answers instantly attracts 92% of all traffic. In the second, a ten-second spike takes a healthy fleet down permanently, because its clients retry. Then it shows the few mechanisms that prevent both."
+duration: 30 min
+objectives:
+  - Explain why a failing worker can attract traffic, and how a circuit breaker stops it
+  - Describe the three states of a circuit breaker and choose its settings
+  - Explain how retries turn a short spike into a permanent outage
+  - Say which LLM requests are safe to retry, and what to do instead when a fleet is full
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+With one GPU, a failure is an event. With a thousand, it is a condition: something is always broken. Workers crash, run out of memory, hang in a collective ([14.1](/learn/m14/collectives-nccl)), or restart for an upgrade. The router's job is to keep users from noticing.
+
+`labs/m15/15.5/failures.py` simulates two bad days:
+
+```bash
+python labs/m15/15.5/failures.py       # Python only, about 20 seconds
+```
+
+## Failure 1: the black hole
+
+One of six engines breaks. It doesn't crash. It answers every request immediately with an error 500. The router sends each request to the least-loaded engine.
+
+```text title="output, part 1 (a simulation)"
+1. one of 6 engines fails every request for 25 s; least-loaded routing, 60 requests/s
+                                 users who got an error  attempts per request   TTFT p99
+   no retry                                      92.4%                  1.00     141 ms
+   up to 3 retries                               91.9%                  2.20     311 ms
+   breaker only                                   0.5%                  1.00     236 ms
+   3 retries + breaker                            0.0%                  1.00     247 ms
+```
+
+One engine in six is broken, and **92% of users get an error**. The broken engine finishes its "work" in no time, so it always has the fewest requests in flight. For a load-based policy it is the most attractive engine in the fleet, and it swallows everything.
+
+**Retries alone don't help.** The retry asks the same router the same question and gets the same answer, up to four times in a row.
+
+**A circuit breaker does.** After three failures in a row, the router stops sending requests to that engine. The five others can handle the load, and only a handful of users see an error. Together with retries, nobody does: the first failures are retried, and by then the breaker has opened.
+
+### The circuit breaker
+
+The name comes from the fuse box. For each worker, the router keeps a small state machine:
+
+- **Closed**: normal. Requests flow, and consecutive failures are counted.
+- **Open**: after $N$ failures in a row, no requests are sent for a cool-down time.
+- **Half-open**: after the cool-down, a trial. If it succeeds, the breaker closes. If it fails, it opens again.
+
+The half-open state matters. Without it, a recovered worker would either never return, or get its full share of traffic at once while it may still be broken.
+
+In the vLLM Router the settings are `--cb-failure-threshold` (default 10), `--cb-timeout-duration-secs` (60) and `--cb-success-threshold` (3 successes to close). Ten failures are quickly reached when a black hole receives sixty requests per second. For a worker that gets one long request per minute, ten failures take ten minutes, so lower the
+threshold there.
+
+**Passive and active checks complement each other.** The breaker learns from real requests, so it reacts fast but needs victims. A health check asks `/health` on a timer and needs no victims, but it only notices what `/health` tests. An engine can answer `/health` while its GPU produces NaNs. Some fleets also send a tiny real generation periodically, to
+test the whole path.
+
+## Failure 2: the storm
+
+Now all engines are healthy. Four of them comfortably serve 36 requests per second. For ten seconds, traffic rises to 90. Then it returns to 36.
+
+The clients have a timeout. If no token arrives within 3 seconds, they give up, and most of them try again:
+
+```text title="output, part 2"
+2. a 10 s spike to 2.5x traffic on 4 engines; clients give up on an attempt after 3 s without a token
+   retry policy                        served, spike  served, after  attempts/user  work thrown away  recovered at
+   no retries                                   70%            96%           1.00               9%      t = 35 s
+   immediate, up to 5                           70%             0%           4.62              94%         never
+   exponential backoff + jitter                 70%             0%           4.62              94%         never
+   backoff + 10% retry budget                   70%            85%           1.05              20%      t = 45 s
+   backoff + load shedding                      99%           100%           1.32               0%      t = 30 s
+```
+
+Read the second row again. The spike lasted from t = 20 to t = 30 s. The traffic then went back to a level that the fleet had been serving without trouble, and **from then on, not a single user was served.**
+
+Here is the loop:
+
+1. The spike builds a queue of more than 3 seconds.
+2. Clients time out. But the engine **doesn't know** that. It still processes the abandoned prompts.
+3. Each client sends the request again. Now the queue has both copies.
+4. Engines spend their time on requests nobody is waiting for: 94% of the work is thrown away. New requests wait behind them and time out too.
+
+The spike is long gone, and the retries keep the system overloaded. This is known as a [metastable failure](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf): the trigger disappears, and the outage doesn't.
+
+**Backoff and jitter didn't help here.** They are good practice, because they spread the retries over time. But they don't reduce the *number* of retries. When the overload lasts longer than the backoff, all of them arrive anyway.
+
+### What does help
+
+**A retry budget.** Allow retries only up to a fraction, such as 10%, of all requests. When one worker fails, that's plenty. When everything is failing, the budget runs out, and the storm can't start. In the lab the fleet recovers 15 seconds after the spike.
+
+**Load shedding.** Refuse work you can't finish in time. In the last row the router answers 429 at once when the backlog exceeds about a second. No engine ever works on a request that has been abandoned: **0% waste**. The refused clients back off, return a moment later and are served. During the spike 99% of users got an answer, the best row in the table, *because* the
+fleet said no early.
+
+**Cancellation.** When a client disconnects, abort its request in the engine and free its KV blocks. vLLM does this when the HTTP connection closes. Make sure that every proxy in between passes the disconnect on. The simulation leaves this out to show what happens otherwise.
+
+<Callout type="insight">
+  An overloaded server that accepts everything serves nobody. Refusing 20% of the requests quickly is how you keep serving the other 80%.
+</Callout>
+
+## Is it safe to retry a generation?
+
+Retrying is only simple before the first token.
+
+| When it fails | Retry? |
+|---|---|
+| Connection refused, 503, 429 | yes, elsewhere and after a pause. Honour `Retry-After` if it is there |
+| 500 before any token | yes, a limited number of times. The same prompt may have *caused* the crash |
+| Timeout before the first token | carefully: the first copy may still be running |
+| In the middle of a stream | not transparently: the user has already seen half of an answer |
+| 400 | never. It will fail again |
+
+The second row deserves attention. If one malformed request can kill an engine, a router that faithfully retries it five times kills five engines. Limit the attempts per request, and don't retry a request whose worker *died*.
+
+For broken streams there are two options. End the stream with an error and let the application decide. Or continue on another worker with the prompt *plus the tokens generated so far*. The second worker must prefill all of it, but the user sees only a pause. With sampling, the continuation will differ from what the first worker would have written, which is usually fine.
+
+The vLLM Router retries on 408, 429, 500, 502, 503 and 504, up to 5 times by default, with exponential backoff and jitter. Its [P/D error guide](https://github.com/vllm-project/router/blob/main/docs/pd_error_handling.md) adds that a stream broken after HTTP 200 should be treated as incomplete, since it may end without an error or a `[DONE]`.
+
+**Retry in one layer only.** If the client library, the gateway and the router each try 3 times, one failure becomes 27 requests.
+
+## Draining
+
+The most frequent "failure" is your own deployment. To restart a worker without losing requests: stop sending it new ones, let the running ones finish, then stop it. For long generations this takes minutes. On Kubernetes, `terminationGracePeriodSeconds` must be longer than your longest generation, or streams are cut. The default is 30 seconds, which is
+too short for most LLM services.
+
+<Callout type="note" title="Exercises">
+  1. In part 1, replace least-loaded routing by round robin. How many users get an error now? What does that say about "smarter" policies?
+  2. In part 2, raise the client timeout from 3 to 10 seconds. Does the storm still start?
+  3. Add cancellation: when a client gives up, remove its request from the engine. Which rows recover now?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ROUTER" note="Retries, circuit breakers and health checks in the vLLM Router." />
+  <SourceCard id="ICP" note="Section 9: reliability as part of performance." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why did one broken engine out of six cause errors for 92% of users?',
+      options: [
+        'The other engines crashed too',
+        'It failed requests instantly, so it always looked like the least-loaded engine and attracted nearly all traffic',
+        'The router was too slow',
+        'Its errors were cached',
+      ],
+      answer: 1,
+      explain: 'Load-based policies reward fast answers, including fast errors. A circuit breaker removes the engine from the choice.',
+    },
+    {
+      q: 'After a 10-second spike, traffic is back to normal, but nobody is served any more. Why?',
+      options: [
+        'The engines have lost their weights',
+        'Retries of timed-out requests keep the queue full, and engines spend their time on requests that were already abandoned',
+        'The KV cache is corrupted',
+        'The breaker is stuck open',
+      ],
+      answer: 1,
+      explain: 'A metastable failure. The overload now sustains itself without the original trigger.',
+    },
+    {
+      q: 'Why did load shedding serve more users during the spike than accepting everything?',
+      options: [
+        'It made the GPUs faster',
+        'Refused clients came back later, and engines never worked on requests that would time out anyway',
+        'It used a smaller model',
+        'It ignored long prompts',
+      ],
+      answer: 1,
+      explain: 'Waste fell from 94% to 0%, so all capacity went to requests that somebody was still waiting for.',
+    },
+    {
+      q: 'A stream breaks after 200 tokens because the worker died. What can the router do?',
+      options: [
+        'Send the same request again and append the new answer',
+        'End the stream with an error, or continue on another worker from the prompt plus the 200 tokens',
+        'Nothing is needed, the client won\'t notice',
+        'Restart the client',
+      ],
+      answer: 1,
+      explain: 'Starting over would show the user a second, different answer. Continuing needs a prefill of everything so far.',
+    },
+  ]}
+/>

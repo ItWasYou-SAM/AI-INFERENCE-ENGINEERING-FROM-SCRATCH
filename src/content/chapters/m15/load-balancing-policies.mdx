@@ -1,0 +1,170 @@
+---
+summary: "An ordinary load balancer assumes that replicas are interchangeable. For LLMs they aren't: the replica that served your last message has your conversation in its cache, and any other must compute it again. This chapter sends the same multi-turn traffic through five routing policies. Round robin computes four times more prompt tokens than session hashing, and session hashing overloads one replica. The best policy counts both."
+duration: 30 min
+objectives:
+  - Explain why request count is a poor measure of load for LLM replicas
+  - Compare round robin, power of two, least loaded, consistent hashing and KV-aware routing on hit rate and tail latency
+  - Explain how affinity creates hot spots, and how a router limits them
+  - Pick a policy from a description of the traffic
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import RouterPolicies from '../../../components/viz/RouterPolicies.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+You run eight replicas of a model behind one address. A request arrives. Which replica gets it?
+
+For a stateless web service the answer hardly matters. Any replica costs the same, so spread the requests evenly. LLM replicas break this in two ways:
+
+1. **Requests differ enormously.** One has 50 tokens and the next 50,000. Eight requests each can mean one idle replica and one that is busy for a minute.
+2. **Replicas remember.** With prefix caching ([10.4](/learn/m10/prefix-caching-radix)), a replica that has already seen the start of a prompt skips that part. The fifth message of a chat resends the previous four. On the right replica that costs a few dozen
+   tokens of prefill, and on any other the entire history.
+
+So a router balances two things that pull apart: **even load** and **cache hits**.
+
+## The policies
+
+- **Round robin**: take turns. Knows nothing.
+- **Power of two choices**: pick two replicas at random and take the one with fewer requests in flight. It needs almost no information and avoids the worst cases. Its appeal is
+  robustness: if many routers always pick the single least-loaded replica from slightly old data, they all pick the *same* one.
+- **Least loaded**: ask all and take the emptiest.
+- **Consistent hash**: hash the session or user ID to a replica. The same conversation always lands in the same place, without the router storing anything. When a replica is added or removed, only the sessions near it on
+  the hash ring move.
+- **KV-aware**: estimate for each replica what *this* request would cost there: its queue plus the part of the prompt that isn't in its cache. Take the cheapest.
+
+<Figure label="fig. 15.3" caption="Sixty multi-turn conversations on four replicas. Amber is prompt work done, green is prompt work saved by the cache. All policies receive the same traffic.">
+  <RouterPolicies client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. **Round robin**, then **session hash**. The amber total drops by more than half. The same users get the same answers for far less work.
+  2. Look at the bars under **session hash**. They are uneven: hashing spreads *sessions* evenly, not work.
+  3. Turn on **a few huge conversations**. Hashing gets worse, because a replica that receives two of them has no way out. **KV-aware** keeps most of the hits and moves work away from a busy
+     replica.
+</Callout>
+
+## Lab: 25,000 requests, five policies
+
+`labs/m15/15.3/routing.py` simulates eight engines with a 400,000-token prefix cache each. Conversations have a 1,500-token system prompt and a random number of turns, and each turn resends the history.
+
+```bash
+python labs/m15/15.3/routing.py        # Python only, about 20 seconds
+```
+
+```text title="output (a simulation)"
+everyday chat: 14 new conversations/s on 8 engines
+   policy            requests  cache hits   prefilled   TTFT p50    TTFT p99   TPOT p99  busiest/avg
+   round robin         25,609        15%      98.6 M    6464 ms   21,305 ms    25.9 ms        1.01x
+   power of two        25,609        15%      98.6 M    7093 ms   17,521 ms    25.8 ms        1.01x
+   least loaded        25,609        16%      97.8 M    6929 ms   17,181 ms    25.8 ms        1.02x
+   consistent hash     25,609        78%      25.4 M      61 ms    1,123 ms    27.9 ms        1.27x
+   kv-aware            25,609        74%      30.5 M      77 ms      675 ms    28.1 ms        1.04x
+```
+
+**The first three rows are the same row.** They balance the load almost perfectly (1.01×) and are equally overloaded. Perfect balance doesn't help when every replica does four times too much work. The median user waits 6 seconds.
+
+**Affinity changes the capacity of the fleet**: 25 million prefilled tokens instead of 99 million, and a median TTFT of 61 ms on the same hardware with the same traffic.
+
+**Hashing pays for it in the tail.** The busiest replica does 27% more prefill than average, and p99 is 1.1 s. The KV-aware router accepts slightly fewer hits (74% against 78%) in exchange for even load, and its p99 is 40% lower.
+
+With a few heavy users, the difference grows:
+
+```text title="output, continued"
+the same, but 6% of conversations are agents with 10x longer messages: 9 new conversations/s on 8 engines
+   policy            requests  cache hits   prefilled   TTFT p50    TTFT p99   TPOT p99  busiest/avg
+   round robin         16,238        17%      73.2 M     868 ms   16,337 ms    24.9 ms        1.01x
+   power of two        16,238        17%      73.3 M    1235 ms    8,588 ms    24.8 ms        1.01x
+   least loaded        16,238        17%      72.9 M    1114 ms    8,262 ms    24.8 ms        1.03x
+   consistent hash     16,238        84%      13.9 M      19 ms    1,612 ms    20.3 ms        2.00x
+   kv-aware            16,238        82%      16.1 M      20 ms      393 ms    16.5 ms        1.11x
+```
+
+The busiest hashed replica now does **twice** the average work, and its users have a p99 four times worse than under KV-aware routing. Among the policies that ignore the cache, power of two and least loaded halve round robin's tail here, because request sizes vary so much.
+
+<Callout type="insight">
+  Balance the work that **remains** after the cache, not the number of requests. A request that hits is nearly free, wherever it is, and a request that misses can be the most expensive one in the fleet.
+</Callout>
+
+## How a router knows what is cached
+
+The simulator's KV-aware policy can look inside each engine. A real router can't, and there are two substitutes:
+
+- **Guess from its own history.** The router remembers which prompts it sent where, in a radix tree, and assumes they are still cached. It needs nothing from the engines, but it doesn't notice evictions. This is the vLLM Router's
+  `cache_aware` policy.
+- **Listen to the engines.** vLLM can publish an event whenever it stores or evicts a block. A router that subscribes has a nearly exact index, at the price of more moving parts. This is `kv_aware` in the vLLM Router, and precise prefix-cache routing in llm-d.
+
+Both add a **safety valve**. If the preferred replica is far busier than the others, ignore the cache and send the request elsewhere. That costs one prefill, and it stops a popular system prompt from sending everyone to the same
+replica. The next chapter shows how it is configured.
+
+## Choosing
+
+| Traffic | Policy | Why |
+|---|---|---|
+| Independent, short, similar requests | power of two | there is nothing to reuse, and it's simple and robust |
+| Multi-turn chat with a session ID, moderate load | consistent hash | most of the gain for almost no machinery |
+| Agents, long documents, uneven users | KV-aware | hashing would create hot spots |
+| Many users with one long system prompt | cache-aware with a load limit | every replica soon has the prefix, so balance the rest |
+| Decode workers of a disaggregated fleet | power of two or least loaded | the prefill is already done, so only load matters |
+
+Before choosing, measure what your traffic could reuse. The [llm-d study](https://llm-d.ai/blog/kvcache-wins-you-can-see) in the reading list shows real hit rates. If most of your prompts are unique, no router will help, and the simplest one is best.
+
+<Callout type="note" title="Exercises">
+  1. Lower `CACHE` to 50,000 tokens. Which policy loses the most, and why?
+  2. The weight of 100 per running request in `KVAware` is a guess. Try 0 and 2,000. What does each extreme turn the policy into?
+  3. Remove one engine in the middle of the run (`es[0].up = False`). How do TTFTs change for the sessions that hashing has to move?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ROUTER" note="Consistent hashing, power of two and cache-aware routing in the vLLM Router." />
+  <SourceCard id="TTFT" note="Week 8: putting a router in front of several replicas." />
+  <SourceCard id="ICP" note="Section 6.1: routing as state-aware prediction." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the lab, round robin balanced the load almost perfectly and still had a median TTFT of 6 seconds. Why?',
+      options: [
+        'It sent some requests twice',
+        'Most requests missed the prefix cache, so the fleet did about four times more prefill than necessary',
+        'One replica was broken',
+        'Round robin is slow to compute',
+      ],
+      answer: 1,
+      explain: '98.6 M prefilled tokens against 25.4 M with session hashing. Every replica was equally overloaded.',
+    },
+    {
+      q: 'What is the weakness of consistent hashing on session ID?',
+      options: [
+        'It never hits the cache',
+        'It spreads sessions evenly but not work, so a replica that receives several heavy sessions becomes a hot spot',
+        'It needs a central database',
+        'It only works with two replicas',
+      ],
+      answer: 1,
+      explain: 'With a few agents in the mix, the busiest replica did twice the average prefill.',
+    },
+    {
+      q: 'Why does "power of two choices" pick from two random replicas and not simply the least-loaded one?',
+      options: [
+        'It is more accurate',
+        'With slightly old load data, many routers would all choose the same "least loaded" replica at once; random pairs avoid the stampede',
+        'It uses less memory on the GPU',
+        'It improves the cache hit rate',
+      ],
+      answer: 1,
+      explain: 'It gives up a little balance in exchange for robustness against stale information.',
+    },
+    {
+      q: 'Your traffic is one-shot classification: short, unique prompts of similar size. Which policy fits?',
+      options: ['Consistent hash on user ID', 'KV-aware', 'Power of two', 'All requests to one replica'],
+      answer: 2,
+      explain: 'Nothing can be reused, so affinity only risks imbalance.',
+    },
+  ]}
+/>
