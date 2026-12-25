@@ -1,0 +1,166 @@
+---
+summary: "Pipeline parallelism gives each GPU a range of layers and passes activations down the line. It needs very little communication, so it works over a slow network, and it lets a model that doesn't fit in one server run on two. The price: it never makes one user's tokens faster, and the GPUs sit idle unless enough separate batches are in flight. This chapter counts the bubbles, compares the traffic with tensor parallelism, and shows how engines combine the two."
+duration: 25 min
+objectives:
+  - Explain why a decode pipeline with S stages needs S micro-batches in flight to keep every GPU busy
+  - Compare the communication volume of pipeline and tensor parallelism for the same model
+  - Say what pipeline parallelism does to TPOT, TTFT, throughput and KV capacity
+  - Choose a tensor-parallel × pipeline-parallel layout for a given cluster
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import PipelineBubbles from '../../../components/viz/PipelineBubbles.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Tensor parallelism ([14.2](/learn/m14/tensor-parallelism)) cuts every layer into slices, and the GPUs must talk twice per layer.
+**Pipeline parallelism** (PP) cuts the model the other way: between layers. With 80 layers and 4 GPUs, GPU 0 runs layers 0–19, GPU 1
+runs 20–39, and so on. Each GPU is a **stage**. It receives a batch of hidden states, runs its layers and sends the result on.
+
+Each stage holds a quarter of the weights and the KV cache of its own layers only. That is the main reason to do it: four GPUs together
+hold a model that one can't.
+
+## Almost no communication
+
+At each boundary, a decode step sends one hidden vector per sequence. For Llama-3-70B ($d = 8192$, BF16) with a batch of 64:
+
+$$
+64 \times 8192 \times 2\ \text{B} = 1.05\ \text{MB}
+$$
+
+That is once per boundary, so 3 messages for 4 stages. Compare it with tensor parallelism over the same 4 GPUs, which performs 2
+all-reduces per layer, each on a tensor of the same size:
+
+| 4 GPUs, 70B, batch 64 | Messages per step | Bytes sent per GPU per step | Waits on the network |
+|---|---|---|---|
+| Pipeline (PP4) | 1 send per boundary | 1.05 MB | 3 times |
+| Tensor (TP4) | 160 all-reduces | 160 × 1.5 × 1.05 = 252 MB | 160 times |
+
+A ring all-reduce over 4 GPUs sends $2 \times 3/4 = 1.5$ times the tensor per GPU ([14.1](/learn/m14/collectives-nccl)). So TP moves
+about **240 times** more data and synchronizes 50 times more often. TP needs NVLink. PP is comfortable on a 50 GB/s network, where 1.05
+MB takes about 21 µs.
+
+## The bubble
+
+Now the catch. A decode step for one batch has to pass through all four stages **in order**, and the next token can't start until the
+previous one has left the last stage, because the sampled token is the next input. While GPU 3 works on the batch, GPUs 0 to 2 have
+nothing to do.
+
+<Figure label="fig. 14.3" caption="A decode pipeline over time. Each column is one time slot; each cell shows which micro-batch and token a stage is working on. Dashed cells are bubbles.">
+  <PipelineBubbles client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. Four stages, one micro-batch: every GPU is busy 25% of the time. You bought four GPUs and get the throughput of one.
+  2. Raise the micro-batches to 4. The bubbles vanish. Notice what *didn't* change: the slots between A1 and A2.
+  3. Go to 8 micro-batches. The GPUs are already full, so the extra ones only wait. Each user's tokens now come at half the rate.
+</Callout>
+
+The fix is to split the running requests into **micro-batches** and keep one in every stage. With $S$ stages and $M$ micro-batches:
+
+$$
+\text{GPU utilization} = \min\!\left(1, \frac{M}{S}\right)
+$$
+
+vLLM does this with one scheduler that hands out different batches while earlier ones are still in the pipe. A request that is in flight
+can't be scheduled again until its token comes back, so the engine needs at least $S$ groups of running requests. A server with little
+traffic can't fill them, and PP is a poor fit for it.
+
+## What it does to each metric
+
+Assume a step for a batch takes time $t$ on one GPU large enough to hold everything, and that decode is memory-bound, so reading a
+quarter of the weights takes a quarter of the time.
+
+- **TPOT for one user: unchanged.** The token passes through 4 stages of $t/4$ each. Total: $t$, plus three hops. TP4 cuts the same step to
+  about $t/4$ plus communication.
+- **Throughput: up to 4×**, if the pipe is full. Each stage finishes a micro-batch every $t/4$.
+- **TTFT: about the same** for one prompt. But prefill of a long prompt can be *chunked*, and the chunks follow each other down the pipe:
+  chunk 2 enters stage 0 while chunk 1 is in stage 1. That overlap recovers most of the bubble during prefill.
+- **KV capacity: 4×**, since four GPUs' memory holds the KV, minus weights.
+
+<Callout type="insight">
+  Tensor parallelism buys **latency** and pays with bandwidth. Pipeline parallelism buys **capacity and throughput** and pays with
+  concurrency. Neither replaces the other.
+</Callout>
+
+There is one more cost: **balance**. The pipeline runs at the speed of its slowest stage. The first stage also embeds and the last one also
+normalizes, computes logits and samples, so an even split of layers isn't always an even split of time. vLLM lets you set the layers per stage by hand with
+the environment variable `VLLM_PP_LAYER_PARTITION`.
+
+## Combining the two
+
+Real deployments use both: **TP inside a server, PP across servers.** The all-reduces stay on NVLink, and only the thin activations cross
+the network. A 405B model in FP8 on two 8-GPU servers:
+
+```bash
+vllm serve <model> --tensor-parallel-size 8 --pipeline-parallel-size 2
+```
+
+This follows the advice in vLLM's
+[parallelism guide](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/): set the tensor-parallel size to the number of GPUs in
+a node and the pipeline-parallel size to the number of nodes. The guide names a second use as well: a GPU count that doesn't divide the
+model evenly. TP needs the attention heads to divide by the number of GPUs. PP doesn't, because it splits layers, and it accepts uneven splits.
+
+A short decision list:
+
+1. **It fits on one GPU?** Use one GPU, and replicas for more traffic ([14.4](/learn/m14/data-parallel-replicas)).
+2. **It fits in one NVLink server?** Tensor parallelism, with the smallest width that fits and meets the TPOT target.
+3. **It needs more than one server?** TP inside, PP across.
+4. **GPUs without NVLink?** PP is often better than TP even inside one machine, provided there is enough traffic to fill the pipe.
+5. **A large MoE model?** Expert parallelism changes the picture ([14.5](/learn/m14/moe-expert-parallelism)).
+
+<Callout type="note" title="Not measured here">
+  The course's development machine has one GPU. The arithmetic above is exact for byte counts and idealized for time. Real TP and PP
+  timings on a multi-GPU server are an open contribution: see
+  [issue #21](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/21).
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. A 4-stage pipeline has 3 micro-batches in flight. How busy is each GPU, and how does the throughput compare with one large GPU?
+  2. Compute the activation size at a PP boundary during prefill of a 4,096-token chunk for the 70B model. How long does it take on a 50 GB/s
+     link?
+  3. Why does an RL or batch workload suit PP better than an interactive chat with ten users?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="Multinode inference chapters: splitting models across servers." />
+  <SourceCard id="AIR" note="Section 7: the Ultra-Scale Playbook and the visual guide to parallelism in a transformer." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'You move a model from one large GPU to a 4-stage pipeline of the same GPUs. What happens to one user\'s TPOT?',
+      options: ['It drops to a quarter', 'It stays about the same, plus a few network hops', 'It quadruples', 'It halves'],
+      answer: 1,
+      explain: 'The token still passes through every layer in order. Four stages of t/4 add up to t.',
+    },
+    {
+      q: 'A 4-stage pipeline runs a single batch at a time. How well are the GPUs used?',
+      options: ['100%', '75%', '50%', '25%'],
+      answer: 3,
+      explain: 'Only the stage that holds the batch works. Four micro-batches in flight are needed to fill four stages.',
+    },
+    {
+      q: 'Why is pipeline parallelism the usual choice across servers?',
+      options: [
+        'Servers have different clocks',
+        'It sends one activation tensor per boundary per step, while tensor parallelism needs two all-reduces in every layer',
+        'NVLink does not work with tensor parallelism',
+        'It reduces TPOT more',
+      ],
+      answer: 1,
+      explain: 'For the 70B example it is about 1 MB against 252 MB per GPU per step, and 3 synchronizations against 160.',
+    },
+    {
+      q: 'Your server has 6 GPUs, and the model has 64 attention heads. Which layout can work without changing the model?',
+      options: ['TP6', 'PP6, or TP2 × PP3', 'TP3 × PP2', 'None'],
+      answer: 1,
+      explain: 'TP must divide the heads evenly: 64 is divisible by 2 but not by 3 or 6. Layers can be split unevenly, so PP accepts any count.',
+    },
+  ]}
+/>

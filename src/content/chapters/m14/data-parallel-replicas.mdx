@@ -1,0 +1,183 @@
+---
+summary: "The simplest way to use eight GPUs is to run eight copies of the model. Nothing needs to be synchronized, and if one fails, seven keep going. But each copy stores the weights again, and each has its own KV cache and its own prefix cache. This chapter compares eight replicas, one 8-way server and everything in between, and gives a rule for choosing."
+duration: 25 min
+objectives:
+  - Contrast replicas and tensor parallelism in latency, throughput, memory and failure behaviour
+  - Compute the KV capacity of a cluster for each way of dividing it
+  - Explain why large batches make the two layouts converge in throughput
+  - Describe what changes when replicas serve a mixture-of-experts model
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+You have a server with 8 GPUs and a model that fits on one. Tensor parallelism ([14.2](/learn/m14/tensor-parallelism)) would put all 8 on
+every token. **Data parallelism** (DP) does the opposite: eight complete copies, called **replicas**, with each request going to one of
+them. The replicas never talk to each other. They don't even need to be in the same building.
+
+In between there are more layouts: 4 replicas of TP2, or 2 of TP4. Which one is best?
+
+## What is copied, and what is split
+
+| | 8 replicas × TP1 | 1 replica × TP8 |
+|---|---|---|
+| Weights in memory | 8 copies | 1 copy, in slices |
+| Weight reads per step | each replica reads everything for *its* users | everything is read once for *all* users |
+| Communication | none | 2 all-reduces per layer |
+| Queues | 8, and a router must balance them ([15.3](/learn/m15/load-balancing-policies)) | 1 |
+| Prefix cache | 8 separate caches | 1 shared cache |
+| If one GPU fails | lose 1/8 of the capacity | lose everything |
+| Upgrades | one replica at a time | the whole service |
+
+The second row is the subtle one. The weights are the same for every user, so the ideal is to read them once for as many users as possible. With 256
+users, a TP8 server reads the weights once per step for all of them. Eight replicas read them eight times, for 32 users each.
+
+## Lab: every split of eight GPUs
+
+`labs/m14/14.4/tp_vs_replicas.py` puts numbers on this with a first-order cost model of a decode step. It uses the H100's data-sheet bandwidth
+and FLOPs at 70% efficiency, and 10 µs plus transfer time per all-reduce. It is a model, not a measurement, so trust the pattern
+and not the second digit.
+
+```bash
+python labs/m14/14.4/tp_vs_replicas.py       # Python only
+```
+
+```text title="output, 8B model"
+8B in BF16 on 8 H100s, 2,000 tokens of context per request
+   layout               KV tokens  TPOT, idle    256 users: TPOT    tok/s    most tok/s at TPOT <= 25 ms
+   8 x TP1                 3.42 M      6.9 ms            10.4 ms   24,615            51,980 (1296 users)
+   4 x TP2                 3.91 M      4.1 ms             7.7 ms   33,232            58,738 (1468 users)
+   2 x TP4                 4.15 M      2.4 ms             6.1 ms   41,648            61,026 (1524 users)
+   1 x TP8                 4.27 M      1.5 ms             5.6 ms   45,779            58,722 (1468 users)
+```
+
+- **On an idle server, TP is much faster**: 1.5 ms per token against 6.9. Notice that 8 GPUs give 4.6×, not 8×.
+- **At a moderate load, TP also wins on throughput**, because of the shared weight reads.
+- **When the server is full, the layouts converge**: 52,000 to 61,000 tokens/s. With 160 users per GPU, a step spends most of its time reading
+  *KV caches*, which nobody shares. The one weight read hardly matters any more, however many times it is repeated.
+- **KV capacity differs little**, because the 8B weights (16 GB) are small next to 80 GB.
+
+The larger model shows the other side:
+
+```text title="output, 70B model"
+70B in BF16 on 8 H100s, 2,000 tokens of context per request
+   layout               KV tokens  TPOT, idle    256 users: TPOT    tok/s    most tok/s at TPOT <= 25 ms
+   8 x TP1           does not fit
+   4 x TP2                 0.03 M     31.9 ms       KV too small                                    none
+   2 x TP4                 0.90 M     16.7 ms            26.7 ms    9,583              8,485 (212 users)
+   1 x TP8                 1.33 M      9.2 ms            20.7 ms   12,379             14,059 (351 users)
+```
+
+Here the weights are 141 GB. Four TP2 replicas *fit*, technically. But they leave 30,000 tokens of KV cache in the whole machine, enough for about 15
+users. Every additional copy of the weights is paid for in KV cache, and KV cache is what limits concurrency
+([9.1](/learn/m09/kv-cache-size)).
+
+<Callout type="insight">
+  Replicas cost memory, and tensor parallelism costs synchronization. When the weights are a small fraction of a GPU's memory, copies are cheap.
+  When they are a large fraction, copies crowd out the KV cache.
+</Callout>
+
+## What the model leaves out
+
+It is kind to tensor parallelism in three ways:
+
+1. **Stragglers and CPU overhead.** A real TP8 step waits for the slowest of 8 GPUs at every all-reduce, and the scheduler has to feed one
+   very fast step loop. A 5.6 ms step for 256 users is hard to reach in a real engine. Eight replicas have eight schedulers.
+2. **Failures.** One bad GPU stops all of a TP8 server.
+3. **Bursts of prefill.** On one shared server, one user's 50,000-token prompt slows down everybody ([10.3](/learn/m10/chunked-prefill)). With
+   replicas, it slows down an eighth.
+
+And unkind in one: with a single server there is a single prefix cache and a single queue. Splitting traffic over 8 queues wastes capacity whenever
+one is empty while another is full. A good router recovers most of that, and it is the subject of [Module 15](/learn/m15/load-balancing-policies).
+
+## A rule for choosing
+
+1. Find the **smallest TP width** that fits the weights with room for enough KV cache. A useful target is that weights take no more than about half
+   of the memory.
+2. Check the **TPOT target** at your expected batch. If it isn't met, double the width.
+3. Fill the remaining GPUs with **replicas**.
+4. Load-test the two best candidates ([13.4](/learn/m13/load-testing)). The model above can't choose between layouts that are within 20% of each
+   other.
+
+For most models up to about 30B on 80 GB GPUs, that gives TP1 with replicas.
+
+In vLLM the two are separate flags, and this command uses 8 GPUs behind one endpoint:
+
+```bash
+vllm serve $MODEL --data-parallel-size 4 --tensor-parallel-size 2
+```
+
+vLLM then balances requests between the four engines by their running and waiting queues. Its
+[data parallel guide](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/) notes that `--max-num-seqs` applies *per replica*. You can
+also start independent servers and put a router in front, which works across machines and lets you restart them one by one.
+
+## When replicas aren't independent: MoE
+
+With mixture-of-experts models, "data parallel" means something slightly different. The attention layers are replicated, but the experts are spread over all of the
+replicas' GPUs. So every replica must run its forward pass **in step** with the others. A replica with no requests still has to run empty
+"dummy" steps, because the others need its experts. [14.5](/learn/m14/moe-expert-parallelism) and [14.7](/learn/m14/wide-ep-moe-balancing) explain why this is
+worth the trouble.
+
+<Callout type="note" title="Exercises">
+  1. Set `wbytes = 1.0` (FP8) for the 70B model. Which layouts become practical? What happens to the KV capacity of 2 × TP4?
+  2. Change `ctx` to 200 tokens and to 20,000. For which one does TP8 have the largest throughput advantage at 256 users, and why?
+  3. A TP8 server and 8 replicas are both down 1% of the time per GPU, independently. How often is each service completely unavailable?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="Scaling out inference: replicas and tensor parallelism together." />
+  <SourceCard id="AIR" note="Section 7: Shift Parallelism, which switches between the two as load changes." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'An 8B model runs at moderate load on 8 GPUs. Why can one TP8 server produce more tokens/s than 8 replicas?',
+      options: [
+        'It has more GPUs',
+        'It reads the weights once per step for all users, while each replica reads all of them for its own few users',
+        'Replicas can\'t batch',
+        'All-reduce is faster than HBM',
+      ],
+      answer: 1,
+      explain: 'Weight reads are shared across the batch, and one large batch shares better than eight small ones.',
+    },
+    {
+      q: 'Why does that advantage nearly disappear when every GPU is full?',
+      options: [
+        'Steps are dominated by KV cache reads, which aren\'t shared between users in either layout',
+        'The network saturates',
+        'The replicas start sharing weights',
+        'TP8 runs out of heads',
+      ],
+      answer: 0,
+      explain: 'With 160 users per GPU, the KV reads are many times larger than the weights.',
+    },
+    {
+      q: 'Four TP2 replicas of a 70B BF16 model fit on 8 × 80 GB. Why is this still a poor layout?',
+      options: [
+        'TP2 is not supported',
+        'The four copies of the weights leave almost no memory for the KV cache, so very few users can run',
+        'It needs a faster network',
+        'The replicas would give different answers',
+      ],
+      answer: 1,
+      explain: 'About 30,000 KV tokens remain in total, or 15 users with 2,000 tokens each.',
+    },
+    {
+      q: 'What happens when one GPU fails in a TP8 server, compared with 8 replicas?',
+      options: [
+        'Both lose 1/8 of their capacity',
+        'The TP8 server stops completely, while 7 of the 8 replicas keep serving',
+        'The TP8 server continues as TP7',
+        'Neither is affected',
+      ],
+      answer: 1,
+      explain: 'Every GPU in a tensor-parallel group holds a slice that no other GPU has.',
+    },
+  ]}
+/>

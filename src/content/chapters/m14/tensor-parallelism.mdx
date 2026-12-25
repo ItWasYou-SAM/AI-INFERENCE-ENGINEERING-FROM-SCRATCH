@@ -1,0 +1,199 @@
+---
+summary: "Tensor parallelism cuts every weight matrix into slices and gives each GPU one. All the GPUs work on the same token at the same time, so it is the only kind of parallelism that makes a single user's stream faster. This chapter splits a real model across three processes, checks that the output is identical, and counts the price: two all-reduces per layer, which no extra GPU can make smaller."
+duration: 35 min
+objectives:
+  - Split a linear layer by columns and by rows, and explain why pairing them needs only one all-reduce
+  - List which tensors of a transformer layer are split, copied or communicated under tensor parallelism
+  - Compute the communication volume and count per decode step
+  - Explain why the speedup falls short of the GPU count, and what limits it
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import TensorParallel from '../../../components/viz/TensorParallel.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Decode is limited by how fast a GPU can read its weights ([3.4](/learn/m03/prefill-vs-decode)). A 70B model in BF16 is 141 GB. It doesn't
+fit in one 80 GB GPU, and even if it did, reading it once at 3.35 TB/s takes 42 ms per token.
+
+Four GPUs have four times the bandwidth. If each holds and reads a quarter of *every layer*, the reads happen at the same time and the 42 ms
+becomes about 11. That is **tensor parallelism** (TP). The scheme used by every engine comes from
+[Megatron-LM](https://arxiv.org/abs/1909.08053).
+
+## Two ways to cut a matrix
+
+Take a linear layer $y = xW$, with $W$ of shape [in, out], on 2 GPUs.
+
+**Column parallel: split the output.** Each GPU holds half of the columns. Both get the full $x$, and each computes half of $y$. No communication is
+needed, but each GPU has only half of the result.
+
+**Row parallel: split the input.** Each GPU holds half of the rows, and multiplies them with its half of $x$. Each gets a *full-size* $y$, but only a
+partial sum: half of the terms of every dot product. Adding the two gives the answer, and that is an **all-reduce**.
+
+$$
+y \;=\; x_1 W_1 + x_2 W_2
+$$
+
+The trick is to use them in pairs. A column-parallel layer leaves its output split, and a row-parallel layer wants its input split. Put one
+after the other and nothing needs to be exchanged in between. **Two matrix multiplies, one all-reduce.**
+
+## A transformer layer, split
+
+Both halves of a transformer layer have this shape:
+
+| Part | How | Communication |
+|---|---|---|
+| RMSNorm | copied on every GPU | none |
+| Q, K, V projections | column parallel: each GPU gets some of the **heads** | none |
+| Attention | each GPU runs its own heads, with its own KV cache | none |
+| Output projection | row parallel | **all-reduce** |
+| Gate and up projections | column parallel | none |
+| SiLU, multiply | elementwise, on each half | none |
+| Down projection | row parallel | **all-reduce** |
+
+Attention splits so well because heads never look at each other. GPU 0 can compute heads 0–3 without knowing that 4–7 exist. The KV cache is
+split along with them, so TP multiplies KV capacity too.
+
+This is also where the restriction comes from: the number of heads must divide evenly by the number of GPUs. With grouped-query attention
+([9.2](/learn/m09/mqa-gqa-mla)), the number of *KV* heads should divide too. If there are fewer KV heads than GPUs, engines copy them.
+
+## Lab: split a real model three ways
+
+SmolLM2-135M has 9 query heads and 3 KV heads, so it divides by three. `labs/m14/14.2/tensor_parallel.py` starts three processes
+that share no memory. Each reads only its own slices from the checkpoint. The entire change to the forward pass is two calls:
+
+```python title="labs/m14/14.2/tensor_parallel.py (excerpt)"
+q = (h @ w["q"].T).view(T, self.H, self.hd).transpose(0, 1)        # only this rank's heads
+...
+x = x + self.all_reduce(a.transpose(0, 1).reshape(T, -1) @ w["o"].T)                     # all-reduce 1
+...
+x = x + self.all_reduce((F.silu(h @ w["gate"].T) * (h @ w["up"].T)) @ w["down"].T)       # all-reduce 2
+```
+
+```bash
+python labs/m14/14.2/tensor_parallel.py        # CPU, PyTorch's Gloo backend, about 20 s
+```
+
+```text title="output (12th-gen Core i5 laptop)"
+1 rank : 'The GPU spends most of its time' -> " in the GPU's core, which is where most of the"
+   per rank: split weights 212.3 MB, KV cache 415 KB (as FP16)
+   per decoded token: 0 all-reduces of 0 bytes; step 25.5 ms, 0% of it in all-reduce
+3 ranks: 'The GPU spends most of its time' -> " in the GPU's core, which is where most of the"
+   per rank: split weights 70.8 MB, KV cache 138 KB (as FP16)
+   per decoded token: 60 all-reduces of 1,152 bytes; step 58.9 ms, 47% of it in all-reduce
+largest logit difference, 3 ranks vs 1: 1.9e-05 (logits reach 23); same text: True
+```
+
+- **It is the same model.** The text matches, and the logits differ by $10^{-5}$, because the sums are added in a different order
+  ([13.6](/learn/m13/determinism-batch-invariance)).
+- **Weights and KV cache are both a third** per rank.
+- **60 all-reduces per token**: 30 layers, two each. Each carries one hidden vector: 576 values, 1,152 bytes in FP16.
+- **It got slower**: 58.9 ms against 25.5. The three processes compete for the same laptop CPU and memory bus, so there is no extra bandwidth to
+  gain. On top of that, 47% of each step goes to moving 69 KB in 60 pieces. Splitting a small model is pure loss.
+
+## What limits the speedup
+
+The work per GPU shrinks as $1/G$. The communication doesn't. For each step:
+
+$$
+t(G) \;\approx\; \underbrace{\frac{\text{bytes read}}{G \cdot \text{bandwidth}}}_{\text{shrinks}} \;+\; \underbrace{2L \left(\alpha + 2\,\frac{G-1}{G}\cdot\frac{B\,d\,\cdot 2}{\text{link}}\right)}_{\text{doesn't}}
+$$
+
+$L$ is the number of layers, $B$ the batch and $d$ the hidden size. $\alpha$ is the fixed cost of an all-reduce, from [14.1](/learn/m14/collectives-nccl).
+
+<Figure label="fig. 14.2" caption="Time of one decode step on H100-class GPUs as the tensor-parallel width grows, from the formula above with 70% of peak bandwidth and fixed all-reduce costs of 10 to 25 µs.">
+  <TensorParallel client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. **70B on NVLink**, batch 16: going from 4 to 8 GPUs gives 1.8×, and from 8 to 16 only 1.7×. Each doubling buys less.
+  2. Switch to the **400G network** and raise the batch to 256. The red part takes over, and 16 GPUs are only 1.2× faster than 8. This is why
+     TP stays inside an NVLink domain.
+  3. Now the **8B** model on NVLink at batch 1. Its blue part is small to begin with, so the fixed cost of 64 all-reduces dominates by TP16.
+  4. Raise the batch on NVLink. The red part grows too: at batch 256 each all-reduce carries 4 MB for the 70B model, enough for bandwidth to matter as well as latency.
+</Callout>
+
+Three more things eat into the ideal:
+
+- **Stragglers.** Every all-reduce waits for the slowest GPU, 160 times per token in an 80-layer model. Any hiccup on one GPU is a hiccup on all of them.
+- **CPU overhead.** Launching kernels costs the same however small their slices are. On thin slices, the launch can take longer than the work
+  ([8.7](/learn/m08/torch-compile-cuda-graphs)).
+- **Smaller kernels are less efficient.** A quarter of a matmul doesn't always run in a quarter of the time ([6.5](/learn/m06/wave-quantization)).
+
+<Callout type="insight">
+  Tensor parallelism is how you buy **latency**. Use the smallest width that fits the model and meets the TPOT target. For
+  throughput beyond that, add replicas ([14.4](/learn/m14/data-parallel-replicas)).
+</Callout>
+
+## In practice
+
+```bash
+vllm serve meta-llama/Llama-3.3-70B-Instruct --tensor-parallel-size 4
+```
+
+vLLM starts one worker process per GPU. A single scheduler decides the batch and broadcasts it. All ranks then run the same step on their slices, and
+one rank's sampled tokens are what everybody continues with. If the ranks sampled separately, one tiny difference in the logits could make them disagree about the
+text, and from there on they would compute nonsense.
+
+<Callout type="note" title="Exercises">
+  1. How many bytes per token does TP send per GPU for a 70B model ($d = 8192$, 80 layers) at batch 1 and TP8? At what batch size does the
+     transfer time equal a 10 µs latency on a 450 GB/s link?
+  2. In the lab, print the step time for `world = 3` with a batch of 32 sequences. (You will need to add a batch dimension.) Does the communication
+     share fall?
+  3. The embedding and the final logits layer are copied on every rank in the lab. How would you split the logits layer? Which collective would it
+     need?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="FREGLY" note="Tensor parallelism in multi-GPU inference." />
+  <SourceCard id="CUDA100" note="Days 67 and 92: the communication side." />
+  <SourceCard id="AIR" note="Section 7: tensor parallelism added to NanoVLLM, and the Ultra-Scale Playbook." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why does a column-parallel layer followed by a row-parallel layer need only one all-reduce?',
+      options: [
+        'The second layer is not computed',
+        'The first leaves its output split in exactly the way the second needs its input, so only the partial sums at the end are exchanged',
+        'NCCL merges the two calls',
+        'The matrices are smaller',
+      ],
+      answer: 1,
+      explain: 'Nothing has to be exchanged in between. The row-parallel layer produces partial sums, and one all-reduce adds them.',
+    },
+    {
+      q: 'How is the KV cache handled under tensor parallelism?',
+      options: ['Every GPU has a full copy', 'GPU 0 holds it', 'Each GPU holds the K and V of its own heads', 'It is kept in CPU memory'],
+      answer: 2,
+      explain: 'Heads are independent, so each GPU caches only its own. In the lab, 415 KB became 138 KB per rank.',
+    },
+    {
+      q: 'You go from TP4 to TP8 and the TPOT improves by only 1.4×. What is the main reason?',
+      options: [
+        'The weights are read twice',
+        'The two all-reduces per layer cost about the same as before, while each GPU\'s own work halved',
+        'The batch size changed',
+        'HBM is slower with 8 GPUs',
+      ],
+      answer: 1,
+      explain: 'The communication term does not shrink with G, so its share of the step grows.',
+    },
+    {
+      q: 'The lab\'s 3-rank run was slower than one rank. Why?',
+      options: [
+        'The result was wrong and had to be recomputed',
+        'The ranks shared one CPU\'s memory bandwidth, so splitting gained nothing, and 60 small all-reduces per token were added',
+        'Gloo compresses the data',
+        'Three is an odd number',
+      ],
+      answer: 1,
+      explain: 'TP pays when each rank brings its own memory bandwidth, and when the model is large enough for that to outweigh the communication.',
+    },
+  ]}
+/>
