@@ -11,4 +11,4 @@
 Everything speaks the OpenAI API and vLLM's metric names, so it works with the course's server (`../m13/13.3/serve.py`, SmolLM2-135M, a 4 GB GPU) and with
 `vllm serve`. Standard library only, apart from what the course's server needs.
 
-The output in the chapters was measured on an RTX 3050 6GB Laptop GPU **on battery** with PyTorch 2.15 (CUDA 13.2 build). The GPU track (vLLM with a 7–8B model) was not run: see [issue #29](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/29).
+The output in the chapters was measured on an RTX 3050 6GB Laptop GPU on AC power, in the **performance** profile, with PyTorch 2.15 (CUDA 13.2 build). The GPU track (vLLM with a 7–8B model) was not run: see [issue #29](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/29).

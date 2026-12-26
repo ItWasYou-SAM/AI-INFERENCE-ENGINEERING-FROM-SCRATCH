@@ -1,5 +1,5 @@
 ---
-summary: "Now measure, change one thing, and measure again. This chapter takes the service from C.1 through three configurations with the same traffic. One change raises the capacity by half. Another, which sounded just as reasonable, does nothing, and knowing that is a result too. Then it lists what to try on a datacenter GPU: quantization and speculative decoding, each with the condition under which it helps."
+summary: "Now measure, change one thing, and measure again. This chapter takes the service from C.1 through three configurations with the same traffic. One change raises the capacity from 4 to 8 requests per second. Another, which sounded just as reasonable, does nothing, and knowing that is a result too. Then it lists what to try on a datacenter GPU: quantization and speculative decoding, each with the condition under which it helps."
 duration: 90 min
 objectives:
   - Establish a baseline that later variants can be compared with
@@ -28,29 +28,30 @@ python labs/capstone/bench.py run --name baseline --seconds 15 \
 
 ## The baseline
 
-```text title="output (RTX 3050 Laptop, SmolLM2-135M, on battery)"
+```text title="output (RTX 3050 Laptop, SmolLM2-135M)"
 baseline: smollm2-135m at http://127.0.0.1:8000
   req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  errors
-    2.0     139      49ms      86ms    11.9ms    16.3ms    100%       0
-    4.0     235      57ms     104ms    14.8ms    19.9ms    100%       0
-    6.0     347      89ms     221ms    29.2ms    56.4ms     52%       0
-    8.0     454     161ms     352ms    80.3ms   113.7ms      0%       0
-   10.0     471     969ms    5128ms   118.8ms   131.5ms      0%       0
-   12.0     449     972ms    6880ms   117.4ms   136.8ms      1%       0
-   14.0     483    5435ms   15621ms   126.2ms   133.5ms      0%       0
+    2.0     139      45ms      66ms    12.7ms    14.6ms    100%       0
+    4.0     235      49ms      83ms    12.7ms    15.9ms    100%       0
+    6.0     366      58ms     128ms    17.0ms    34.2ms     91%       0
+    8.0     520      82ms     143ms    36.6ms    42.4ms     14%       0
+   10.0     588     181ms    1410ms    80.9ms   102.5ms      0%       0
+   12.0     543     186ms    2685ms    84.3ms   104.2ms      3%       0
+   14.0     607    2742ms    9426ms    98.8ms   105.1ms      0%       0
    highest tested rate with 95% within the SLO: 4 req/s
 ```
 
 **4 requests per second.** Don't change anything yet. First read what breaks, and why:
 
-- At 6 requests per second, TTFT is fine (p99 of 221 ms), and **TPOT** fails: a median of 29 ms and a p99 of 56.
+- At 6 requests per second, TTFT is fine (p99 of 128 ms), and **TPOT** starts to fail: its p99 is 34 ms, so 9% of requests miss the target. At 8, the median is 37 ms, and most of them do.
 - TPOT gets worse when steps get longer. Steps get longer because of larger batches, or because **prefill shares the step**.
 - The prompts have 860 words, and the answers 64 tokens. This server spends most of its time on prefill, and for the same eight system prompts again and again.
 
 This is a hypothesis: *repeated prefill of the system prompts slows down the decode steps.* It makes a prediction: with a prefix cache, TTFT falls at every load, and TPOT holds up to a higher rate.
 
 <Callout type="note" title="About the conditions">
-  These runs were made with the laptop **on battery**, which lowers its speed. That makes the absolute numbers worse than elsewhere in the course. The comparison is still valid, because all variants ran one after another under the same conditions. The report has to say so, and in C.3 the tool records the power source by itself.
+  All runs here were made on AC power. Our first attempt ran **on battery**, without anyone noticing, and it gave a different answer: the change below then raised the capacity to 6 requests per second, and not to 8.
+  The best variant was the same, and the size of the gain wasn't. The tool now writes the power source into every report.
 </Callout>
 
 ## Change 1: the prefix cache
@@ -62,19 +63,19 @@ python labs/m13/13.3/serve.py --port 8000 --enable-prefix-caching
 ```text title="output"
 prefix-cache: smollm2-135m at http://127.0.0.1:8000
   req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  errors
-    2.0     139      22ms      44ms    11.7ms    13.5ms    100%       0
-    4.0     236      23ms      35ms    12.8ms    14.8ms    100%       0
-    6.0     365      31ms      61ms    17.2ms    28.1ms    100%       0
-    8.0     523      47ms      72ms    29.0ms    33.1ms     68%       0
-   10.0     595     100ms     189ms    68.8ms    92.7ms      4%       0
-   12.0     548     106ms    1156ms    72.7ms    93.4ms      6%       0
-   14.0     623    1785ms    7991ms    97.4ms    98.9ms      2%       0
-   highest tested rate with 95% within the SLO: 6 req/s
+    2.0     139      20ms      45ms    12.1ms    12.6ms    100%       0
+    4.0     235      23ms      33ms    12.4ms    13.6ms    100%       0
+    6.0     367      26ms      47ms    13.5ms    20.5ms    100%       0
+    8.0     544      29ms      54ms    17.3ms    22.9ms    100%       0
+   10.0     684      57ms      91ms    33.7ms    46.7ms     25%       0
+   12.0     623      58ms      94ms    35.7ms    45.0ms     16%       0
+   14.0     776     140ms    3628ms    70.8ms    77.0ms      3%       0
+   highest tested rate with 95% within the SLO: 8 req/s
 ```
 
-Both predictions hold. TTFT is cut in half even at 2 requests per second, and the capacity goes **from 4 to 6 requests per second**. One flag, 50% more traffic.
+Both predictions hold. TTFT is cut in half even at 2 requests per second, and the highest rate within the SLO goes **from 4 to 8 requests per second**. One flag.
 
-The true limits lie somewhere between the tested rates: between 4 and 6 for the baseline, and between 6 and 8 now. If the exact number matters, test in finer steps around the knee.
+Don't write "twice the capacity" yet. The true limits lie somewhere between the tested rates: between 4 and 6 for the baseline, and between 8 and 10 now. The baseline missed only narrowly at 6 (91%, where 95% are needed), so the real gain is probably nearer to 1.5× than to 2×. If the exact number matters, test in finer steps around the knee.
 
 ## Change 2: smaller chunks
 
@@ -87,10 +88,10 @@ python labs/m13/13.3/serve.py --port 8000 --enable-prefix-caching --max-num-batc
 ```text title="output"
 prefix-cache-small-chunks: smollm2-135m at http://127.0.0.1:8000
   req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  errors
-    6.0     363      28ms      68ms    17.8ms    27.9ms    100%       0
-    8.0     521      48ms      75ms    29.7ms    34.4ms     55%       0
-   10.0     591     109ms     201ms    70.0ms    95.0ms      3%       0
-   highest tested rate with 95% within the SLO: 6 req/s
+    6.0     365      28ms      49ms    14.1ms    21.1ms    100%       0
+    8.0     541      31ms      48ms    17.6ms    22.7ms    100%       0
+   10.0     687      53ms      97ms    33.4ms    46.5ms     26%       0
+   highest tested rate with 95% within the SLO: 8 req/s
 ```
 
 **Nothing.** All differences are within the noise. In hindsight the reason is clear: with the system prompt cached, only about 80 new tokens per request are left to prefill. There are no large chunks to cut up any more. Change 1 removed the problem that change 2 would have solved.
@@ -103,7 +104,7 @@ That's [bottleneck migration](/learn/m16/bottleneck-migration) in practice. With
 
 ## What to try next
 
-TPOT rises steeply from 6 to 10 requests per second, while the KV cache still has room. At this point a decode step has become expensive. The next hypothesis should come from a profile ([7.1](/learn/m07/top-down-profiling)), not from a list of flags.
+TPOT rises steeply from 8 to 10 requests per second, while the KV cache still has room. At this point a decode step has become expensive. The next hypothesis should come from a profile ([7.1](/learn/m07/top-down-profiling)), not from a list of flags.
 
 For the **GPU track**, these are the usual candidates. Next to each is the condition under which it helps, so that you can check your own curve before trying it:
 
@@ -126,8 +127,8 @@ Before each run, write one line, and complete it afterwards:
 
 | # | Hypothesis | Change | Prediction | Result | Keep? |
 |---|---|---|---|---|---|
-| 0 | – | baseline | – | 4 req/s; TPOT breaks first | – |
-| 1 | repeated system prompts cost prefill | prefix caching | TTFT halves, capacity rises | TTFT −55%, 6 req/s | yes |
+| 0 | – | baseline | – | 4 req/s, nearly 6; TPOT breaks first | – |
+| 1 | repeated system prompts cost prefill | prefix caching | TTFT halves, capacity rises | TTFT −55%, 8 req/s | yes |
 | 2 | large chunks hurt TPOT | budget 2,048 → 512 | TPOT p99 falls | no difference | no |
 
 The *prediction* column is what makes this science and not guessing. If you can't say what should happen, you aren't ready to run the test.
@@ -142,7 +143,7 @@ The *prediction* column is what makes this science and not guessing. If you can'
 
 <Callout type="note" title="Exercises">
   1. Test smaller chunks *without* prefix caching. Does the flag help now?
-  2. Measure 7 requests per second for both cached variants, three times each. Where is the limit, and how large is the noise?
+  2. Measure 9 requests per second for both cached variants, and 5 for the baseline, three times each. Where is the limit, and how large is the noise?
   3. Set `--tenants 200`. What happens to the benefit of the prefix cache, and why? Look at the size of the KV pool.
 </Callout>
 
