@@ -1,0 +1,182 @@
+---
+summary: "vLLM decides what one GPU does in the next ten milliseconds. Who decides which GPU, whether to wait, whether to move a cache, and when to add a server? That is the control plane. This chapter maps the split between engine and control plane, walks a request through llm-d, the open-source project that has become its reference implementation, and ends with the execution planner: a proposal to make all of these decisions together."
+duration: 30 min
+objectives:
+  - Separate the data plane from the control plane, and assign decisions to each
+  - Follow a request through llm-d from the gateway to the model server
+  - Explain why queueing centrally beats queueing inside engines
+  - Describe the inference execution planner and the three time scales it works on
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Networking has long separated two jobs. The **data plane** moves packets, as fast as possible, following simple rules. The **control plane** decides the rules. It is slower, sees more, and changes its mind.
+
+LLM serving has arrived at the same split. An engine is a data plane: every few milliseconds it chooses a batch and runs it, knowing only its own queue and its own memory. But many decisions need a view of the whole fleet:
+
+| Decision | Time scale | Who can make it |
+|---|---|---|
+| Which tokens go into this step? | milliseconds | the engine |
+| Which KV blocks to evict? | milliseconds | the engine |
+| Which server gets this request? | per request | **the control plane** |
+| Should this request wait, and behind whom? | per request | **the control plane** |
+| Fetch the cache from another server, or recompute? | per request | **the control plane** |
+| How many prefill and decode servers? | minutes | **the control plane** |
+| Which hardware, which model version? | hours | **the control plane** |
+
+This is the argument of [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1), the main source of this chapter: vLLM and projects such as llm-d don't compete. They are layers.
+
+## llm-d
+
+[llm-d](https://github.com/llm-d/llm-d) is a Kubernetes-based serving stack started by Red Hat, Google Cloud, IBM Research, CoreWeave and NVIDIA. It is a CNCF sandbox project since March 2026, and version 1.0 was released in October 2026. It doesn't contain an engine. It uses vLLM or SGLang and adds what goes around them. NVIDIA's [Dynamo](https://github.com/ai-dynamo/dynamo) has a similar design, developed separately. When two teams arrive at the same shape, that suggests the shape comes from the problem.
+
+### The path of a request
+
+According to the project's [architecture documentation](https://llm-d.ai/docs/architecture):
+
+1. The request reaches a **proxy** (Envoy), a standard Kubernetes gateway. It knows nothing about LLMs.
+2. The proxy pauses it and asks the **Endpoint Picker** (EPP), the brain of the system: where should this go?
+3. **Flow control** may hold the request if the pool is saturated.
+4. **Scheduling** picks a server in three stages. *Filter* removes unsuitable ones. *Score* rates the rest from 0 to 1 for each criterion, such as queue length, cached prefix or memory in use, and combines the scores with weights. *Pick* takes the best one.
+5. The EPP returns an address, and the proxy forwards the request.
+
+The set of servers is described by an **InferencePool**, a Kubernetes resource that selects pods by label. Servers join and leave the pool as they start and stop.
+
+The design uses an existing, well-tested proxy and puts only the *decision* into new code. If the EPP fails, a setting on the pool says whether requests are rejected or sent to any server.
+
+### Queue centrally, not locally
+
+Flow control deserves a closer look, because it goes against intuition. Why should a request wait at the front door when it could already be waiting *in* a server's queue?
+
+Because a request that has been sent **can't be taken back**. Suppose all eight servers are full. You assign a request to server 3, and a moment later server 5 becomes free. The request still waits for server 3. The llm-d documentation calls this *scheduling regret*. A request held centrally goes to whichever server is free first, and the decision uses the latest state of the fleet.
+
+A central queue also makes policy possible:
+
+- **Priority**: interactive before batch, across the whole fleet ([16.2](/learn/m16/slos-goodput)).
+- **Fairness**: tenants take turns, so one customer's 10,000 requests don't block everyone else.
+- **Rejection**: there is one place to say no when the fleet is full ([15.5](/learn/m15/resiliency)).
+
+Of course, servers need *some* local queue. If they had none, they would sit idle for the few milliseconds until the next request arrives. The art is to keep it just long enough.
+
+### From rules to predictions
+
+Scores with weights are heuristics. How many points is a cached prefix worth against a queue that is two requests longer? It depends on the prompt length, the hardware and the traffic, and the right weights change through the day.
+
+llm-d's **latency predictor** replaces the weights with a model. It learns continuously from completed requests to predict TTFT and TPOT for *this* request on *each* server, and sends the request to where the prediction is best. If the predictor fails, the EPP falls back to the heuristic score. Its
+[documentation](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/latency-predictor.md) describes the models and what happens when they are unavailable.
+
+The paper cites the project's own results: 43% lower median end-to-end latency on one benchmark, and up to 40% lower TTFT and ITL in production clusters. They are vendor-reported, each against its own baseline, and can't be compared with the numbers of other projects.
+
+## State has a location
+
+The control plane has something to decide because of the **KV cache**. It turns a stateless question ("who is free?") into a stateful one ("who is free, *and who remembers?*").
+
+Suppose server A has the prefix cached and has a queue, while server B is idle. There are now three options:
+
+$$
+\begin{aligned}
+\text{wait for A:} &\quad t_{\text{queue}}(A) \\
+\text{recompute on B:} &\quad t_{\text{prefill}}(\text{prefix}) \\
+\text{move the cache to B:} &\quad t_{\text{transfer}}(\text{prefix})
+\end{aligned}
+$$
+
+and the right one is simply the smallest. For a short prefix, recompute. For a long one with a fast network, move it. If A is nearly done, wait. A policy such as "always follow the cache" or "always take the least loaded" hard-codes one of the answers.
+
+Moving the cache separates *where the state is* from *where the work happens*. The paper reports an llm-d experiment in which fetching KV from another server's memory cut the mean TTFT from 7.85 to 2.56 seconds at the same placement.
+
+## The execution planner
+
+Today these decisions are made by separate components: the router picks a server, the autoscaler counts replicas, and the split between prefill and decode is fixed at deployment. Each optimizes its own number. They can work against each other. An autoscaler adds a server, whose cold cache lowers the hit rate, so the router avoids it, so the load on the old servers stays high, so the autoscaler adds another one.
+
+The paper proposes an **Inference Execution Planner** that chooses a complete *plan* for a request:
+
+> which model · on which hardware · shared or split into prefill and decode · with which cache action (use, fetch, restore, recompute) · over which path · admitted now or later
+
+It works on three time scales. The **fast** loop picks one of the available plans for each request. The **medium** loop changes the pool sizes over seconds to minutes. The **slow** loop decides over minutes to hours about hardware, model variants and budget.
+
+For each request it goes through two steps:
+
+1. **Remove what isn't allowed.** Plans that miss the SLO, exceed the memory or violate a policy are out, however cheap they are.
+2. **Rank the rest** by latency, cost, energy and risk, with weights chosen by the operator.
+
+The order is deliberate. If you put everything into one weighted sum from the start, a large enough saving could outweigh a broken promise.
+
+<Callout type="warning" title="A proposal, not a product">
+  The paper is explicit that the planner is a proposal and not a feature of llm-d, and that it reports no measurements of its own. Read it as a research agenda. It asks, for example, how to keep the routing and the autoscaling loops from destabilizing each other, and how to price a session whose cache occupies memory while its user is thinking.
+</Callout>
+
+## Do you need one?
+
+| You have | You need |
+|---|---|
+| one server | an engine. vLLM's own queue is your control plane |
+| a few identical servers | a router ([15.4](/learn/m15/vllm-router)) |
+| many servers, several teams or models, Kubernetes | llm-d, Dynamo or similar |
+
+A control plane is a distributed system of its own, with its own failures. The paper describes a test in which the routing component's CPU was exhausted before the accelerators were. Its first practical rule for platform teams fits here too: optimize the engine first, and then the fleet. A clever router can't rescue a badly configured server.
+
+<Callout type="note" title="Exercises">
+  1. Prefix of 8,000 tokens, prefill at 25,000 tokens/s, 131 KB of KV per token, a 50 GB/s network, and 400 ms of queue on the server with the cache. Which of the three options wins? At which prefix length does the answer change?
+  2. In the simulator of [15.3](/learn/m15/load-balancing-policies), add a central queue: hold requests until an engine has fewer than 32 running. What happens to the p99 TTFT?
+  3. Describe a situation in which the autoscaler and a KV-aware router make each other worse. What signal would each need from the other?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ICP" note="The whole paper: layers, KV as distributed state, and the execution planner (section 12)." />
+  <SourceCard id="ROUTER" note="The simpler alternative: a router without a control plane." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Which of these decisions belongs in the engine and not in the control plane?',
+      options: [
+        'Which server should handle a request',
+        'Which requests get a token in the next step',
+        'How many decode servers to run',
+        'Which tenant goes first when the fleet is full',
+      ],
+      answer: 1,
+      explain: 'It has to be made every few milliseconds and needs only local information.',
+    },
+    {
+      q: 'All servers are busy. Why is it better to hold a request in a central queue than in one server\'s queue?',
+      options: [
+        'Central queues are faster',
+        'Once it is assigned, it can\'t move. Held centrally, it goes to whichever server becomes free first',
+        'It saves KV cache',
+        'Engines have no queue',
+      ],
+      answer: 1,
+      explain: 'llm-d calls the alternative "scheduling regret". A central queue also allows priorities and fairness.',
+    },
+    {
+      q: 'Server A has your 8,000-token prefix but a long queue. Server B is idle and has a fast link to A. What can a control plane with KV transfer do that a simple router can\'t?',
+      options: [
+        'Make A faster',
+        'Run the request on B with the cache fetched from A',
+        'Shorten the prompt',
+        'Merge both servers',
+      ],
+      answer: 1,
+      explain: 'The state moves to the free server, so the request neither waits nor recomputes.',
+    },
+    {
+      q: 'Why does the proposed planner remove infeasible plans before it ranks the others by cost?',
+      options: [
+        'To save CPU time',
+        'So that no saving, however large, can outweigh a missed SLO',
+        'Because costs aren\'t known',
+        'Because Kubernetes requires it',
+      ],
+      answer: 1,
+      explain: 'Constraints are not preferences. In a single weighted sum they would become negotiable.',
+    },
+  ]}
+/>

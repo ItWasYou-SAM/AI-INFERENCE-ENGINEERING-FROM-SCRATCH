@@ -1,0 +1,142 @@
+---
+summary: "Optimizing a system doesn't remove its bottleneck. It moves it. This chapter takes one simulated GPU through five standard fixes and records what limits it after each. Capacity grows eightfold, the limit keeps moving, and one well-known optimization gains just 6% because it arrives at the wrong moment. The lesson is a habit: measure after every change, because the last profile is out of date."
+duration: 20 min
+objectives:
+  - Explain bottleneck migration, and predict where a limit moves after a given fix
+  - Read a breakdown of GPU time and choose the next optimization from it
+  - Use Amdahl's law to bound what an optimization can give
+  - Trace the same pattern through the history of LLM serving, from kernels to the control plane
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A motorway has a bridge with two lanes, and there is a jam in front of it every morning. The city widens the bridge to four lanes. The next morning, the jam is at the exit behind it. The work wasn't useless, since more cars get through. But whoever still studies the bridge won't find the problem.
+
+Serving systems behave the same way. One resource limits the throughput at any moment. Relieve it, and the throughput rises until it hits the *next* limit, which was there all along, hidden.
+
+## Lab: chase it five times
+
+`labs/m16/16.5/migration.py` starts with a naive server and applies five techniques from this course, one after another. Each row **keeps all earlier fixes**. The workload is 4,000-token prompts and 250-token answers. The columns on the right show where the GPU's time goes at the highest load that meets the SLO.
+
+```bash
+python labs/m16/16.5/migration.py       # Python only, a few seconds
+```
+
+```text title="output (a simulation)"
+one GPU, 4,000 + 250 tokens; SLO: TTFT <= 2 s and TPOT <= 30 ms for 90% of requests
+
+                                     req/s   gain    prefill  weights  KV reads  idle   breaks first
+   start: 8 slots, whole prompts       1.7  1.00x        30%      57%       11%    2%           TTFT
+   + paged KV: 128 slots               2.6  1.50x        46%      36%       17%    1%           TPOT
+   + chunked prefill (512)             3.7  1.42x        62%      14%       24%    1%           TTFT
+   + prefix cache, 80% hits            8.3  2.26x        27%      22%       51%    0%           TPOT
+   + FP8 weights                       8.8  1.06x        29%      15%       55%    0%           TPOT
+   + FP8 KV cache                     14.0  1.59x        47%      11%       43%    0%           TPOT
+```
+
+Follow the largest number in each row:
+
+1. **At the start, reading weights** takes 57% of the time. The GPU isn't short of speed. With 8 slots, each read of the weights serves at most 8 users, and new requests wait for a slot. TTFT breaks first.
+2. **More slots** share the reads better, and prefill becomes the largest item (46%). Whole prompts now freeze a larger number of decoding users, so *TPOT* breaks first.
+3. **Chunked prefill** removes the freezes. The GPU now spends 62% of its time on prompts: the server has become **compute-bound**.
+4. **The prefix cache** removes most of that compute, and capacity more than doubles. What remains is decode with long contexts, and **KV reads** take over with 51%.
+5. **FP8 weights** are one of the most effective optimizations in [Module 12](/learn/m12/quantization-shootout). Here they give **6%**. Weight reads were down to 22% of the time, so halving them couldn't do more.
+6. **An FP8 KV cache** hits the largest item and gives 59%. Prefill is back on top, so that is where the next round would start.
+
+Altogether that is 8.2×, although no single step gave more than 2.3×.
+
+The order matters. Applied at the very start, when weight reads were 57% of the time, FP8 weights would have looked excellent. **An optimization has no fixed value.** It is worth what the current bottleneck lets it be worth.
+
+## The bound you can compute first
+
+Before you build anything, take the share $f$ of the time that your optimization affects and the factor $s$ by which it speeds that part up. Amdahl's law gives the best case:
+
+$$
+\text{speedup} \;=\; \frac{1}{(1 - f) + f/s} \;\le\; \frac{1}{1 - f}
+$$
+
+For FP8 weights in step 5, $f = 0.22$ and $s = 2$: at most $1 / (0.78 + 0.11) = 1.12$. For the FP8 KV cache in step 6, $f = 0.55$: at most 1.38 from the time alone. The measured gain is larger, 1.59, because shorter steps also let the server hold a bigger batch within the TPOT target. The estimate takes one minute and tells you which of the two to build first.
+
+## The same story at every scale
+
+The [control plane paper](https://arxiv.org/abs/2609.23130v1) that this module draws on tells the history of LLM serving as such a chain. This table follows its Table 3, with the chapters where this course covers each step:
+
+| The limit was | What relieved it | What limits next | Here |
+|---|---|---|---|
+| waiting for a whole batch to finish | continuous batching | KV memory | [10.1](/learn/m10/continuous-batching) |
+| KV memory | paging, prefix caching | *which* server holds the cache | [9.3](/learn/m09/paged-attention), [10.4](/learn/m10/prefix-caching-radix) |
+| prefill blocking decode | chunking, disaggregation | transfers, and the ratio of the pools | [15.1](/learn/m15/why-disaggregate) |
+| caches spread over servers | routing with affinity, distributed caches | hot spots | [15.3](/learn/m15/load-balancing-policies) |
+| choosing a server | cache- and load-aware routing | the router's CPU, and old metrics | [15.4](/learn/m15/vllm-router) |
+
+The limits move **outwards**: from the kernel to the engine, to the fleet, to the thing that makes decisions about the fleet. The paper quotes an llm-d test on 20 pods that ended because the routing component ran out of *CPU*, while the accelerators still had capacity.
+
+As agents resend long histories, the pattern goes further. The paper cites a trace of coding sessions with a median request of 195,000 input tokens and 317 output tokens, where most turns reused at least 90% of their input. For such traffic, FLOPs hardly matter. What matters is whether the next turn finds its KV cache.
+
+## A working method
+
+1. **State the metric** that matters: goodput at your SLO, or cost per request.
+2. **Find the current limit.** For a server: is it KV, the queue, prefill compute, or KV and weight reads ([13.3](/learn/m13/prometheus-grafana))? For a kernel: the top-down method of [7.1](/learn/m07/top-down-profiling).
+3. **Compute the bound** for each candidate, and pick the largest gain per week of work.
+4. **Change one thing.**
+5. **Measure again, including the breakdown.** Update your picture of the limit even if the change worked. *Especially* if it worked.
+6. **Stop** when the metric is good enough. There is always another bottleneck, and at some point it is no longer your problem.
+
+<Callout type="insight">
+  A profile is valid until the next improvement. After a successful optimization, everything you knew about where the time goes is out of date.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Reorder the lab's steps so that FP8 weights come first. What gain do they show now? Is the final row different?
+  2. Repeat the lab with 200-token prompts and 800-token answers. Which of the five fixes becomes useless?
+  3. For a service you know, write down what limits it today. What will be next, once that is fixed? How would you see it?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="ICP" note="Section 8: bottleneck migration from FLOPs to state and decisions, and its Table 3." />
+  <SourceCard id="AIR" note="Section 11: where production GPU time actually goes." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the lab, FP8 weights gave only 6%. Why?',
+      options: [
+        'FP8 is slow on this GPU',
+        'Weight reads were only 22% of the GPU\'s time at that point, so halving them could not help much',
+        'The prefix cache was turned off',
+        'FP8 weights need a larger batch',
+      ],
+      answer: 1,
+      explain: 'Amdahl\'s law gives at most 1.12× from the time breakdown. At the start, with weights at 57%, the same change would have looked much better.',
+    },
+    {
+      q: 'After enabling chunked prefill, 62% of the GPU time goes to prefill. What is the most promising next step?',
+      options: ['A faster sampler', 'Avoiding prefill work, for example with prefix caching', 'Smaller weights', 'A larger maximum batch'],
+      answer: 1,
+      explain: 'Attack the largest share. In the lab it more than doubled the capacity.',
+    },
+    {
+      q: 'A component takes 30% of the time. You make it infinitely fast. What is the best possible speedup?',
+      options: ['1.30×', '1.43×', '3.3×', 'Infinite'],
+      answer: 1,
+      explain: '1 / (1 − 0.3) = 1.43.',
+    },
+    {
+      q: 'Your optimization doubled the throughput. What should you do with the profile that led you to it?',
+      options: [
+        'Use it to choose the next optimization',
+        'Throw it away and profile again, because the limit has moved',
+        'Publish it',
+        'Average it with older profiles',
+      ],
+      answer: 1,
+      explain: 'The bottleneck it showed is no longer the bottleneck.',
+    },
+  ]}
+/>

@@ -1,0 +1,149 @@
+---
+summary: "This field changes faster than any course. The skill that lasts is finding new results, reading them in half an hour, and deciding whether they matter to you. This chapter gives a method for reading systems papers from the evaluation backwards, a list of questions that take most headline numbers apart, a small set of places worth following, and a worked example using a claim this course has already tested."
+duration: 25 min
+objectives:
+  - Read a systems paper in three passes and stop after the first when it isn't for you
+  - Find the baseline, the workload and the metric behind a speedup, and judge whether it transfers
+  - Follow the field with a small and regular effort
+  - Turn a paper into an experiment you can run in an afternoon
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Paged KV caches appeared in 2023, prefill/decode disaggregation in 2024, and by 2026 both were defaults in production software. Some of this course will be out of date when you read it. This chapter is about what to do then.
+
+## Where new work appears
+
+You don't need to follow everything. A few sources cover most of it:
+
+| Source | Good for | How often |
+|---|---|---|
+| [arXiv cs.DC](https://arxiv.org/list/cs.DC/recent) (distributed computing) | everything first, unreviewed | weekly, titles only |
+| [MLSys](https://mlsys.org) | machine learning systems, peer-reviewed | once a year |
+| [OSDI](https://www.usenix.org/conferences/byname/179), SOSP, NSDI, ASPLOS | the systems papers with the most careful evaluations | once a year each |
+| [vLLM](https://vllm.ai/blog), [SGLang (LMSYS)](https://lmsys.org/blog/) and [llm-d](https://llm-d.ai/blog) blogs | what actually ships, and how it is configured | when something is released |
+| Release notes of your engine | flags that changed under you | **every upgrade** |
+
+USENIX conferences such as OSDI and NSDI make all papers freely available. Kernel work also appears under cs.PF (performance) and cs.AR (architecture).
+
+Conferences and preprints differ in more than prestige. A peer-reviewed systems paper has faced three or more people looking for an unfair baseline. A preprint may be better and earlier, but nobody has checked it for you. A vendor blog has a product behind it. All three are useful, if you keep in mind which one you are reading.
+
+## Three passes
+
+**Pass 1, five minutes: is this for me?** Title, abstract, the main figure, the conclusion. Then answer one question: *which bottleneck does it attack?* If it isn't one you have, stop. Most papers end here, and that is a success.
+
+**Pass 2, thirty minutes: do I believe it?** Go to the **evaluation** first, before the design. Find the baseline, the workload and the hardware. Then read the design to see whether it can explain the numbers. Skip the proofs and the related work.
+
+**Pass 3, a few hours: can I rebuild it?** Only for the few that matter to you. Write down the core idea in ten lines of pseudocode. If you can't, you haven't understood it yet. Then look for the code.
+
+## Taking a headline apart
+
+"Up to 7× higher throughput." Every word is a question:
+
+- **"Up to"**: what is the *median* improvement? What happens in the worst case? Look for the row where the new system loses. If there is none, ask why.
+- **"7×"**: *compared with what?* Which version, from which month, with which flags? Did the authors tune the baseline as carefully as their own system?
+- **"Throughput"**: total or output tokens? Within an SLO, or at saturation, where latency has collapsed?
+- **The workload**: real traces, or random prompts of fixed length? Does its prefix reuse resemble yours?
+- **The hardware**: does the result depend on something you don't have, like NVLink between racks or a specific tensor core?
+- **What it costs**: more memory, worse quality, more CPU, more complexity? The price is often in one sentence near the end.
+
+These are the pitfalls of [13.5](/learn/m13/benchmark-pitfalls), seen from the other side of the page.
+
+## A worked example
+
+Take a claim that this course has tested. The abstract of [DistServe](https://arxiv.org/abs/2401.09670) (OSDI 2024) says that splitting prefill and decode serves up to **7.4× more requests**, or meets a 12.6× tighter SLO.
+
+**Which bottleneck?** Interference: a long prefill blocks everyone's decode.
+
+**What is measured?** Goodput: requests per second for which more than 90% meet both the TTFT and the TPOT target. That is a good metric. It can show large factors when the baseline falls just outside a strict SLO, since goodput has a cliff ([16.2](/learn/m16/slos-goodput)).
+
+**What is the baseline?** Serving systems of early 2024, in which prefill and decode share GPUs. Here is the crucial question: *how well was the interference already controlled by scheduling?*
+
+**Does it transfer?** We built that comparison in [15.1](/learn/m15/why-disaggregate). Against whole prompts, the best split served 1.2–1.6× more in our simulation. Against chunked prefill with a tuned chunk size, it served no more at all. And vLLM's documentation states: "Disaggregated prefill DOES NOT improve throughput."
+
+**So was the paper wrong?** No. It identified a real problem, chose a better metric than its predecessors, and made separate control of TTFT and TPOT a design goal. Nearly every large deployment uses its idea today. But the *number* belongs to its baseline, its models and its SLOs. The mechanism transferred, and the factor didn't.
+
+<Callout type="insight">
+  Papers are most reliable about **mechanisms** and least reliable about **magnitudes**. Take the idea from the paper, and the number from your own load test.
+</Callout>
+
+This is also how to read the present course. Its measurements come from one laptop GPU and small models, and its simulators from simple cost models. Every lab is there so that you can check.
+
+## From paper to afternoon
+
+The best way to understand a systems paper is to rebuild its central trade-off in miniature:
+
+1. **Reduce it to one inequality.** Disaggregation pays when *interference saved > KV transfer + idle capacity*. Speculative decoding pays when *accepted tokens × step time > cost of drafting*.
+2. **Simulate it.** `labs/m15/sim.py` is about 140 lines, and it was enough for the labs of seven chapters. Change one rule and see which way the result moves.
+3. **Measure the one constant that matters.** In 15.1, that was the cost of a small prefill chunk. Everything else followed from it.
+4. **Look for the crossover**, not for the speedup. "Better above 6,000 prompt tokens" is worth more than "up to 7×".
+5. **Publish it**, including when the result is negative.
+
+## A habit that lasts
+
+- **Once a week, 30 minutes**: skim titles, pick one paper, do pass 1.
+- **Once a month**: one paper through pass 2, with five lines of notes: bottleneck, idea, baseline, result, does it apply to us?
+- **At every engine upgrade**: read the release notes and rerun your own benchmark ([C.3](/learn/capstone/route-and-publish)). A new default can matter more than a new paper.
+
+Keep the notes in one file. After a year, it is a better map of the field than any survey, because it is sorted by *your* bottlenecks.
+
+<Callout type="note" title="Exercises">
+  1. Choose a paper from this week's cs.DC list with "LLM" and "inference" in the title. Do pass 1 with a timer. Write one sentence: which bottleneck?
+  2. Take the last inference paper you were impressed by. Find its baseline's version and flags. Would you have configured it this way?
+  3. Pick one claim from this course that you doubt, and rerun its lab on your own hardware. If the result differs, open an issue.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 10: setting up a weekly reading habit." />
+  <SourceCard id="ICP" note="Section 2: ranking sources by the kind of evidence they offer." />
+  <SourceCard id="AIR" note="The list behind this course's further reading, sorted by topic and level." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'You have 30 minutes for a systems paper that looks relevant. What do you read first after the abstract?',
+      options: ['The related work', 'The evaluation: baseline, workload, hardware and metric', 'The proofs', 'The acknowledgements'],
+      answer: 1,
+      explain: 'It tells you what was compared with what. Then the design has to explain those numbers.',
+    },
+    {
+      q: 'A paper reports "up to 5×". Which detail matters most for you?',
+      options: [
+        'The number of authors',
+        'The baseline\'s version and configuration, and the improvement on a workload like yours',
+        'The length of the paper',
+        'Whether 5× is a round number',
+      ],
+      answer: 1,
+      explain: 'A speedup is a ratio, and half of a ratio is its denominator.',
+    },
+    {
+      q: 'In the DistServe example, what transferred to other systems, and what did not?',
+      options: [
+        'The factor transferred, the idea did not',
+        'The mechanism transferred, while the size of the gain depended on the baseline',
+        'Nothing transferred',
+        'Both transferred exactly',
+      ],
+      answer: 1,
+      explain: 'Better chunked prefill in the baseline removes much of the gain, while the design is widely used for the control it offers.',
+    },
+    {
+      q: 'What is the most useful result of an afternoon spent reproducing a paper in a simulator?',
+      options: [
+        'A larger speedup than the paper',
+        'Knowing the crossover: under which conditions the technique starts to pay',
+        'A nicer figure',
+        'Proof that the paper is wrong',
+      ],
+      answer: 1,
+      explain: 'The crossover tells you whether you are on the right side of it.',
+    },
+  ]}
+/>

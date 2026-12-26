@@ -1,0 +1,182 @@
+---
+summary: "A GPU costs the same per hour whether it produces ten tokens or ten million. The cost of a token is that price divided by what you got out of it. This chapter derives the formula, then moves each term: the workload changes the answer 26-fold, the batch 50-fold, and an idle night can cost more than any kernel optimization saves."
+duration: 25 min
+objectives:
+  - Compute the cost per million tokens from a GPU price, a throughput and a utilization
+  - Explain why the same GPU has very different costs for different prompt and answer lengths
+  - Rank optimizations by their effect on cost for a given workload
+  - Compare self-hosting with an API price without fooling yourself
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import CostCalculator from '../../../components/viz/CostCalculator.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Everything in this course so far made something faster. This module asks what that is worth.
+
+## One formula
+
+You pay for GPU **time** and sell **tokens**:
+
+$$
+\text{cost per million tokens} \;=\; \frac{\text{price per hour}}{\text{tokens per second} \times \text{utilization} \times 3600} \times 10^6
+$$
+
+- **Price per hour** of everything the replica needs. For a TP4 server, that's four GPUs.
+- **Tokens per second** at a load that **meets your SLO**. The peak from an overloaded benchmark is a number you can't sell ([13.4](/learn/m13/load-testing)).
+- **Utilization**: the average load as a share of that capacity. Traffic sleeps at night, and the bill doesn't.
+
+Prices vary more than people expect. On 25 December 2026, fixed on-demand list prices for one H100 ran from [$2.99 to $12.29 per hour](https://www.cloudspress.com/ai/gpu-hour-prices/), depending on the provider. Look up today's price before you use any number in this chapter. The ratios will outlive the dollars.
+
+<Figure label="fig. 16.1" caption="From GPU-hours to dollars per million tokens. Change one input at a time.">
+  <CostCalculator client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. Move the **utilization** from 40% to 80%. The cost halves, exactly as if you had doubled the throughput.
+  2. Double the **throughput** with the utilization at 10%. It helps by the same factor, but most of what you pay is still red.
+  3. Set the **prompt ratio** to 20. The cost per *total* token becomes tiny, although the bill is unchanged. Keep this in mind when you read price lists.
+</Callout>
+
+## Lab: what moves the number 🟢
+
+`labs/m16/16.1/cost.py` uses the fleet simulator from Module 15 (an 8B model on an H100-like GPU) to find the highest load within the SLO, and converts it to dollars:
+
+```bash
+python labs/m16/16.1/cost.py --price 3.00       # Python only
+```
+
+### The workload
+
+```text title="output, part 1 (a simulation)"
+one GPU at $3.00/hour; SLO: first token within 2 s, TPOT within 30 ms, for 90% of requests
+
+1. the workload
+   prompt + answer           req/s  output tok/s  $/M output  $/M total  $/1,000 requests
+   200 + 400                  12.0         4,763       0.175      0.117             0.069
+   1,000 + 250                12.0         3,210       0.260      0.052             0.069
+   4,000 + 250                 4.2         1,239       0.673      0.040             0.197
+   16,000 + 250                0.6           182       4.571      0.070             1.460
+```
+
+Same GPU, same model, same price: **$0.18 or $4.57 per million output tokens**. A long prompt occupies the GPU without producing any output, and its KV cache slows down every step after that.
+
+So "our cost per token" isn't a property of your system. It belongs to a system *and a workload*. For planning, cost **per request** is usually clearer (last column), because it doesn't depend on which tokens you choose to count.
+
+It also explains why API providers charge separately for input and output. Prefill processes thousands of tokens per step, and decode produces one per user. An output token costs several times more to make.
+
+### The batch
+
+```text title="output, part 2"
+2. the batch: 1,000 + 250, at most N requests running at once
+       N  output tok/s  $/M output
+       1            55      15.134
+       4           410       2.031
+      16         1,309       0.636
+      64         2,769       0.301
+```
+
+One user at a time costs **50 times** more than 64 at a time. This is the main fact of LLM economics. The weights are read once per step, and the only question is how many users share the read. It is why large providers can sell tokens for less than your own GPU can make them at low traffic.
+
+### The prefix cache
+
+```text title="output, part 3"
+3. the prefix cache: 4,000 + 250, share of the prompt that is cached
+      0%         1,239       0.673
+     50%         2,104       0.396
+     90%         4,453       0.187
+```
+
+For long prompts, a high hit rate is worth 3.6×. It needs no better GPU and no smaller model, only a stable start of the prompt and a router that respects it ([15.3](/learn/m15/load-balancing-policies)). Put the parts that never change first, and the timestamp last.
+
+### The clock
+
+```text title="output, part 4"
+4. the clock: 1,000 + 250, average load as a share of the capacity you pay for
+    100%         3,210       0.260
+     60%         1,926       0.433
+     30%           963       0.865
+     10%           321       2.596
+```
+
+A service sized for its peak and used mainly in office hours easily averages 20–30%. At that point, **filling the idle time beats optimizing the busy time**. Ways to fill it:
+
+- autoscaling ([15.6](/learn/m15/kubernetes-autoscaling));
+- batch jobs that run when traffic is low, at a lower priority;
+- several models or teams that share a pool;
+- reserved capacity for the base load, and on-demand or spot GPUs for the peaks.
+
+<Callout type="insight">
+  Cost per token is price ÷ (throughput × utilization). Engineers like to work on the throughput. In most small deployments the largest factor is utilization.
+</Callout>
+
+## Self-host or buy?
+
+Compare your number with an API's price list. To make it fair:
+
+1. **Use your real utilization**, not 100%.
+2. **Weight input and output** by your own ratio. APIs price them separately, and many give a discount for cached input.
+3. **Add what the GPU price leaves out**: CPU nodes, storage, network, monitoring, a spare replica for failures, and above all the people who are on call.
+4. **Compare equal quality.** A small open model is cheaper than a large one behind an API because it is small.
+
+At low or irregular traffic the API nearly always wins, since somebody else fills the batch. Self-hosting starts to pay with steady high volume, a model you fine-tuned, or data that may not leave your network. The last two aren't about cost at all, and that's fine.
+
+<Callout type="note" title="Exercises">
+  1. Take your own numbers from the 13.4 sweep (11.4 requests per second at 96 tokens each on a laptop GPU). With electricity at $0.20/kWh and a 60 W GPU, what does a million output tokens cost? What does this leave out?
+  2. A new kernel gives you 15% more throughput. Your utilization is 25%. What increase in utilization would save the same amount?
+  3. A provider charges $0.20 per million input and $0.60 per million output tokens. At 4,000 + 250 tokens, what does a request cost? At what utilization does the GPU in the lab match it?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 9: from GPU-hours to cost per token, and why utilization dominates." />
+  <SourceCard id="AIR" note="Section 12: where the drop in cost per token came from." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A GPU costs $3.60 per hour and produces 2,000 output tokens/s at an average utilization of 50%. What does a million output tokens cost?',
+      options: ['$0.50', '$1.00', '$2.00', '$3.60'],
+      answer: 1,
+      explain: '2,000 × 0.5 × 3,600 = 3.6 million tokens per hour for $3.60.',
+    },
+    {
+      q: 'Why did 16,000-token prompts cost 26 times more per output token than 200-token prompts?',
+      options: [
+        'Long prompts use a more expensive GPU',
+        'The GPU spends its time on prefill and on reading large KV caches, and produces few output tokens in the same hour',
+        'The answers were longer',
+        'They can\'t be batched',
+      ],
+      answer: 1,
+      explain: 'The hourly price is divided by far fewer output tokens.',
+    },
+    {
+      q: 'Your GPUs are busy 15% of the time. Which change saves the most?',
+      options: [
+        'A 20% faster attention kernel',
+        'Scaling down or filling the idle time, to reach 60% utilization',
+        'FP8 weights',
+        'A cheaper monitoring system',
+      ],
+      answer: 1,
+      explain: 'Going from 15% to 60% cuts the cost to a quarter. A 20% faster kernel cuts it by a sixth.',
+    },
+    {
+      q: 'A vendor advertises "$0.04 per million tokens". What is the first question?',
+      options: [
+        'Which programming language they use',
+        'Whether prompt tokens are included, and at what prompt-to-answer ratio',
+        'Whether it runs on Kubernetes',
+        'How many GPUs they own',
+      ],
+      answer: 1,
+      explain: 'In the lab, the 4,000 + 250 workload costs $0.67 per million output tokens and $0.04 per million total tokens. It is the same bill.',
+    },
+  ]}
+/>
