@@ -1,0 +1,178 @@
+---
+summary: "An SLO is a promise with a price. This chapter shows how to write one, and what each word in it costs: moving from one second to half a second takes a third more GPUs, and the strictest promise in the table takes six times as many. It also explains error budgets, why small fleets need more headroom, and how to give different users different promises on the same hardware."
+duration: 25 min
+objectives:
+  - Write an SLO that can be measured, with a metric, a threshold, a share and a window
+  - Turn an SLO into a number of GPUs with a load test
+  - Use an error budget to decide between shipping and stabilizing
+  - Explain why pooling traffic reduces the headroom you need
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[13.1](/learn/m13/serving-metrics) introduced goodput: requests per second that were fast enough. "Fast enough" was a pair of numbers that we simply chose. In a real service, those numbers are a decision with consequences for the budget.
+
+## Three words
+
+- An **SLI** (indicator) is something you measure: the share of requests whose first token arrived within 500 ms.
+- An **SLO** (objective) is the target for it: 99% over 30 days.
+- An **SLA** (agreement) is a contract, with a penalty if you miss it. It should be looser than the SLO, so that you notice before your lawyer does.
+
+A usable SLO has four parts:
+
+> **99%** of chat requests with prompts under 8,000 tokens get their **first token within 500 ms** and a **TPOT under 30 ms**, measured **at the router over 30 days**.
+
+Leave one out and it can't be checked. "TTFT under 500 ms" doesn't say for how many requests. Without the limit on prompt length, one customer with 100,000-token documents can break your promise single-handedly. "Measured at the router" matters because the engine doesn't see the time a request spent before reaching it.
+
+## Lab: what a promise costs
+
+`labs/m16/16.2/capacity.py` takes one workload (1,000 + 250 tokens) and one GPU, and asks how much traffic it can take under seven different promises. Then it computes the GPUs needed for a service with 200 requests per second.
+
+```bash
+python labs/m16/16.2/capacity.py       # Python only, about 30 seconds
+```
+
+```text title="output, part 1 (a simulation)"
+1. requests/s one GPU can take, by promise
+
+       TTFT    TPOT    for  req/s per GPU  GPUs for 200/s  relative cost
+      5.0 s   50 ms    90%           12.5              16           1.0x
+      1.0 s   30 ms    90%           11.5              18           1.1x
+      1.0 s   30 ms    99%           11.0              19           1.1x
+      0.5 s   30 ms    99%            8.0              25           1.6x
+      0.5 s   15 ms    90%            9.5              22           1.3x
+      0.5 s   15 ms    99%            8.0              25           1.6x
+      0.2 s   10 ms    99%            2.0             100           6.2x
+```
+
+- **Loose promises are all alike.** From 5 s to 1 s, and from 90% to 99%, costs almost nothing. The server is limited by its capacity, and latency is fine right up to it.
+- **Then the price jumps.** Half a second for 99% needs a third more GPUs than one second.
+- **The strictest one costs 6×.** At 10 ms per token the batch must stay tiny, and a prompt of average length already needs 40 ms of prefill, so two that arrive together use up a good part of the 200 ms.
+
+Find out where the jump is for your workload *before* anyone promises a number. If 1 second costs 19 GPUs and half a second costs 25, someone can decide whether users would notice the difference.
+
+### The cliff, again
+
+```text title="output, part 2"
+2. one GPU, TTFT <= 1 s and TPOT <= 30 ms, as the load grows
+     req/s  within SLO   goodput  throughput
+         6      100.0%     6.0/s       6.0/s
+         8      100.0%     7.8/s       7.8/s
+        10      100.0%     9.7/s       9.7/s
+        11       99.5%    10.6/s      10.7/s
+        12       72.1%     8.5/s      11.7/s
+        13       14.7%     1.8/s      12.1/s
+        14        4.7%     0.6/s      12.3/s
+        16        2.9%     0.4/s      12.2/s
+```
+
+At 11 requests per second, 99.5% are fine. At 13, 15% are. This has the same shape as the measurements on the real engine in [13.4](/learn/m13/load-testing). A plan that puts the server at 95% of its limit will be beyond it on the first busy day.
+
+### Small fleets need more headroom
+
+```text title="output, part 3"
+3. small pools need more headroom: load per GPU at which 99% still meet 0.5 s and 30 ms
+   1 GPU :   8.0 req/s each
+   2 GPUs:  10.5 req/s each
+   4 GPUs:  11.5 req/s each
+   8 GPUs:  12.0 req/s each
+```
+
+One GPU alone has to stay at 8 requests per second. As one of eight, the same GPU can take 12, or **50% more**. When a burst arrives, a larger pool nearly always has someone free. A single server doesn't.
+
+That is an argument for sharing a pool: eight teams with one GPU each need more GPUs than eight teams sharing eight. It is also a reason not to split a fleet into too many special-purpose pools, including prefill and decode pools ([15.1](/learn/m15/why-disaggregate)).
+
+## The error budget
+
+An SLO of 99% allows 1% to fail. That 1% is a **budget**, and it is there to be spent.
+
+With a million requests a month, 10,000 may miss the target. Restarting a fleet for an upgrade might cost 500, and an incident 6,000. As long as budget is left, ship changes. When it is gone, stop shipping and work on stability until the window has moved on. This replaces an argument between "move fast" and "be careful" with a number.
+
+Watch the **burn rate**: how fast the budget is being spent, relative to an even pace. If one hour uses up what should last three days, page someone. If a slow leak will use it up in three weeks, open a ticket. Alerting on the burn rate catches both, while a fixed threshold ([13.3](/learn/m13/prometheus-grafana)) is too nervous for one or too slow for the other.
+
+**Don't aim for 100%.** Every additional nine costs more than the last one, and the user's own Wi-Fi is less reliable than that.
+
+## Different promises for different users
+
+Not all traffic is equally urgent:
+
+| Class | Promise | When the fleet is full |
+|---|---|---|
+| Interactive chat | TTFT 500 ms, TPOT 30 ms | served first |
+| Agents and tools | end-to-end within 30 s | waits a little |
+| Batch jobs | finished by tomorrow | paused |
+
+With one shared pool and priorities, batch work fills the valleys that interactive traffic leaves, and gives way during the peaks. That improves utilization, the largest factor in [16.1](/learn/m16/cost-per-million-tokens), without touching the strict promise.
+
+vLLM can order its queue by priority with `--scheduling-policy priority` and a `priority` field in each request. llm-d does it one level higher, before a request is assigned to a server: its [flow control](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/flow-control.md) has priority bands and fairness between tenants within each band.
+
+Two safeguards are needed. Take the priority from the API key and not from the client's request, or everybody will be urgent. And give low priorities a minimum share or a maximum wait, or they may never run.
+
+<Callout type="insight">
+  An SLO decides the size of your fleet more directly than any kernel does. Choose it with the cost table in front of you.
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Write an SLO for a voice assistant and one for a nightly summarization job. Which metric did you leave out of each, and why?
+  2. In the lab, halve the average prompt length. Which row of the first table changes the most?
+  3. Your SLO is 99.5% over 30 days with 2 million requests. An outage of 20 minutes at peak loses 15,000 requests. How much of the budget is left?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Weeks 5 and 9: from a rate sweep to a capacity decision." />
+  <SourceCard id="ICP" note="Section 14: SLO-goodput as the evaluation metric, per dollar and per accelerator-hour." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What is missing from "our TTFT is under 500 ms"?',
+      options: [
+        'The GPU model',
+        'The share of requests, the kind of requests, and where and over which period it is measured',
+        'The number of layers',
+        'Nothing',
+      ],
+      answer: 1,
+      explain: 'Without them, nobody can say whether the promise was kept.',
+    },
+    {
+      q: 'In the lab, 99% within 0.5 s needs 25 GPUs, and 99% within 1 s needs 19. What should you do with this?',
+      options: [
+        'Always choose the stricter one',
+        'Find out whether users notice the difference, and decide with the cost in view',
+        'Always choose the cheaper one',
+        'Average the two',
+      ],
+      answer: 1,
+      explain: 'An SLO is a product decision with a price. The table shows the price.',
+    },
+    {
+      q: 'Why can a GPU in a pool of eight take 50% more load than a single one under the same SLO?',
+      options: [
+        'Pooled GPUs run at a higher clock',
+        'Bursts are spread over many servers, so the chance that all of them are busy is much smaller',
+        'They share one KV cache',
+        'The router compresses prompts',
+      ],
+      answer: 1,
+      explain: 'Pooling evens out randomness, so less spare capacity is needed.',
+    },
+    {
+      q: 'Halfway through the month, 95% of the error budget is spent. What does the method say?',
+      options: [
+        'Raise the SLO',
+        'Pause risky changes and work on reliability until the budget recovers',
+        'Ignore it, as there is still 5%',
+        'Delete the failed requests from the logs',
+      ],
+      answer: 1,
+      explain: 'The budget converts reliability into a rule about when to ship.',
+    },
+  ]}
+/>

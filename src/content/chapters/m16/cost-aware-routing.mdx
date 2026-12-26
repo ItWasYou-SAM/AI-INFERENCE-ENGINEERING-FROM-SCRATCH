@@ -1,0 +1,160 @@
+---
+summary: "Not every question needs your largest model. A cascade asks the small model first and passes the question on only when the small one is unsure. This chapter builds one from two real models and measures it. The small model's confidence is an honest signal, and still the savings are modest: 84% of the quality gain for 79% of the cost. The result shows exactly what has to be true for routing to pay."
+duration: 25 min
+objectives:
+  - Contrast routing between replicas with routing between models
+  - Build a confidence-based cascade and read its cost–quality curve
+  - Compute the share of traffic at which a cascade stops saving money
+  - 'Name the other levers: classifiers, reasoning on demand, and limits per request'
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+[Module 15](/learn/m15/load-balancing-policies) routed between identical replicas: every choice gave the same answer, and only the speed differed. This chapter routes between **different models**. Now the choice changes the answer, its price, or both.
+
+The idea is attractive. A model with a tenth of the parameters costs roughly a tenth to run. If it can handle 70% of your traffic, you save more than half. The difficulty is hidden in the word *if*. You have to know **which** 70%, before you know the right answer.
+
+## Two designs
+
+**Route first.** A classifier looks at the prompt and picks a model. It runs once and adds little latency, but it has to guess the difficulty from the question alone. [RouteLLM](https://arxiv.org/abs/2406.18665) trains such routers on human preference data and reports cost reductions of more than 2× in some cases at similar quality.
+
+**Cascade.** The small model always answers. If the answer doesn't look good enough, the large model answers as well. The decision is better informed, because it has seen an attempt. But hard questions are paid for twice, and they take longer. [FrugalGPT](https://arxiv.org/abs/2305.05176) introduced this for LLM APIs.
+
+## Lab: a cascade of two real models
+
+`labs/m16/16.3/cascade.py` uses SmolLM2-135M and SmolLM2-1.7B. The task is to predict the next token of held-out text. That isn't a product, but it has thousands of easy and hard cases, and the right answer is known. The small model's confidence is the probability it gives to its best token.
+
+```bash
+python labs/m16/16.3/cascade.py        # GPU with 6 GB recommended
+```
+
+```text title="output, part 1 (real models, RTX 3050 Laptop)"
+14,336 next-token predictions on held-out text
+   small (135M): 31.0% right      large (1.7B): 37.9% right, 12.7x the parameters
+
+1. when the small model is confident, is it right?
+   confidence      share  small right  large right
+   0.00 - 0.20       39%          11%          20%
+   0.20 - 0.40       31%          27%          34%
+   0.40 - 0.60       13%          44%          50%
+   0.60 - 0.80        7%          63%          65%
+   0.80 - 0.95        5%          83%          84%
+   0.95 - 1.00        4%          97%          97%
+```
+
+**The confidence is honest.** When the small model says 97%, it is right 97% of the time. Above 0.8, the large model has almost nothing to add. The gap between the two is concentrated where the small one is unsure. This is what a cascade needs.
+
+```text title="output, part 2"
+2. the cascade: the small model always runs, the large one only below the threshold
+   threshold  to large  cost vs large   right  gain kept   random routing, same share
+        0.00        0%             8%   31.0%         0%                        31.0%
+        0.20       39%            47%   34.4%        50%                        33.7%
+        0.30       58%            66%   35.9%        71%                        35.0%
+        0.40       71%            79%   36.8%        84%                        35.9%
+        0.50       79%            86%   37.4%        93%                        36.4%
+        0.60       84%            92%   37.7%        97%                        36.8%
+        0.80       92%            99%   37.8%       100%                        37.3%
+        1.00      100%           108%   37.9%       100%                        37.9%
+```
+
+*Gain kept* is the share of the improvement from small to large that survives.
+
+The signal works: at every threshold, the cascade beats sending the same share of questions to the large model **at random** (last column). And yet the savings are small. At a threshold of 0.4 you keep 84% of the gain and still pay 79% of the full cost.
+
+The reason is the first column of part 1. **70% of the cases are ones where the small model is unsure.** A good signal can't help when most of the traffic is hard for the small model.
+
+<Callout type="insight">
+  A cascade saves money when *most* of the traffic is easy for the small model, and not merely when hard traffic can be recognized. Measure that share first. It limits everything else.
+</Callout>
+
+## When does it break even?
+
+Let the small model cost a fraction $c$ of the large one, and let a share $u$ of the traffic be passed on. A cascade costs $c + u$, relative to always using the large model. So it saves money only if
+
+$$
+u < 1 - c
+$$
+
+With $c = 1/12.7 = 8\%$, up to 92% may be passed on. That sounds generous, but the *savings* are $1 - c - u$. To save half the cost, no more than 42% may be passed on. If the small model is only 3× cheaper, that limit falls to 17%.
+
+Two more costs don't appear in the formula:
+
+- **Latency.** Escalated requests wait for both models. If your SLO is about TTFT, a cascade that has to finish the first answer before judging it may be out of the question. Route first instead.
+- **Utilization.** Two models need two pools. Each is smaller and needs more headroom ([16.2](/learn/m16/slos-goodput)), and splitting a well-filled batch makes both halves less efficient. For a small service, this can eat the entire gain.
+
+## Better signals
+
+Next-token probability works for next-token prediction. For whole answers, it's a weak signal: a model can be fluently and confidently wrong. What people use in practice:
+
+- **Checks that don't need a model.** Does the code compile, do the tests pass, does the JSON match the schema, does the SQL run? If you have one of these, use it. It is better than any confidence.
+- **Agreement.** Ask the small model three times. If the answers agree, accept.
+- **A trained judge**: a small model that has learned from past questions where the large one was needed.
+- **The product.** Autocomplete goes to the small model, "explain this contract" to the large one. The feature often reveals the difficulty for free.
+
+Whichever you use, test it as the lab does: against **random routing with the same share**. A router that doesn't beat random is only an expensive way of using the small model more often.
+
+## The same idea with one model
+
+The largest cost difference today is often not between models but between *modes*. A reasoning model may write thousands of hidden tokens before it answers. Turning reasoning on only where it helps is cost-aware routing with a single pool, so nothing has to be split. The [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) is an open project for such
+decisions. The reading list has an introduction.
+
+And there are simple limits, which save money on day one:
+
+- a sensible `max_tokens` per feature, not one global maximum;
+- a token budget per user or per API key, so that one runaway agent can't spend the month's budget in a night;
+- a cost figure in the log line of every request. Nobody optimizes what nobody sees.
+
+<Callout type="note" title="Exercises">
+  1. Suppose 80% of the predictions had a confidence above 0.8. What would the cost and the accuracy of the cascade be at a threshold of 0.8?
+  2. Change the signal to the *margin* between the best and the second-best token. Does it beat the plain probability?
+  3. The lab counts parameters as cost. Use the simulator of 16.1 to find what splitting one pool of four GPUs into 1 + 3 does to the capacity.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Week 9: a router that picks a backend by cost, latency and quality, and token budgets." />
+  <SourceCard id="AIR" note="Section 12: routing between models, and the vLLM Semantic Router." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'The small model\'s confidence was well calibrated, but the cascade still saved little. Why?',
+      options: [
+        'The large model was wrong more often',
+        'Most cases were ones where the small model was unsure, so most of the traffic went to the large model anyway',
+        'Confidence can\'t be computed on a GPU',
+        'The threshold was a power of two',
+      ],
+      answer: 1,
+      explain: 'Only 16% of the cases had a confidence of 0.6 or more. The share of easy traffic limits the savings.',
+    },
+    {
+      q: 'The small model costs 20% of the large one, and 50% of requests are passed on. What does a cascade cost, relative to the large model alone?',
+      options: ['20%', '50%', '70%', '100%'],
+      answer: 2,
+      explain: 'c + u = 0.2 + 0.5. Every request pays for the small model, and half also pay for the large one.',
+    },
+    {
+      q: 'Your router sends 40% of requests to the large model and reaches 90% of its quality. What is the right baseline?',
+      options: [
+        'The small model alone',
+        'Sending a random 40% to the large model',
+        'The large model at a higher temperature',
+        'Another company\'s router',
+      ],
+      answer: 1,
+      explain: 'Random routing already gets part of the gain. Only the difference is your router\'s merit.',
+    },
+    {
+      q: 'An app generates SQL queries. Which signal is best for deciding whether to escalate from the small model?',
+      options: ['The length of the answer', 'Whether the query runs and returns the expected columns', 'The probability of the first token', 'The time of day'],
+      answer: 1,
+      explain: 'A check of the actual result beats any confidence estimate.',
+    },
+  ]}
+/>
