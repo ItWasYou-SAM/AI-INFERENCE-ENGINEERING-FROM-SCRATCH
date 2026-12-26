@@ -1,0 +1,179 @@
+---
+summary: "A million tokens of context is a hundred gigabytes of KV cache, and attention reads all of it for every new token. There are two ways out. Split it over many devices and pay in communication, or read only a small part of it and pay in accuracy. This chapter builds ring attention and checks that it is exact, then lets a real model look at 4% to 33% of its context, chosen in three ways. How you choose matters far more than how much you read."
+duration: 30 min
+objectives:
+  - Compute the cost of attention over a long context in memory and in time per token
+  - Explain ring attention, and show that it is exact
+  - Compare a sliding window with top-k sparse attention on a real model
+  - Explain why models with sparse attention are trained for it
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import SparseMasks from '../../../components/viz/SparseMasks.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Take Llama-3-8B with 131 KB of KV per token ([9.1](/learn/m09/kv-cache-size)) and a context of one million tokens. One conversation is **131 GB**. It doesn't fit on most GPUs. If it did, reading it at 3.35 TB/s would take 39 ms for every generated token, before touching the weights.
+
+Prefill is worse. Its attention work grows with the *square* of the length: ten times the context, a hundred times the work.
+
+## Way 1: split it over devices
+
+If the KV cache doesn't fit on one GPU, cut the sequence into blocks and give each GPU one. The trouble is that a query on GPU 0 needs the keys on *all* GPUs.
+
+**[Ring attention](https://arxiv.org/abs/2310.01889)** passes them around. Each GPU keeps its queries. The KV blocks travel in a circle: attend to the block you have, pass it on to the right, receive the next one from the left. After $G$ rounds, every query has seen every key, and no GPU ever held more than one visiting block.
+
+But softmax needs all scores at once, or so it seems. The solution is the one from FlashAttention ([8.5](/learn/m08/flashattention)): keep a running maximum, a running sum of weights and a running weighted sum, and correct them whenever a larger maximum turns up. Cutting the work by *tiles within a GPU* or by *blocks across GPUs* is the same mathematics.
+
+```python title="labs/m09/9.10/sparse.py (excerpt)"
+s = qs[g] @ kb.T / np.sqrt(q.shape[-1])            # my queries against the visiting block
+new = np.maximum(top[g], s.max(-1))                # FlashAttention's online softmax
+keep, w = np.exp(top[g] - new), np.exp(s - new[:, None])
+den[g], num[g], top[g] = den[g] * keep + w.sum(-1), num[g] * keep[:, None] + w @ vb, new
+```
+
+```text title="output, part 1"
+1. ring attention, 4,096 tokens on 8 devices
+   largest difference from ordinary attention: 1.4e-16
+   KV held per device: 0.52 MB of 4.19 MB; sent per device: 3.67 MB
+```
+
+**It is exact**: the difference is rounding in FP64. Each device holds an eighth of the cache and sends seven eighths of it, once per layer.
+
+That is fine for **prefill**. While a GPU computes with one block, the next one is already travelling. As long as the computation takes longer than the transfer, communication is hidden, and with thousands of queries per block it does.
+
+It is a bad fit for **decode**. With a single query there is almost nothing to compute and nothing to hide behind, and moving the KV around for one token would be absurd. Send the *query* to the KV instead: every GPU attends to its own block, and the partial results are combined with one small all-reduce. That is split-KV from [9.5](/learn/m09/split-kv-flash-decoding), across devices.
+
+## Way 2: don't read everything
+
+Splitting makes long contexts possible, and not cheap: all of the work is still done. **Sparse attention** does less.
+
+It is motivated by an observation. For a given query, most attention weights are almost zero. If the 5% of tokens that matter were known in advance, the rest could be skipped. The whole difficulty is in *knowing them*.
+
+<Figure label="fig. 9.10" caption="Which cached tokens can each query read? The highlighted columns stand for tokens that later text depends on, such as a name or a definition.">
+  <SparseMasks client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. **Sliding window**, k = 10: it reads 43% and finds a third of the relevant tokens. Once a name leaves the window, it is gone for good.
+  2. **Top-k tokens** with the same budget finds all of them.
+  3. **Top blocks** reads whole blocks of 4. It wastes some reads, but memory is read in blocks anyway, so on real hardware it can be the fastest of the three.
+</Callout>
+
+## Lab: a real model with less context
+
+Part 2 runs SmolLM2-135M on texts of 1,024 tokens and lets each query read only $k$ of its cached tokens. They are chosen in three ways:
+
+- **the $k$ most recent**: a sliding window ([9.7](/learn/m09/sinks-sliding-window-eviction));
+- **top-k with a cheap index**: half of the budget is recent tokens. The other half is chosen by a rough score that uses only the *signs* of queries and keys: one bit per value, and one choice shared by all heads;
+- **top-k with exact scores**: the same, but chosen with the real attention scores, for each head. This isn't practical, because computing them costs as much as dense attention. It shows what a perfect index could reach.
+
+```bash
+python labs/m09/9.10/sparse.py         # GPU recommended, about a minute
+```
+
+```text title="output, part 2 (perplexity, lower is better; in brackets: change from dense)"
+   every token sees everything before it: 42.93
+
+       k  of context                 k most recent      top-k, cheap 1-bit index           top-k, exact scores
+                        perplexity  attention kept    perplexity  attention kept    perplexity  attention kept
+      32         4%       264.15 (+515.2%)      18%      102.11 (+137.8%)      53%       51.05 (+18.9%)      82%
+      64         8%       146.95 (+242.3%)      23%       70.39 (+64.0%)      65%       46.59 ( +8.5%)      89%
+     128        17%       106.97 (+149.1%)      27%       53.98 (+25.7%)      77%       44.38 ( +3.4%)      94%
+     256        33%        84.40 (+96.6%)      33%       46.70 ( +8.8%)      87%       43.38 ( +1.0%)      97%
+```
+
+*Attention kept* is the share of the original attention weight that falls on the tokens we read.
+
+**Attention really is sparse.** With perfect choices, 17% of the context holds 94% of the attention, and perplexity rises by 3.4%.
+
+**Recency is a poor guide.** A window of 256 tokens, a third of the context, *doubles* the perplexity. One reason is that this model puts much of its attention on the very first tokens, the attention sinks of 9.7. A window cuts them off.
+
+**A crude index is already worth a lot.** One bit per value reaches at $k = 64$ what the window doesn't reach at $k = 256$. But the distance to the exact scores is large. All the research is about closing that gap cheaply.
+
+<Callout type="insight">
+  The question isn't whether attention is sparse, because it is. The question is whether you can find the right tokens for less than the cost of reading all of them.
+</Callout>
+
+## How real systems do it
+
+**[MInference](https://arxiv.org/abs/2407.02490)** speeds up the *prefill* of existing models without retraining. It noticed that heads have typical patterns: some look at a few fixed positions, some at their neighbourhood, some at scattered blocks. Each head gets a sparse kernel that suits its pattern.
+
+**[Native Sparse Attention](https://arxiv.org/abs/2502.11089)** trains the model with sparsity from the beginning. It combines compressed summaries of old blocks, a few selected blocks in full, and a recent window. Selecting *blocks* is a concession to the hardware: contiguous reads are much faster than scattered ones ([4.7](/learn/m04/coalesced-vs-strided)).
+
+**[DeepSeek-V3.2](https://arxiv.org/abs/2512.02556)** adds a small learned *indexer* that scores all cached tokens in a compressed form, and the full attention then runs only on the best $k$. It is the lab's second column, except that the index is learned and the model has been trained to work with it.
+
+That explains the trend. Our cheap index does badly partly because SmolLM2 never had to live with one. A model that is **trained** with a sparse index learns to put what matters where the index can find it.
+
+## What it means for serving
+
+- **The KV cache doesn't shrink.** Top-k attention reads less, but any token may be needed later, so all of them stay in memory. It saves bandwidth and compute, not capacity.
+- **Scattered reads are slower per byte.** Reading 10% of the cache doesn't take 10% of the time. Blocks help.
+- **The index has to be read as well**, in full, for every query. It must be much smaller than the KV itself.
+- **Long prompts are often repeated prompts.** Before you look for exotic attention, check whether prefix caching ([10.4](/learn/m10/prefix-caching-radix)) removes the prefill altogether.
+
+[9.9](/learn/m09/linear-attention-ssm-hybrids) describes the third way: architectures that keep a fixed-size state and no growing cache at all.
+
+<Callout type="note" title="Exercises">
+  1. In the lab, always add the first four tokens to the window. How much of its loss comes back?
+  2. Give each head its own choice in the cheap index. How much does it gain, and what does it cost in memory reads?
+  3. For which context length does one ring step's computation take longer than its transfer? Assume 8 GPUs, 50 GB/s links, 131 KB of KV per token over 32 layers, and 600 TFLOP/s.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Section 4, long context: Ring Attention, MInference, NSA and DeepSeek-V3.2." />
+  <SourceCard id="MOHITH" note="KV cache size and why long contexts are expensive." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What does ring attention trade?',
+      options: [
+        'Accuracy for speed',
+        'Memory per device for communication, with an exact result',
+        'Bandwidth for precision',
+        'Prefill speed for decode speed',
+      ],
+      answer: 1,
+      explain: 'The lab\'s result differs from ordinary attention only by rounding.',
+    },
+    {
+      q: 'In the lab, a window of 256 recent tokens did worse than 64 tokens chosen by a crude index. What does this show?',
+      options: [
+        'Larger windows are harmful',
+        'Relevance isn\'t the same as recency: choosing well matters more than reading more',
+        'The model ignores recent tokens',
+        '1-bit values are more accurate',
+      ],
+      answer: 1,
+      explain: 'The window kept only 33% of the attention weight, and the index kept 65%.',
+    },
+    {
+      q: 'Why does top-k sparse attention not reduce the memory needed for the KV cache?',
+      options: [
+        'It uses higher precision',
+        'Any token may be selected by a later query, so all of them must be kept',
+        'The index is larger than the cache',
+        'It does reduce it',
+      ],
+      answer: 1,
+      explain: 'It saves reads and compute. To save memory, tokens have to be compressed or dropped for good.',
+    },
+    {
+      q: 'Why do Native Sparse Attention and similar designs select blocks and not single tokens?',
+      options: [
+        'Blocks have better names',
+        'GPUs read contiguous memory much faster than scattered addresses',
+        'Tokens can\'t be indexed',
+        'It improves accuracy',
+      ],
+      answer: 1,
+      explain: 'The pattern has to suit the hardware, or the saved reads are lost again to slow access.',
+    },
+  ]}
+/>

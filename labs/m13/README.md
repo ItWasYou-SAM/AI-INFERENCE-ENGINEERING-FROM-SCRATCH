@@ -8,6 +8,7 @@
 | 13.4 | `13.4/sweep.py` | `python sweep.py --url http://127.0.0.1:8000` | a running OpenAI-compatible server | closed-loop vs open-loop load, and the rate at which goodput collapses |
 | 13.5 | `13.5/pitfalls.py` | `python pitfalls.py` | PyTorch + SmolLM2, GPU recommended | five ways to get a different number out of the same engine |
 | 13.6 | `13.6/batch_invariance.py` | `python batch_invariance.py` | PyTorch, GPU optional | why a request's bits depend on its batch |
+| 13.7 | `13.7/gaming.py` | `python gaming.py` | NumPy | three cheating kernels against a naive and a hardened evaluator |
 
 `loadgen.py` is shared: open- and closed-loop load generation, and the metrics of 13.1, with the standard library only.
 

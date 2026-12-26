@@ -7,6 +7,7 @@
 | 11.3 | `11.3/speculative.py` | `python speculative.py` | PyTorch + SmolLM2-135M and -360M | speculative decoding: lossless output, rejection sampling's distribution, speed with a draft model and with prompt lookup |
 | 11.5 | `11.5/crossover.py` | `python crossover.py` | PyTorch + SmolLM2-135M and -360M, a GPU | speculation's speedup as the batch grows |
 | 11.6 | `11.6/grammar_mask.py` | `python grammar_mask.py` | Python only | token masks from a grammar |
+| 11.7 | `11.7/topp.py` | `python topp.py` | an NVIDIA GPU + Triton | top-p sampling without a sort: speed, number of draws and a statistical test |
 
 `spec.py` holds the speculative decoder the 11.3 and 11.5 labs share. It runs on the Module 10 mini engine's model runner
 (`../m10/10.8/mini_engine.py`): verifying draft tokens is one forward pass over a short chunk, and rolling back rejected drafts is lowering

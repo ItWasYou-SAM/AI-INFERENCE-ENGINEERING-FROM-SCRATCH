@@ -87,6 +87,7 @@ export const levels: Level[] = [
           c('2.5', 'occupancy-latency-hiding', 'Occupancy and latency hiding', { interactive: true, lab: 'cpu' }),
           c('2.6', 'memory-wall-hbm', 'The memory wall and HBM'),
           c('2.7', 'designing-an-llm-processor', 'Thought experiment: designing an LLM processor'),
+          c('2.8', 'todays-accelerators', "Today's accelerators: Hopper, Blackwell, MI300, TPU and Trainium", { lab: 'cpu' }),
         ],
       },
       {
@@ -182,6 +183,7 @@ export const levels: Level[] = [
           c('7.3', 'what-kernel-time-measures', 'What kernel time actually measures'),
           c('7.4', 'pytorch-profiler', 'The PyTorch profiler and traces', { lab: 'gpu-optional' }),
           c('7.5', 'missing-tflops', 'Case study: the 10 missing TFLOPS', { lab: 'gpu-required' }),
+          c('7.6', 'kernel-correctness', 'Is the kernel correct? Sanitizers, tolerances and reward hacks', { lab: 'gpu-required' }),
         ],
       },
       {
@@ -203,6 +205,7 @@ export const levels: Level[] = [
           c('8.7', 'torch-compile-cuda-graphs', 'torch.compile and CUDA Graphs', { lab: 'gpu-required' }),
           c('8.8', 'fused-qkv-rope-kv', 'Fused QKV + RoPE + KV-cache update', { lab: 'gpu-required' }),
           c('8.9', 'beyond-triton', 'Beyond Triton: Helion, CuTe DSL and cuTile', { lab: 'gpu-required' }),
+          c('8.10', 'kernel-boundaries-megakernels', 'Kernel boundaries: launch gaps, PDL and megakernels', { lab: 'gpu-required' }),
         ],
       },
     ],
@@ -228,6 +231,7 @@ export const levels: Level[] = [
           c('9.7', 'sinks-sliding-window-eviction', 'Sliding windows, attention sinks and eviction', { interactive: true, lab: 'gpu-optional' }),
           c('9.8', 'kv-offloading-tiers', 'KV beyond HBM: offloading and tiered caches', { interactive: true }),
           c('9.9', 'linear-attention-ssm-hybrids', 'No KV cache to grow: linear attention, SSMs and hybrids', { lab: 'cpu' }),
+          c('9.10', 'long-context-sparse-attention', 'Long context: ring attention and sparse attention', { interactive: true, lab: 'cpu' }),
         ],
       },
       {
@@ -246,6 +250,7 @@ export const levels: Level[] = [
           c('10.7', 'deploy-openai-compatible', 'Lab: deploy a 7–8B model behind an OpenAI-compatible API', { lab: 'gpu-required' }),
           c('10.8', 'mini-engine', 'Lab: build a mini engine (paged KV + continuous batching)', { lab: 'gpu-optional' }),
           c('10.9', 'requests-take-hours', 'Case study: why requests take hours under load', { lab: 'cpu' }),
+          c('10.10', 'fair-scheduling', 'Fairness: virtual token counters and multi-tenant scheduling', { interactive: true, lab: 'cpu' }),
         ],
       },
       {
@@ -261,6 +266,7 @@ export const levels: Level[] = [
           c('11.4', 'eagle-medusa', 'EAGLE- and Medusa-style variants'),
           c('11.5', 'speculation-crossover', 'When speculation stops paying off: the QPS crossover', { lab: 'gpu-required' }),
           c('11.6', 'structured-output', 'Structured output: grammars, token masks and XGrammar', { interactive: true, lab: 'cpu' }),
+          c('11.7', 'sampling-kernels', 'Sampling kernels: sorting-free top-k and top-p', { lab: 'gpu-required' }),
         ],
       },
       {
@@ -297,6 +303,7 @@ export const levels: Level[] = [
           c('13.4', 'load-testing', 'Load testing with GuideLLM and vllm bench serve', { lab: 'gpu-required' }),
           c('13.5', 'benchmark-pitfalls', 'Benchmarking pitfalls and reproducibility'),
           c('13.6', 'determinism-batch-invariance', 'Determinism and batch invariance', { lab: 'gpu-optional' }),
+          c('13.7', 'ai-generated-kernels', 'AI-written kernels and how benchmarks get gamed', { lab: 'cpu' }),
         ],
       },
     ],

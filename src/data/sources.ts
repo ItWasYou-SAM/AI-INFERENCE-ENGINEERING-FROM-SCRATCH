@@ -1,4 +1,4 @@
-export type SourceId = 'BGE' | 'TTFT' | 'CUDA100' | 'ROUTER' | 'MOHITH' | 'XPOST' | 'ICP' | 'FREGLY' | 'AIR';
+export type SourceId = 'BGE' | 'TTFT' | 'CUDA100' | 'ROUTER' | 'MOHITH' | 'XPOST' | 'ICP' | 'FREGLY' | 'AIR' | 'WAFER';
 
 export interface Source {
   id: SourceId;
@@ -90,5 +90,14 @@ export const sources: Record<SourceId, Source> = {
     url: 'https://github.com/aerlabsAI/ai-inference-resources',
     description:
       'A community-curated, tiered list of about 300 links on LLM serving, GPU kernels, quantization and distributed inference. The further-reading list at the end of each chapter is picked from it, and each pick is checked.',
+  },
+  WAFER: {
+    id: 'WAFER',
+    title: 'AI Performance Engineering',
+    author: 'Wafer',
+    kind: 'repo',
+    url: 'https://github.com/wafer-ai/gpu-perf-engineering-resources',
+    description:
+      'A curated list of about 170 primary sources (papers, specs, creator repos) ordered from one request on one GPU through kernels and engines to distributed inference and current hardware. Chapters 2.8, 7.6, 8.10, 9.10, 10.10, 11.7 and 13.7 are built from it.',
   },
 };

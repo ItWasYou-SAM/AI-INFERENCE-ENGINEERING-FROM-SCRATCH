@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="Inference Engineering, from Scratch: an open field guide, beginner to expert. How LLMs are served, from GPU memory to KV caches, batching and routing. 4 levels, 18 modules, 119 chapters, CPU-first labs." />
+  <img src="./assets/readme/hero.svg" width="100%" alt="Inference Engineering, from Scratch: an open field guide, beginner to expert. How LLMs are served, from GPU memory to KV caches, batching and routing. 4 levels, 18 modules, 126 chapters, CPU-first labs." />
 </p>
 
 <p align="center">
@@ -83,9 +83,9 @@ python labs/m00/0.3/check_env.py       # tells you which labs (🟢 🟡 🔴) w
 
 ## ✎ Where it stands
 
-This is an early, growing course:
+Every chapter on the roadmap is written. Measurements that need larger hardware are open [help-wanted issues](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/labels/help%20wanted):
 
-- ✅ **Written:** Module 0 (0.1–0.3) · Module 1, the LLM forward pass (1.1–1.6) · Module 2, GPU hardware first principles (2.1–2.7) · Module 3, the performance mental model (3.1–3.5) · Module 4, CUDA fundamentals (4.1–4.8) · Module 5, parallel patterns (5.1–5.7) · Module 6, GEMM and memory optimization (6.1–6.9) · Module 7, profiling (7.1–7.5) · Module 8, transformer kernels and compilers (8.1–8.9) · Module 9, KV cache engineering (9.1–9.9) · Module 10, serving engine internals (10.1–10.9) · Module 11, decoding and sampling (11.1–11.6) · Module 12, quantization (12.1–12.7) · Module 13, measurement and benchmarking (13.1–13.6) · Module 14, multi-GPU inference (14.1–14.7) · Module 15, distributed serving and routing (15.1–15.6) · Module 16, economics and the control plane (16.1–16.7) · Capstone, ship one service (C.1–C.3)
+- ✅ **Written:** Module 0 (0.1–0.3) · Module 1, the LLM forward pass (1.1–1.6) · Module 2, GPU hardware first principles (2.1–2.8) · Module 3, the performance mental model (3.1–3.5) · Module 4, CUDA fundamentals (4.1–4.8) · Module 5, parallel patterns (5.1–5.7) · Module 6, GEMM and memory optimization (6.1–6.9) · Module 7, profiling (7.1–7.6) · Module 8, transformer kernels and compilers (8.1–8.10) · Module 9, KV cache engineering (9.1–9.10) · Module 10, serving engine internals (10.1–10.10) · Module 11, decoding and sampling (11.1–11.7) · Module 12, quantization (12.1–12.7) · Module 13, measurement and benchmarking (13.1–13.7) · Module 14, multi-GPU inference (14.1–14.7) · Module 15, distributed serving and routing (15.1–15.6) · Module 16, economics and the control plane (16.1–16.7) · Capstone, ship one service (C.1–C.3)
 
 ## ✎ Built on
 
@@ -102,6 +102,7 @@ The course stands on these open resources and credits them in every chapter:
 | ❡ | *AI Systems Performance Engineering* (Chris Fregly) | GPU, CUDA and PyTorch performance |
 | ✳ | [Akshay Pachaar on X](https://x.com/akshay_pachaar/status/2020840784782913605) | *(to be added)* |
 | ⌥ | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) (AER Labs community) | The per-chapter further-reading lists |
+| ⌥ | [AI Performance Engineering](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Wafer) | Primary sources on kernels, engines and current hardware |
 
 ## ✎ Write a chapter
 
