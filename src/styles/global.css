@@ -377,6 +377,21 @@ a {
   }
 }
 
+/* ── Scrollbar: a line of ink on paper ──────────────────────── */
+::-webkit-scrollbar { width: 14px; height: 12px; }
+::-webkit-scrollbar-track { background: var(--paper); }
+::-webkit-scrollbar-thumb {
+  min-height: 56px;
+  border: 5px solid transparent;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--ink) 38%, var(--paper)) padding-box;
+}
+::-webkit-scrollbar-thumb:hover { border-width: 4px; background-color: var(--blue); }
+::-webkit-scrollbar-corner { background: var(--paper); }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--ink) 38%, var(--paper)) var(--paper); }
+}
+
 /* ── Motion ─────────────────────────────────────────────────── */
 @keyframes draw-in {
   from {
