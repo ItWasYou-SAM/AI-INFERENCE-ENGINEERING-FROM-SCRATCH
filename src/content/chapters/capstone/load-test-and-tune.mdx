@@ -1,0 +1,198 @@
+---
+summary: "Now measure, change one thing, and measure again. This chapter takes the service from C.1 through three configurations with the same traffic. One change raises the capacity by half. Another, which sounded just as reasonable, does nothing, and knowing that is a result too. Then it lists what to try on a datacenter GPU: quantization and speculative decoding, each with the condition under which it helps."
+duration: 90 min
+objectives:
+  - Establish a baseline that later variants can be compared with
+  - Form a hypothesis from the metrics, change one setting, and test it with identical traffic
+  - Recognize a change that made no difference, and report it
+  - Decide when to quantize and when to speculate, from your own load curve
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Tuning has one rule: **one change at a time, always against the same traffic.** It sounds obvious. It is broken constantly, because three promising flags are quicker to set together. Then the result is 20% better, and nobody knows which flag did it, or whether one of them made things worse.
+
+## The tool
+
+`labs/capstone/bench.py` makes the rule easy to follow. It replays the workload from the service definition: open loop ([13.4](/learn/m13/load-testing)), with eight tenants that each have a fixed system prompt. The random seed is fixed for each rate, so **every variant sees exactly the same requests at the same moments**. Results go into a JSON file with the environment, the settings and the timestamps of every request.
+
+```bash
+python labs/m13/13.3/serve.py --port 8000                          # terminal 1
+python labs/capstone/bench.py run --name baseline --seconds 15 \
+    --note "serve.py --port 8000"                                  # terminal 2, about 2 minutes
+```
+
+`--note` is for the exact server command. Fill it in every time.
+
+## The baseline
+
+```text title="output (RTX 3050 Laptop, SmolLM2-135M, on battery)"
+baseline: smollm2-135m at http://127.0.0.1:8000
+  req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  errors
+    2.0     139      49ms      86ms    11.9ms    16.3ms    100%       0
+    4.0     235      57ms     104ms    14.8ms    19.9ms    100%       0
+    6.0     347      89ms     221ms    29.2ms    56.4ms     52%       0
+    8.0     454     161ms     352ms    80.3ms   113.7ms      0%       0
+   10.0     471     969ms    5128ms   118.8ms   131.5ms      0%       0
+   12.0     449     972ms    6880ms   117.4ms   136.8ms      1%       0
+   14.0     483    5435ms   15621ms   126.2ms   133.5ms      0%       0
+   highest tested rate with 95% within the SLO: 4 req/s
+```
+
+**4 requests per second.** Don't change anything yet. First read what breaks, and why:
+
+- At 6 requests per second, TTFT is fine (p99 of 221 ms), and **TPOT** fails: a median of 29 ms and a p99 of 56.
+- TPOT gets worse when steps get longer. Steps get longer because of larger batches, or because **prefill shares the step**.
+- The prompts have 860 words, and the answers 64 tokens. This server spends most of its time on prefill, and for the same eight system prompts again and again.
+
+This is a hypothesis: *repeated prefill of the system prompts slows down the decode steps.* It makes a prediction: with a prefix cache, TTFT falls at every load, and TPOT holds up to a higher rate.
+
+<Callout type="note" title="About the conditions">
+  These runs were made with the laptop **on battery**, which lowers its speed. That makes the absolute numbers worse than elsewhere in the course. The comparison is still valid, because all variants ran one after another under the same conditions. The report has to say so, and in C.3 the tool records the power source by itself.
+</Callout>
+
+## Change 1: the prefix cache
+
+```bash
+python labs/m13/13.3/serve.py --port 8000 --enable-prefix-caching
+```
+
+```text title="output"
+prefix-cache: smollm2-135m at http://127.0.0.1:8000
+  req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  errors
+    2.0     139      22ms      44ms    11.7ms    13.5ms    100%       0
+    4.0     236      23ms      35ms    12.8ms    14.8ms    100%       0
+    6.0     365      31ms      61ms    17.2ms    28.1ms    100%       0
+    8.0     523      47ms      72ms    29.0ms    33.1ms     68%       0
+   10.0     595     100ms     189ms    68.8ms    92.7ms      4%       0
+   12.0     548     106ms    1156ms    72.7ms    93.4ms      6%       0
+   14.0     623    1785ms    7991ms    97.4ms    98.9ms      2%       0
+   highest tested rate with 95% within the SLO: 6 req/s
+```
+
+Both predictions hold. TTFT is cut in half even at 2 requests per second, and the capacity goes **from 4 to 6 requests per second**. One flag, 50% more traffic.
+
+The true limits lie somewhere between the tested rates: between 4 and 6 for the baseline, and between 6 and 8 now. If the exact number matters, test in finer steps around the knee.
+
+## Change 2: smaller chunks
+
+TPOT is still what breaks first. Smaller prefill chunks protect TPOT ([10.3](/learn/m10/chunked-prefill)), so let's reduce the token budget per step from 2,048 to 512:
+
+```bash
+python labs/m13/13.3/serve.py --port 8000 --enable-prefix-caching --max-num-batched-tokens 512
+```
+
+```text title="output"
+prefix-cache-small-chunks: smollm2-135m at http://127.0.0.1:8000
+  req/s   tok/s  TTFT p50  TTFT p99  TPOT p50  TPOT p99  in SLO  errors
+    6.0     363      28ms      68ms    17.8ms    27.9ms    100%       0
+    8.0     521      48ms      75ms    29.7ms    34.4ms     55%       0
+   10.0     591     109ms     201ms    70.0ms    95.0ms      3%       0
+   highest tested rate with 95% within the SLO: 6 req/s
+```
+
+**Nothing.** All differences are within the noise. In hindsight the reason is clear: with the system prompt cached, only about 80 new tokens per request are left to prefill. There are no large chunks to cut up any more. Change 1 removed the problem that change 2 would have solved.
+
+That's [bottleneck migration](/learn/m16/bottleneck-migration) in practice. Without the prefix cache, the same flag might have helped.
+
+<Callout type="insight">
+  Keep the failed experiments in the report. "We tried X and it made no difference, because Y" saves the next person a day. It is also the best evidence that you understand the system.
+</Callout>
+
+## What to try next
+
+TPOT rises steeply from 6 to 10 requests per second, while the KV cache still has room. At this point a decode step has become expensive. The next hypothesis should come from a profile ([7.1](/learn/m07/top-down-profiling)), not from a list of flags.
+
+For the **GPU track**, these are the usual candidates. Next to each is the condition under which it helps, so that you can check your own curve before trying it:
+
+| Change | vLLM flag or method | Helps when | Doesn't help when |
+|---|---|---|---|
+| Prefix caching | on by default | prompts share a beginning | all prompts are unique |
+| Token budget per step | `--max-num-batched-tokens` | lower: TPOT breaks first. Higher: TTFT breaks first | the prefix is already cached |
+| **FP8 checkpoint** | serve an FP8 version of the model | nearly always on Ada and Hopper ([12.5](/learn/m12/fp8-serving)) | the GPU has no FP8 units and prefill dominates |
+| **INT4 (GPTQ, AWQ)** | serve a quantized checkpoint | small batches, little memory | large batches ([12.6](/learn/m12/quantization-shootout)) |
+| FP8 KV cache | `--kv-cache-dtype fp8` | KV runs out, or contexts are long | the KV cache is half empty |
+| **Speculative decoding** | `--speculative-config` | low load, predictable text | near the capacity limit ([11.5](/learn/m11/speculation-crossover)) |
+
+**Quantization changes the answers**, so it needs a quality check next to the speed test. Take 50 real prompts, compare the outputs of both versions, and run whatever automatic evaluation fits your task. A variant that is 30% faster and fails 5% more tasks isn't an improvement. It's a different product.
+
+**Speculation changes the shape of the curve.** It typically helps at the lowest rates and hurts at the highest. Compare the whole sweep, and not only a single row. If your traffic is mostly far below the limit, a gain at the low end is a real gain.
+
+## A log worth keeping
+
+Before each run, write one line, and complete it afterwards:
+
+| # | Hypothesis | Change | Prediction | Result | Keep? |
+|---|---|---|---|---|---|
+| 0 | – | baseline | – | 4 req/s; TPOT breaks first | – |
+| 1 | repeated system prompts cost prefill | prefix caching | TTFT halves, capacity rises | TTFT −55%, 6 req/s | yes |
+| 2 | large chunks hurt TPOT | budget 2,048 → 512 | TPOT p99 falls | no difference | no |
+
+The *prediction* column is what makes this science and not guessing. If you can't say what should happen, you aren't ready to run the test.
+
+## Checkpoint
+
+- [x] a baseline, with the exact command
+- [x] at least two variants, each with a single change
+- [x] a log with predictions, including one that failed
+- [x] for every variant that changes the output: a quality check
+- [x] one JSON file per variant in `labs/capstone/results/`
+
+<Callout type="note" title="Exercises">
+  1. Test smaller chunks *without* prefix caching. Does the flag help now?
+  2. Measure 7 requests per second for both cached variants, three times each. Where is the limit, and how large is the noise?
+  3. Set `--tenants 200`. What happens to the benefit of the prefix cache, and why? Look at the size of the KV pool.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Weeks 5–7: load-test, quantize and speculate, one variant at a time." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'You turn on prefix caching, FP8 and speculative decoding together, and throughput rises by 20%. What do you know?',
+      options: [
+        'Each contributed about 7%',
+        'Only that the combination is better: one of them may even have made it worse',
+        'FP8 did most of it',
+        'All three should stay on',
+      ],
+      answer: 1,
+      explain: 'Test the changes one at a time against the same traffic.',
+    },
+    {
+      q: 'Why did smaller chunks make no difference in the lab?',
+      options: [
+        'The flag was ignored',
+        'With the system prompts cached, only about 80 tokens per request were left to prefill, so there were no large chunks',
+        'The GPU was too fast',
+        'The SLO was too loose',
+      ],
+      answer: 1,
+      explain: 'An earlier fix had already removed the problem that this one addresses.',
+    },
+    {
+      q: 'Why does the benchmark use the same random seed for each rate in every variant?',
+      options: [
+        'To make the server deterministic',
+        'So that all variants receive the same requests at the same times, and differences come from the server',
+        'To fill the cache',
+        'Random numbers are slow',
+      ],
+      answer: 1,
+      explain: 'Restart the server between variants, though, or the second one finds its prompts already in the prefix cache.',
+    },
+    {
+      q: 'An INT4 variant has 30% better TPOT. What is still missing before you ship it?',
+      options: ['A new logo', 'A comparison of answer quality on your own task', 'A larger batch', 'Nothing'],
+      answer: 1,
+      explain: 'Quantization changes the output. Speed alone can\'t justify it.',
+    },
+  ]}
+/>
