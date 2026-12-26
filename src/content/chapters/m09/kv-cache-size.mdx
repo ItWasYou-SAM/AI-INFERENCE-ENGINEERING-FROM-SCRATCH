@@ -10,12 +10,20 @@ import Callout from '../../../components/ui/Callout.astro';
 import Figure from '../../../components/ui/Figure.astro';
 import SourceCard from '../../../components/ui/SourceCard.astro';
 import Sources from '../../../components/ui/Sources.astro';
+import KVHorizon from '../../../components/viz/KVHorizon.tsx';
 import KVCapacityCalculator from '../../../components/viz/KVCapacityCalculator.tsx';
 import Quiz from '../../../components/ui/Quiz.tsx';
 
 To generate token $t$, attention needs the key and value vectors of **every earlier token**, in **every layer**.
 Recomputing them at each step would make generation quadratic, so the engine computes them once and keeps them in GPU memory.
 That stored state is the **KV cache**, and it is usually the thing that decides how many people one GPU can serve at once.
+
+<div class="wide not-prose relative my-8 h-[19rem] overflow-hidden rounded-xl bg-[#030407] sm:h-[23rem]">
+  <KVHorizon client:visible top={0.16} bow={1.2} />
+</div>
+
+Each column above is one conversation, and each block holds the keys and values of a few tokens. Columns grow until the conversation
+ends, and then all their blocks are free again. Click one to end it.
 
 ## Where the bytes come from
 
