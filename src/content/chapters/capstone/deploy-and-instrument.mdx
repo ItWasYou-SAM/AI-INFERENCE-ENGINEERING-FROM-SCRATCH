@@ -1,0 +1,194 @@
+---
+summary: "Time to put it all together. Over three chapters you build one LLM service and take it from a bare server to a published benchmark. This first part writes down the goal, starts the server, proves with ten checks that it works, and makes it observable. You can do everything on a laptop with the course's own engine, or on a rented GPU with vLLM. The steps are the same."
+duration: 60 min
+objectives:
+  - Write a one-page service definition with a workload, an SLO and a budget
+  - Size the server from its KV cache before starting it
+  - Deploy an OpenAI-compatible server and verify it with a smoke test
+  - Collect the metrics you need before sending the first load
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+You have read about kernels, caches, schedulers and routers. The capstone asks for one thing: **a service you can defend**. Someone asks "how much traffic can it take, how fast is it, and what does it cost?", and you answer with numbers that they can check.
+
+| Part | You do | You end up with |
+|---|---|---|
+| **C.1** (here) | define, deploy, verify, instrument | a server that is ready to be measured |
+| [C.2](/learn/capstone/load-test-and-tune) | measure, change one thing, measure again | a tuned configuration, and proof that it is better |
+| [C.3](/learn/capstone/route-and-publish) | add a second server and a router, break one, write the report | a published benchmark |
+
+## Two tracks
+
+| | Laptop track | GPU track |
+|---|---|---|
+| Hardware | any NVIDIA GPU with 4 GB, or a slow CPU | 24 GB or more, rented for a few hours |
+| Engine | the course's mini engine | vLLM |
+| Model | SmolLM2-135M | a 7–8B model |
+| You learn | the whole process, in an evening | the same, with numbers people care about |
+
+The tools in `labs/capstone/` speak the OpenAI API and vLLM's metric names, so they work for both. All output in these chapters comes from the **laptop track**, on an RTX 3050 with 6 GB. The GPU track hasn't been run yet, and [issue #29](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/29) collects its numbers. Doing the laptop track first is worth it even if you have a large GPU: mistakes are cheaper there.
+
+## Step 1: write the definition
+
+Before you start a server, fill in this page. It takes ten minutes and prevents most of the arguments that come later.
+
+```text title="service.md (the laptop track)"
+What      Chat assistant for 8 tenants. Each has a long, fixed system prompt.
+Workload  Prompt: 800 words of system prompt + about 60 words from the user.
+          Answer: about 64 tokens.
+SLO       TTFT <= 300 ms and TPOT <= 30 ms for 95% of requests, measured at the client.
+Traffic   Unknown. Goal: find the highest rate one GPU can take.
+Budget    One GPU.
+Not now   Tool calls, images, prompts over 8,000 tokens.
+```
+
+The workload line does most of the work. It says that requests **share long prefixes**, which already suggests what to try in C.2. The last line matters too: it is what you'll point to when someone asks why a 50,000-token prompt is slow.
+
+## Step 2: do the arithmetic first
+
+Will it fit? Use the capacity equation from [9.1](/learn/m09/kv-cache-size):
+
+$$
+\text{concurrent requests} \;\approx\; \frac{\text{GPU memory} - \text{weights} - \text{overhead}}{\text{KV per token} \times \text{tokens per request}}
+$$
+
+For the laptop: SmolLM2-135M needs 46 KB of KV per token in FP16. The server's default pool of 65,536 tokens takes 3 GB. A request here has about 1,100 tokens, so roughly **60** fit at once.
+
+For an 8B model in BF16 on a 24 GB card: 24 × 0.9 − 16 = 5.6 GB for KV, at 131 KB per token. That is about 43,000 tokens, or 39 requests of this size.
+
+Write your estimate down. If the measured limit is far from it, one of the two is wrong, and finding out which is the most educational hour of the project.
+
+## Step 3: start it
+
+```bash title="laptop track"
+python labs/m13/13.3/serve.py --port 8000
+```
+
+```bash title="GPU track"
+vllm serve Qwen/Qwen3-8B --port 8000 --max-model-len 8192
+```
+
+For the GPU track, read the log. It tells you how many tokens the KV cache holds and the maximum concurrency at the full context length. Compare them with step 2.
+
+Save the exact command in a file, along with the versions (`vllm --version`, `nvidia-smi`). You need them in C.3, and nobody remembers them a week later.
+
+<Callout type="warning" title="Don't expose it">
+  Both servers accept anyone's requests, and `/metrics` is open. Listen on `127.0.0.1` or on a private network. If others need access, put a proxy with authentication and TLS in front. An open port with a free LLM behind it gets found quickly.
+</Callout>
+
+## Step 4: the smoke test
+
+A benchmark of a broken server gives excellent numbers: errors are fast. So check first that it *works*:
+
+```bash
+python labs/capstone/smoke.py --url http://127.0.0.1:8000
+```
+
+```text title="output"
+  ok    GET /health answers 200
+  ok    GET /v1/models names a model  (smollm2-135m, max_model_len 8192)
+  ok    a chat request returns text  ('The capital of France is Paris.')
+  ok    ... that makes sense
+  ok    ... and reports its token usage
+  ok    temperature 0 gives the same answer twice
+  ok    streaming arrives in pieces  (32 chunks, first after 12 ms)
+  ok    a request that is too long gets a 4xx, not a crash  (status 400)
+  ok    the server is still healthy after it
+  ok    /metrics has what the dashboard needs  (6 metrics)
+
+ready to measure
+```
+
+Each line catches a failure that would otherwise appear later, disguised as something else:
+
+- **"that makes sense"** catches a wrong chat template, a corrupted checkpoint or a quantization bug. The server happily returns nonsense at full speed.
+- **"arrives in pieces"** catches a proxy that buffers the whole stream. TTFT then equals the end-to-end latency, and you would blame the engine.
+- **"token usage"** matters because the benchmark counts tokens with it. A chunk isn't always one token.
+- **"too long gets a 4xx"** makes sure that one bad client can't take the service down.
+
+On the GPU track, a reasoning model may spend its 24 tokens on thinking, and the "makes sense" check then fails. Turn thinking off, or raise `max_tokens` in the script. Two identical answers at temperature 0 aren't guaranteed under load either ([13.6](/learn/m13/determinism-batch-invariance)). On an idle server, though, they should match.
+
+## Step 5: make it visible
+
+Do this *before* the load test. When something strange happens at 8 requests per second, you will want to look at the queue at that moment and not try to provoke it again.
+
+The minimum is one terminal:
+
+```bash
+python labs/m13/13.3/watch.py --url http://127.0.0.1:8000 --ttft-slo 0.3
+```
+
+The full version is Prometheus and Grafana with the files from [13.3](/learn/m13/prometheus-grafana). Either way, you need to see these six values:
+
+1. requests running and waiting
+2. KV cache usage
+3. preemptions per second
+4. output tokens per second
+5. TTFT, p95
+6. ITL, p95
+
+Set the alert to your own SLO: here, 300 ms.
+
+## Checkpoint
+
+You are ready for C.2 when you have:
+
+- [x] a service definition with a workload and an SLO
+- [x] an estimate of the maximum concurrency, written down before measuring
+- [x] the start command and all versions in a file
+- [x] ten passed checks
+- [x] a view of queue, KV and latency that updates while you watch
+
+<Callout type="note" title="Exercises">
+  1. Write a service definition for something you would actually use: a code assistant, a summarizer, a voice bot. Which line was hardest to fill in?
+  2. Break the server on purpose, for example with a wrong chat template in `labs/m10/10.7/server.py`. Which check catches it?
+  3. Add an eleventh check for a failure that you have seen in practice.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Weeks 2–3: ship one OpenAI-compatible service and instrument it." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why run a smoke test before a benchmark?',
+      options: [
+        'To warm up the GPU',
+        'A server that returns errors or nonsense can look very fast, and the benchmark alone wouldn\'t notice',
+        'It is required by the OpenAI API',
+        'To fill the prefix cache',
+      ],
+      answer: 1,
+      explain: 'Check that answers are right before you check that they are fast.',
+    },
+    {
+      q: 'TTFT equals the end-to-end latency for every request. What is the likely cause?',
+      options: [
+        'The model generates one token',
+        'Something between server and client buffers the stream and delivers it in one piece',
+        'The KV cache is full',
+        'The GPU is too fast',
+      ],
+      answer: 1,
+      explain: 'The "arrives in pieces" check finds this before you start tuning the wrong component.',
+    },
+    {
+      q: 'Your arithmetic says 60 concurrent requests, and the server starts preempting at 15. What should you do?',
+      options: [
+        'Ignore the estimate',
+        'Find out which assumption is wrong: request length, KV size per token, or the memory the engine really reserved',
+        'Buy a larger GPU',
+        'Lower the SLO',
+      ],
+      answer: 1,
+      explain: 'A factor of four is not noise. Either the model of the system or the system itself has an error.',
+    },
+  ]}
+/>

@@ -49,7 +49,7 @@ def pct(xs, p):
     return xs[max(0, min(len(xs) - 1, -int(-p / 100 * len(xs) // 1) - 1))]
 
 
-async def send(url: str, model: str, text: str, max_tokens: int, scheduled: float | None = None) -> Record:
+async def send(url: str, model: str, text: str, max_tokens: int, scheduled: float | None = None, headers: dict | None = None) -> Record:
     u = urlparse(url)
     now = time.perf_counter()
     r = Record(scheduled=now if scheduled is None else scheduled, sent=now)
@@ -58,7 +58,8 @@ async def send(url: str, model: str, text: str, max_tokens: int, scheduled: floa
         body = json.dumps({"model": model, "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
                            "temperature": 0, "stream": True, "ignore_eos": True,
                            "stream_options": {"include_usage": True}}).encode()
-        writer.write(f"POST /v1/chat/completions HTTP/1.1\r\nHost: {u.hostname}\r\nContent-Type: application/json\r\n"
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+        writer.write(f"POST /v1/chat/completions HTTP/1.1\r\nHost: {u.hostname}\r\nContent-Type: application/json\r\n{extra}"
                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
         await writer.drain()
         status = await reader.readline()

@@ -1,0 +1,185 @@
+---
+summary: "The last step: run two servers behind a router, kill one of them during a load test, and see what users notice. In the lab, 67 requests went through, none was refused, and the two that were in the middle of an answer were cut off. Then generate the report, check it against the list that gets benchmarks taken apart, and publish it."
+duration: 90 min
+objectives:
+  - Put a router with session affinity, retries and a circuit breaker in front of two servers
+  - Test a failure on purpose, and describe precisely what users see
+  - Generate a benchmark report that contains everything needed to reproduce it
+  - Review your own report as its harshest reader would
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+One server is a demo. The moment it restarts, your service is gone. Two servers and a router make it something that others can rely on.
+
+## The router
+
+`labs/capstone/router.py` is a small router in about 120 lines of standard-library Python. It does what [Module 15](/learn/m15/load-balancing-policies) found to be useful, and nothing else:
+
+```python title="labs/capstone/router.py (excerpt)"
+idle = min(ok, key=lambda s: s.inflight)
+if session:                                          # rendezvous hashing: only a failed server's sessions move
+    home = max(ok, key=lambda s: hashlib.sha256(f"{session}|{s.url}".encode()).digest())
+    if home.inflight <= idle.inflight + self.slack:
+        return home
+return idle
+```
+
+- **Affinity with a limit.** A tenant goes to its own server, where its system prompt is cached, unless that server has more than 4 requests more than the idlest one.
+- **Rendezvous hashing.** Every server gets a score for the session, and the highest one wins. If a server fails, only *its* sessions move, and they spread over all others. This avoids the problem that [15.4](/learn/m15/vllm-router) found in a real router, where all of them land on one server.
+- **A circuit breaker.** Three failures in a row, and the server is left out for 5 seconds.
+- **Retries, only while nothing has been sent.** As soon as the client has received the first bytes, a retry would produce a second, different answer.
+
+For the GPU track, use the real [vLLM Router](https://github.com/vllm-project/router). It has the same ideas and many more features, and `GET /metrics` instead of the lab's `GET /router`.
+
+## Break it on purpose
+
+`labs/capstone/failover.py` starts two servers and the router, sends 4 requests per second for 20 seconds, and **kills server 1 after ten**. Not gracefully: the process simply disappears.
+
+```bash
+python labs/capstone/failover.py        # GPU recommended; under a minute
+```
+
+```text title="output (two servers on one RTX 3050 Laptop, on battery)"
+67 requests at 4/s through the router; server 1 killed after 10 s
+   sent before   33 requests   no answer: 0   cut off mid-answer: 2   TTFT p50 27 ms, p95 51 ms
+   sent after    34 requests   no answer: 0   cut off mid-answer: 0   TTFT p50 29 ms, p95 59 ms
+
+GET /router
+http://127.0.0.1:8001 inflight=0 served=37 failed=4 OPEN
+http://127.0.0.1:8002 inflight=0 served=45 failed=0 up
+```
+
+Every request sent *after* the failure was answered, with nearly the same latency. The first ones that hit the dead server failed to connect and were retried on the other, faster than anyone could notice. After three failures the breaker opened. The fourth failure is its trial request, five seconds later.
+
+**Two users saw a broken answer.** Their streams were running on server 1 when it died. The router can't repair that, because half of the text was already on their screens. It is the honest limit of this design, so write it into the report: *"If a server crashes, answers in progress are cut off. New requests aren't affected."* A client can detect it by the missing `[DONE]`.
+
+Two servers on one GPU share its compute, of course, so this tests the *failure handling* and not the scaling. In production, each server needs its own GPU, and preferably its own machine.
+
+<Callout type="insight">
+  A failover that has never been tested is a hope. The test takes a minute, and it turns "it should be fine" into a sentence with numbers in it.
+</Callout>
+
+## The report
+
+`bench.py report` turns the JSON files from C.2 into a Markdown report:
+
+```bash
+python labs/capstone/bench.py report        # writes labs/capstone/results/report.md
+```
+
+```text title="output (the first page)"
+# Benchmark: smollm2-135m
+
+2026-12-26 · NVIDIA GeForce RTX 3050 6GB Laptop GPU, 620.73.04, 6144 MiB · 12th Gen Intel(R) Core(TM) i5-12450HX · Linux-7.3.6-arch1-1-x86_64-with-glibc2.44 · lab commit f5e3f4f
+
+**Workload:** open loop, Poisson arrivals, 15 s per rate after a warm-up. 8 tenants, each with a fixed system prompt of 800 words; user messages with a median of 60 words; outputs with a median of 64 tokens (EOS ignored).
+
+**SLO:** TTFT ≤ 300 ms and TPOT ≤ 30 ms for 95% of requests, measured by the client from the scheduled arrival.
+
+| Variant | Highest rate in SLO | Output tok/s there | TTFT p50 / p99 | TPOT p50 / p99 |
+|---|---|---|---|---|
+| baseline | 4 req/s | 235 | 57 / 104 ms | 14.8 / 19.9 ms |
+| prefix-cache | 6 req/s | 365 | 31 / 61 ms | 17.2 / 28.1 ms |
+| prefix-cache-small-chunks | 6 req/s | 363 | 28 / 68 ms | 17.8 / 27.9 ms |
+```
+
+After the first page follow the full tables of each variant and the command that started its server. If the variants were measured with different settings, the report refuses to pretend otherwise and prints a warning.
+
+Notice what the first line lacks: this run doesn't say that the laptop was **on battery**. We only noticed when writing the chapter. The tool now records the power source automatically, and your report will include it. Every field in a benchmark header was added after somebody was misled without it.
+
+### What you have to write yourself
+
+A tool can't write these four paragraphs, and they are what people will read:
+
+1. **The result in one sentence**, with its conditions. *"One RTX 3050 serves 6 requests per second of this workload within the SLO, 50% more than without prefix caching."*
+2. **Why.** Which bottleneck, and which change moved it.
+3. **What didn't work**, from your log.
+4. **Limits.** What you didn't test, and where the result doesn't apply. For this one: a 135M model, a synthetic text with an ideal number of tenants for the cache, 15 seconds per rate, one repetition, and a laptop on battery.
+
+If you can, add the cost per million tokens with today's GPU price ([16.1](/learn/m16/cost-per-million-tokens)).
+
+## Be your own harshest reader
+
+Before you publish, go through the questions from [13.5](/learn/m13/benchmark-pitfalls) and [16.6](/learn/m16/reading-the-frontier) once more, against yourself:
+
+- [ ] Could a stranger rerun this from the report alone?
+- [ ] Are latency and throughput from the **same** run?
+- [ ] Are there at least a few hundred requests behind every p99? (At 4 requests per second for 15 seconds there are about 60. The p99 in the table above is really the slowest request. Use `--seconds 120` for a report that others will rely on.)
+- [ ] Did every variant get the same traffic, and a freshly started server?
+- [ ] Is the baseline tuned as well as the winner?
+- [ ] Does it say what the result does **not** show?
+
+The third point catches our own example. That is what the list is for.
+
+## Publish
+
+Put the report, the JSON files and the commands into a public repository, and tag it. Then post the link where people who know the subject will see it, and ask what is wrong with it. The answers will teach you more than another week of tuning.
+
+If you ran the GPU track, this course would like your numbers. The [open issues](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues) list the measurements that its own hardware couldn't make.
+
+## Where you are now
+
+You started with a question: why does a chatbot write one word at a time? You can now answer it at every level. The model predicts one token at a time. Each prediction reads all of the weights, so memory bandwidth sets the pace. The KV cache keeps the past from being computed again, batching shares each read among many users, and a scheduler decides who is in the batch. Above that, a router finds the server that remembers you, and somebody made a promise about how long you wait, and paid for the GPUs to keep it.
+
+What remains is practice. Pick a bottleneck, predict, measure, and write it down.
+
+<Callout type="note" title="Exercises">
+  1. Stop server 1 *gracefully* in `failover.py`: tell the router to send it nothing new, wait until it is idle, then stop it. Are any answers cut off now?
+  2. Remove the breaker, by raising the threshold to 1,000, and run the test again. What changes for the users? When would it matter more?
+  3. Exchange reports with someone. Reproduce one row of theirs. Write down everything you had to ask.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="TTFT" note="Weeks 8–10: routing, and publishing a reproducible benchmark, with a checklist of its own." />
+  <SourceCard id="ROUTER" note="The production version of this chapter's router." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the failover test, which requests did users see fail?',
+      options: [
+        'All requests to server 1 after the crash',
+        'Only the two that were in the middle of streaming an answer from server 1',
+        'None',
+        'Every third request',
+      ],
+      answer: 1,
+      explain: 'New requests were retried on the other server. A stream that has already started can\'t be retried invisibly.',
+    },
+    {
+      q: 'Why does the router stop retrying once the first bytes have been sent to the client?',
+      options: [
+        'Retries cost too much',
+        'A second attempt would generate a different answer, and the user has already seen part of the first',
+        'HTTP doesn\'t allow retries',
+        'The breaker is open',
+      ],
+      answer: 1,
+      explain: 'Before the first byte, a retry is invisible. After it, it corrupts the answer.',
+    },
+    {
+      q: 'What advantage does rendezvous hashing have when a server fails?',
+      options: [
+        'No sessions have to move',
+        'Only the failed server\'s sessions move, and they spread over the remaining servers',
+        'It restarts the server',
+        'It copies the KV cache',
+      ],
+      answer: 1,
+      explain: 'Each session moves to the server with its next-highest score, which differs from session to session.',
+    },
+    {
+      q: 'A report gives a p99 TTFT from 60 requests. What is that number?',
+      options: ['A precise estimate of the tail', 'Essentially the slowest single request of the run', 'The median', 'The average of the slowest 10'],
+      answer: 1,
+      explain: '1% of 60 is less than one request. Run longer before you quote a p99.',
+    },
+  ]}
+/>
