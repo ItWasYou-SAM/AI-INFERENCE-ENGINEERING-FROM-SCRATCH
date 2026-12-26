@@ -1,5 +1,5 @@
 ---
-summary: "Top-p sampling is defined with a sort, so everyone implements it with a sort. For a vocabulary of 128,000 tokens and 64 users, that takes 17 milliseconds, longer than many decode steps. This chapter writes a kernel that samples from exactly the same distribution without sorting anything, 19 times faster. It also shows the statistical test that caught a bug in the first version: one wrong token in 200,000."
+summary: "Top-p sampling is defined with a sort, so everyone implements it with a sort. For a vocabulary of 128,000 tokens and 64 users, that takes 14 milliseconds, longer than many decode steps. This chapter writes a kernel that samples from exactly the same distribution without sorting anything, 19 times faster. It also shows the statistical test that caught a bug in the first version: one wrong token in 200,000."
 duration: 30 min
 objectives:
   - Explain why sorting is the wrong tool for sampling one token
@@ -72,20 +72,20 @@ There are no intermediate arrays. Only a few scalars survive between passes, so 
 python labs/m11/11.7/topp.py        # NVIDIA GPU + Triton
 ```
 
-```text title="output, part 2 (RTX 3050 Laptop, on battery)"
+```text title="output, part 2 (RTX 3050 Laptop)"
 2. time per step, p = 0.9, typical logits
     vocabulary  batch    softmax       sort   rejection  speedup
-        32,000      1   0.017 ms   0.116 ms    0.030 ms     3.9x
-        32,000     16   0.051 ms   1.135 ms    0.071 ms    16.0x
-        32,000     64   0.242 ms   4.351 ms    0.233 ms    18.6x
-       128,256      1   0.047 ms   0.275 ms    0.100 ms     2.8x
-       128,256     16   0.267 ms   4.396 ms    0.300 ms    14.7x
-       128,256     64   1.057 ms  17.237 ms    0.906 ms    19.0x
-       262,144      1   0.091 ms   0.456 ms    0.194 ms     2.4x
-       262,144     16   0.541 ms   9.186 ms    0.619 ms    14.8x
+        32,000      1   0.015 ms   0.106 ms    0.027 ms     4.0x
+        32,000     16   0.041 ms   0.928 ms    0.059 ms    15.6x
+        32,000     64   0.193 ms   3.512 ms    0.187 ms    18.7x
+       128,256      1   0.040 ms   0.235 ms    0.091 ms     2.6x
+       128,256     16   0.211 ms   3.544 ms    0.247 ms    14.4x
+       128,256     64   0.832 ms  13.886 ms    0.723 ms    19.2x
+       262,144      1   0.081 ms   0.382 ms    0.177 ms     2.2x
+       262,144     16   0.425 ms   7.400 ms    0.508 ms    14.6x
 ```
 
-With 64 users and Llama 3's vocabulary, sorting takes **17.2 ms per step**. The decode step of a small model is shorter than that. The new kernel takes 0.9 ms, less than the softmax before it.
+With 64 users and Llama 3's vocabulary, sorting takes **13.9 ms per step**. The decode step of a small model is shorter than that. The new kernel takes 0.7 ms, less than the softmax before it.
 
 For a single user the gain is only 2–4×, because one program per user leaves most of the GPU empty. For small batches one would split the vocabulary over several blocks.
 
@@ -93,18 +93,18 @@ For a single user the gain is only 2–4×, because one program per user leaves 
 
 One might fear that flat distributions, with tens of thousands of candidates, need many rounds:
 
-```text title="output, part 3"
+```text title="output, part 3 (some rows omitted)"
 3. how many draws it takes, V = 128,256, 64 rows
    logits        p  nucleus size  draws: mean  max       time  vs sort
-   peaked      0.5             4         1.56    6   1.296 ms    13.3x
-   peaked      0.9            99         1.10    3   0.906 ms    19.1x
-   typical     0.9         5,687         1.10    3   0.908 ms    19.2x
-   flat        0.5        20,338         1.72    6   1.423 ms    12.2x
-   flat        0.9        78,339         1.11    3   0.906 ms    19.1x
-   flat       0.99       116,410         1.01    2   0.872 ms    19.9x
+   peaked      0.5             3         1.52    5   1.039 ms    13.4x
+   peaked      0.9            66         1.11    3   0.722 ms    19.3x
+   typical     0.9         5,722         1.07    3   0.721 ms    19.5x
+   flat        0.5        20,374         1.69    8   1.139 ms    12.2x
+   flat        0.9        78,343         1.11    3   0.720 ms    19.3x
+   flat       0.99       116,416         1.01    2   0.692 ms    20.1x
 ```
 
-The number of draws depends on $p$ and hardly on the shape: 1.1 on average for $p = 0.9$, whether the nucleus has 99 tokens or 78,339. The slowest user decides when the kernel ends, so the *maximum* matters: 3 rounds, or 6 for $p = 0.5$.
+The number of draws depends on $p$ and hardly on the shape: 1.1 on average for $p = 0.9$, whether the nucleus has 66 tokens or 78,343. The slowest user decides when the kernel ends, so the *maximum* matters: 3 rounds, or 8 for $p = 0.5$.
 
 <Callout type="insight">
   An algorithm's definition isn't its implementation. "Sort, sum, cut" explains what top-p means. "Draw, check, repeat" gives the same distribution, and suits a GPU.
@@ -192,7 +192,7 @@ First check that it matters. Multiply the sampling time by the number of steps: 
         'Large sets are sorted in advance',
       ],
       answer: 1,
-      explain: 'For p = 0.9, at least 90% of first draws succeed, with 99 candidates or with 78,339.',
+      explain: 'For p = 0.9, at least 90% of first draws succeed, with 66 candidates or with 78,343.',
     },
     {
       q: 'One in 200,000 samples was outside the allowed set. Why wasn\'t it dismissed as rounding?',

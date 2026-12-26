@@ -36,17 +36,17 @@ During all of that, the memory bus moves nothing. In a bandwidth-bound step that
 nvcc -O3 -o boundaries labs/m08/8.10/boundaries.cu && ./boundaries
 ```
 
-```text title="output (on battery)"
+```text title="output"
 NVIDIA GeForce RTX 3050 6GB Laptop GPU, 20 SMs: 64 dependent steps, microseconds per step
 
   elements    sync each        async   CUDA graph   megakernel
-      1024         4.79         1.88         1.17         1.02
-      4096         4.83         1.90         1.20         1.04
-     16384         5.03         2.20         1.50         1.18
-     65536         5.70         2.84         2.13         1.86
-    262144        18.74        15.49        14.32        14.07
-   1048576        75.70        72.59        71.59        71.40
-   4194304       296.77       293.89       292.74       292.52
+      1024         4.77         1.88         1.17         1.02
+      4096         4.73         1.90         1.20         1.04
+     16384         5.00         2.21         1.51         1.18
+     65536         5.70         2.84         2.12         1.86
+    262144        15.44        12.46        11.35        11.05
+   1048576        61.00        57.88        56.52        56.28
+   4194304       234.67       231.70       230.95       230.52
 ```
 
 In the first row there is almost no work, so the time *is* the boundary:
@@ -56,7 +56,7 @@ In the first row there is almost no work, so the time *is* the boundary:
 - **1.2 µs** in a graph. The CPU is out of the picture, and this is roughly the GPU's own cost of ending one kernel and starting the next.
 - **1.0 µs** in the megakernel.
 
-In the last row, a step takes 293 µs and all four are the same. **Boundaries matter only when kernels are short.** At 65,536 elements (a 2 µs step), the choice between async and megakernel is worth 35%. At a million, it's worth 2%.
+In the last row, a step takes about 231 µs and all four are the same. **Boundaries matter only when kernels are short.** At 65,536 elements (a 2 µs step), the choice between async and megakernel is worth 35%. At a million, it's worth 3%.
 
 ### Why isn't the megakernel free?
 
@@ -135,7 +135,7 @@ The cost is flexibility. A megakernel is built for one model, one GPU and a narr
       q: 'In the lab, all four methods took the same time at 4 million elements. Why?',
       options: [
         'The GPU was throttled',
-        'Each step takes 293 µs, so a boundary of 1 to 5 µs hardly matters',
+        'Each step takes about 231 µs, so a boundary of 1 to 5 µs hardly matters',
         'Graphs are disabled for large sizes',
         'The CPU became the bottleneck',
       ],
