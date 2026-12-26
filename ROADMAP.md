@@ -2,7 +2,7 @@
 
 > Generated from `src/data/roadmap.ts` by `npm run roadmap`. Do not edit by hand.
 
-4 levels · 18 modules · 119 chapters.
+4 levels · 18 modules · 126 chapters.
 
 Each chapter follows the same arc: **Concept → Animation / interactive → Code lab → Sources → Quiz**.
 
@@ -21,6 +21,7 @@ Lab tags: 🟢 CPU or browser · 🟡 GPU optional · 🔴 GPU required (Colab o
 | `ICP` | [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) — Twinkll Sisodia | paper |
 | `FREGLY` | *AI Systems Performance Engineering* — Chris Fregly | book |
 | `AIR` | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) — AER Labs community | repo |
+| `WAFER` | [AI Performance Engineering](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Wafer | repo |
 
 ## Level 1 — Beginner: "What is inference, and why is it hard?"
 
@@ -60,6 +61,7 @@ _Why the hardware looks the way it does, before writing any CUDA._
 - **2.5** Occupancy and latency hiding 🟢 ✨
 - **2.6** The memory wall and HBM
 - **2.7** Thought experiment: designing an LLM processor
+- **2.8** Today's accelerators: Hopper, Blackwell, MI300, TPU and Trainium 🟢
 
 ### M3 · The performance mental model
 
@@ -131,6 +133,7 @@ _Nsight, the PyTorch profiler, and a top-down profiling discipline._
 - **7.3** What kernel time actually measures
 - **7.4** The PyTorch profiler and traces 🟡
 - **7.5** Case study: the 10 missing TFLOPS 🔴
+- **7.6** Is the kernel correct? Sanitizers, tolerances and reward hacks 🔴
 
 ### M8 · Transformer kernels and compilers
 
@@ -147,6 +150,7 @@ _The kernels an LLM actually runs, plus Triton and torch.compile._
 - **8.7** torch.compile and CUDA Graphs 🔴
 - **8.8** Fused QKV + RoPE + KV-cache update 🔴
 - **8.9** Beyond Triton: Helion, CuTe DSL and cuTile 🔴
+- **8.10** Kernel boundaries: launch gaps, PDL and megakernels 🔴
 
 ## Level 3 — Advanced: "How do I build and tune a serving engine?"
 
@@ -165,6 +169,7 @@ _The memory that decides how many users you can serve._
 - **9.7** Sliding windows, attention sinks and eviction 🟡 ✨
 - **9.8** KV beyond HBM: offloading and tiered caches ✨
 - **9.9** No KV cache to grow: linear attention, SSMs and hybrids 🟢
+- **9.10** Long context: ring attention and sparse attention 🟢 ✨
 
 ### M10 · Serving engine internals
 
@@ -181,6 +186,7 @@ _Schedulers, batching and prefix caching inside vLLM and SGLang._
 - **10.7** Lab: deploy a 7–8B model behind an OpenAI-compatible API 🔴
 - **10.8** Lab: build a mini engine (paged KV + continuous batching) 🟡
 - **10.9** Case study: why requests take hours under load 🟢
+- **10.10** Fairness: virtual token counters and multi-tenant scheduling 🟢 ✨
 
 ### M11 · Decoding and sampling
 
@@ -194,6 +200,7 @@ _How the next token is chosen, and how to choose several at once._
 - **11.4** EAGLE- and Medusa-style variants
 - **11.5** When speculation stops paying off: the QPS crossover 🔴
 - **11.6** Structured output: grammars, token masks and XGrammar 🟢 ✨
+- **11.7** Sampling kernels: sorting-free top-k and top-p 🔴
 
 ### M12 · Quantization for inference
 
@@ -221,6 +228,7 @@ _TTFT, ITL, goodput and tail latency, measured honestly._
 - **13.4** Load testing with GuideLLM and vllm bench serve 🔴
 - **13.5** Benchmarking pitfalls and reproducibility
 - **13.6** Determinism and batch invariance 🟡
+- **13.7** AI-written kernels and how benchmarks get gamed 🟢
 
 ## Level 4 — Expert: "How do I run inference at scale?"
 

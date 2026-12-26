@@ -9,6 +9,7 @@ Nsight Systems (`nsys`) and Nsight Compute (`ncu`). Each chapter lists the exact
 | 7.2 | `7.2/tools.cu`, `step_timeline.py`, `top_sass.py` | `nvcc -O2 -arch=native -lineinfo tools.cu -o tools && ./tools` | one program under both profilers: a timeline, NVTX ranges, sectors per request, warp stalls, the per-instruction source view, and a wrong DRAM counter |
 | 7.4 | `7.4/profile_block.py` | `python profile_block.py` | `torch.profiler` on a small GPT stack: prefill, prefill with a hidden `.item()`, and decode; traces for Perfetto |
 | 7.5 | `7.5/mlp.cu`, `clocks.py` | `nvcc -O2 -arch=native -DUSE_CUBLAS mlp.cu -o mlp -lcublas -lcublasLt && ./mlp` | the case study: an FP16 MLP block from 5.9 to 15.9 TFLOP/s in four profiled fixes |
+| 7.6 | `7.6/buggy.cu`, `mutants.py` | `nvcc -O2 -lineinfo -o buggy buggy.cu`, then `compute-sanitizer --tool memcheck ./buggy oob`; `python mutants.py` | three planted memory bugs and the sanitizer that finds them; seven planted matmul bugs and how many each test catches |
 
 **PyTorch for 7.4.** A CUDA build in a virtual environment (the 7.4 lab also runs on a CPU, with CPU-only tables):
 

@@ -1,0 +1,209 @@
+---
+summary: "Top-p sampling is defined with a sort, so everyone implements it with a sort. For a vocabulary of 128,000 tokens and 64 users, that takes 17 milliseconds, longer than many decode steps. This chapter writes a kernel that samples from exactly the same distribution without sorting anything, 19 times faster. It also shows the statistical test that caught a bug in the first version: one wrong token in 200,000."
+duration: 30 min
+objectives:
+  - Explain why sorting is the wrong tool for sampling one token
+  - Prove that rejection sampling with a pivot gives the exact top-p distribution
+  - Write it as a fused Triton kernel and compare it with the sort-based version
+  - Test a sampler statistically
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+After the last layer, the model has a score for each token in the vocabulary, and one of them must be chosen. [11.1](/learn/m11/sampling-strategies) explained the filters. This chapter is about their speed.
+
+**Top-p** keeps the smallest set of most likely tokens whose probabilities add up to $p$, and samples from it. The definition practically dictates the implementation: sort, take a running sum, cut, sample. In PyTorch:
+
+```python
+s, i = probs.sort(-1, descending=True)
+keep = s.cumsum(-1) - s < p                        # the mass before this token is still below p
+token = i.gather(-1, torch.multinomial(s * keep, 1))
+```
+
+It is correct, and wasteful. We order 128,000 numbers to pick **one**. A sort reads and writes the entire array several times, and none of that ordering is used afterwards.
+
+## Do we need the order?
+
+Ask a smaller question. Given *one* token $x$, is it in the top-p set? By definition it is, if the tokens **more likely** than $x$ add up to less than $p$:
+
+$$
+x \in \text{nucleus} \iff \sum_{y:\; p_y > p_x} p_y \;<\; p
+$$
+
+That takes no sort. It is a comparison and a sum: one pass over the array, and a reduction, the thing GPUs do best ([5.1](/learn/m05/reduction-trees)).
+
+So: **draw first, check afterwards.**
+
+1. Draw a token $x$ from the *full* distribution.
+2. Compute the mass of everything more likely than $x$.
+3. If it is less than $p$, accept $x$.
+4. If not, $x$ is outside the set, and so is **everything less likely than $x$**. Exclude all of it and draw again.
+
+This is *rejection sampling*, and the rejected token is the *pivot*. The method is from [FlashInfer's sorting-free samplers](https://flashinfer.ai/2025/03/10/sampling.html), which refine it with two pivots.
+
+### Why it is exact
+
+The accepted token is drawn from the distribution restricted to some set that contains the whole nucleus. *Given* that it lies in the nucleus, each nucleus token $x$ has a probability proportional to $p_x$, which is precisely what top-p sampling asks for. Step 4 removes only tokens outside the nucleus, so it never changes these proportions.
+
+### Why it is fast
+
+The first draw comes from the full distribution, so it lands in the nucleus with a probability of at least $p$. For $p = 0.9$, at least nine of ten draws are accepted immediately. And every rejection throws away part of the tail, so the next one is more likely to succeed.
+
+## The kernel 🔴
+
+`labs/m11/11.7/topp.py` does it in Triton, one program per user. Each round makes three passes over the row:
+
+```python title="labs/m11/11.7/topp.py (excerpt)"
+while (done == 0) & (it < MAX):
+    # pass 1: the mass still in play        total = sum(p where p > low)
+    # pass 2: draw                          tok   = first token whose running sum passes u * total
+    # pass 3: check                         above = sum(p where p > pivot)
+    if (above < top_p) & (tok < V):
+        done = 1
+    elif it < MAX:
+        low = tl.maximum(low, pivot)          # everything up to the pivot is out
+```
+
+There are no intermediate arrays. Only a few scalars survive between passes, so nothing is written to memory except the token itself.
+
+```bash
+python labs/m11/11.7/topp.py        # NVIDIA GPU + Triton
+```
+
+```text title="output, part 2 (RTX 3050 Laptop, on battery)"
+2. time per step, p = 0.9, typical logits
+    vocabulary  batch    softmax       sort   rejection  speedup
+        32,000      1   0.017 ms   0.116 ms    0.030 ms     3.9x
+        32,000     16   0.051 ms   1.135 ms    0.071 ms    16.0x
+        32,000     64   0.242 ms   4.351 ms    0.233 ms    18.6x
+       128,256      1   0.047 ms   0.275 ms    0.100 ms     2.8x
+       128,256     16   0.267 ms   4.396 ms    0.300 ms    14.7x
+       128,256     64   1.057 ms  17.237 ms    0.906 ms    19.0x
+       262,144      1   0.091 ms   0.456 ms    0.194 ms     2.4x
+       262,144     16   0.541 ms   9.186 ms    0.619 ms    14.8x
+```
+
+With 64 users and Llama 3's vocabulary, sorting takes **17.2 ms per step**. The decode step of a small model is shorter than that. The new kernel takes 0.9 ms, less than the softmax before it.
+
+For a single user the gain is only 2–4×, because one program per user leaves most of the GPU empty. For small batches one would split the vocabulary over several blocks.
+
+### It doesn't depend on the text
+
+One might fear that flat distributions, with tens of thousands of candidates, need many rounds:
+
+```text title="output, part 3"
+3. how many draws it takes, V = 128,256, 64 rows
+   logits        p  nucleus size  draws: mean  max       time  vs sort
+   peaked      0.5             4         1.56    6   1.296 ms    13.3x
+   peaked      0.9            99         1.10    3   0.906 ms    19.1x
+   typical     0.9         5,687         1.10    3   0.908 ms    19.2x
+   flat        0.5        20,338         1.72    6   1.423 ms    12.2x
+   flat        0.9        78,339         1.11    3   0.906 ms    19.1x
+   flat       0.99       116,410         1.01    2   0.872 ms    19.9x
+```
+
+The number of draws depends on $p$ and hardly on the shape: 1.1 on average for $p = 0.9$, whether the nucleus has 99 tokens or 78,339. The slowest user decides when the kernel ends, so the *maximum* matters: 3 rounds, or 6 for $p = 0.5$.
+
+<Callout type="insight">
+  An algorithm's definition isn't its implementation. "Sort, sum, cut" explains what top-p means. "Draw, check, repeat" gives the same distribution, and suits a GPU.
+</Callout>
+
+## Testing a sampler
+
+A sampler has no single right answer to compare with. Its *distribution* must be right. So draw many samples from one row and compare the frequencies with the exact values:
+
+```text title="output, part 1"
+1. 2,000,000 samples, V = 1,000, p = 0.9: the nucleus has 53 tokens
+   sort       samples outside the nucleus: 0   distance to the exact distribution: 0.0015
+   rejection  samples outside the nucleus: 0   distance to the exact distribution: 0.0014
+   (an exact sampler has a distance of 0.0014 at this sample size)
+```
+
+The last line is important. Even a perfect sampler doesn't hit the exact frequencies, because samples are random. 0.0014 is what perfection looks like with two million samples, and our kernel is at that level.
+
+**The first version of this kernel failed the test.** Of 200,000 samples, *one* was outside the nucleus. Everything else looked perfect, and it would have been easy to call it rounding. This is what had happened:
+
+```python
+here  = (run > target) & (run - p <= target)
+pivot = max(p   where here)          # the probability of the drawn token
+tok   = max(idx where here)          # the index of the drawn token
+```
+
+A running sum computed in parallel isn't perfectly monotonic. Rarely, *two* neighbouring tokens satisfy `here`. The two maxima can then come from **different tokens**: the check uses the probability of a likely one, and the kernel returns the index of an unlikely one. The fix is to find the index first, and then load the probability *of that index*.
+
+At one in 200,000 tokens, a busy service would emit such a token every few seconds. Nobody could have traced it back.
+
+## In a real engine
+
+- **Fuse the softmax.** The probabilities needn't be written to memory at all. [FlashSampling](https://arxiv.org/abs/2603.15854) goes further and fuses sampling into the final matmul, so even the logits are never stored.
+- **Top-k** works the same way: count the tokens above the pivot in place of summing them. **Min-p** is easier still, because the threshold is known after one pass.
+- **Combined filters** become combined checks on the same pivot.
+- **Greedy decoding** is one argmax. If all your traffic runs at temperature 0, you don't need any of this.
+- **Random numbers** need care. For reproducible output, derive them from the request's seed and the position of the token, and not from a shared generator whose state depends on the batch.
+
+First check that it matters. Multiply the sampling time by the number of steps: at batch 1, 0.3 ms next to a 20 ms decode step is not your problem.
+
+<Callout type="note" title="Exercises">
+  1. Change the check so that the kernel does top-k: accept if fewer than $k$ tokens are above the pivot. How many draws does $k = 1$ need on flat logits, and why?
+  2. Put the bug back in. How many samples do you need before the test finds it reliably?
+  3. Move the softmax into the kernel. How much time does it save at batch 64?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Section 2, sampling: FlashInfer's sorting-free kernels, FlashSampling and DeepSelect." />
+  <SourceCard id="CUDA100" note="Days 68, 75, 79 and 81: sampling kernels." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'How can you tell whether a single token belongs to the top-p set without sorting?',
+      options: [
+        'Compare its probability with p',
+        'Add up the probabilities of all tokens that are more likely, and check whether the sum is below p',
+        'Check whether it is among the first 100',
+        'It is impossible',
+      ],
+      answer: 1,
+      explain: 'One comparison and one sum over the vocabulary.',
+    },
+    {
+      q: 'A drawn token is rejected. What else can be excluded?',
+      options: [
+        'Nothing',
+        'All tokens that are equally or less likely, since they are outside the set too',
+        'All tokens that are more likely',
+        'Half of the vocabulary at random',
+      ],
+      answer: 1,
+      explain: 'If the mass above x is already at least p, the same holds for every token below x.',
+    },
+    {
+      q: 'Why does the number of draws depend mainly on p and not on the size of the nucleus?',
+      options: [
+        'The vocabulary is fixed',
+        'The nucleus holds at least a share p of the probability, however many tokens it has, so a draw is accepted at least that often',
+        'The kernel stops after 3 draws',
+        'Large sets are sorted in advance',
+      ],
+      answer: 1,
+      explain: 'For p = 0.9, at least 90% of first draws succeed, with 99 candidates or with 78,339.',
+    },
+    {
+      q: 'One in 200,000 samples was outside the allowed set. Why wasn\'t it dismissed as rounding?',
+      options: [
+        'Rounding can\'t happen on GPUs',
+        'An exact sampler never leaves the set, so a single violation proves a bug, however rare',
+        'The test was too strict',
+        'It was dismissed',
+      ],
+      answer: 1,
+      explain: 'Frequencies may fluctuate. Impossible outcomes may not occur at all.',
+    },
+  ]}
+/>

@@ -8,6 +8,7 @@
 | 9.5 | `9.5/split_kv.cu` | `nvcc -O2 -arch=native split_kv.cu -o split_kv && ./split_kv` | CUDA | decode attention for MHA and GQA, one block per KV head vs split-KV |
 | 9.6 | `9.6/kv_quant.py`, `kv_decode.cu` | `python kv_quant.py`; `nvcc -O2 -arch=native kv_decode.cu -o kv_decode && ./kv_decode` | PyTorch + SmolLM2; CUDA | FP8 / INT8 / INT4 / INT2 caches on a real model; decode speed with INT8 and FP8 caches on sm_86 |
 | 9.7 | `9.7/sinks.py` | `python sinks.py` | PyTorch + SmolLM2 | sliding windows, attention sinks and a control, on a real model |
+| 9.10 | `9.10/sparse.py` | `python sparse.py` | NumPy; PyTorch + SmolLM2 for part 2 | ring attention, checked against ordinary attention; a real model reading 4–33% of its context |
 
 **A real model.** `smollm.py` runs [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct), a small Llama
 (30 layers, GQA with 9 query heads and 3 KV heads, RoPE), in about 100 lines of PyTorch, with hooks that the 9.6 and 9.7 labs use to

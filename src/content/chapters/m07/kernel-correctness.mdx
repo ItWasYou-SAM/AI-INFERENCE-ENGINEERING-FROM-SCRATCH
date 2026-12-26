@@ -1,0 +1,201 @@
+---
+summary: "A fast kernel that returns wrong numbers is worthless, and wrong kernels are surprisingly good at looking right. This chapter plants three bugs and catches them with compute-sanitizer, including one that disappears whenever you look for it. Then it tests the tests: seven realistic bugs in a matrix multiply, and three correctness checks that find one, three and all seven of them."
+duration: 35 min
+objectives:
+  - Use compute-sanitizer to find out-of-bounds accesses, races and uninitialized reads
+  - Explain why a kernel with a memory bug can produce correct output
+  - Derive a tolerance from the arithmetic instead of guessing it
+  - Measure how good a correctness test is by planting bugs
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Optimization creates bugs. You tile a loop and forget the last partial tile. You remove a barrier that seemed unnecessary. You accumulate in FP16 because it's faster. The kernel still runs, and the output still looks like numbers.
+
+A model makes it worse, because it **hides** errors. Slightly wrong attention gives slightly odd text, and nobody files a bug report about slightly odd text.
+
+There are two separate questions, with different tools:
+
+1. Does the kernel access memory legally? → a **sanitizer**
+2. Does it compute the right values? → a **test** with a well-chosen tolerance
+
+## Part 1: three bugs, three tools 🔴
+
+`labs/m07/7.6/buggy.cu` contains three broken kernels: a stencil that reads one element before and one after its array, a reversal through shared memory without a barrier, and a sum into memory that was never set to zero.
+
+```bash
+nvcc -O2 -lineinfo -o buggy labs/m07/7.6/buggy.cu
+./buggy oob; ./buggy race; ./buggy uninit
+```
+
+```text title="output, run normally"
+oob: 0 wrong values, last error: no error
+race: 248 wrong values, last error: no error
+uninit: 0 wrong values, last error: no error
+```
+
+**Two of the three pass.** The out-of-bounds read hits a neighbouring address that happens to be mapped. The uninitialized memory happens to contain zeros, because the driver gave us a fresh page. Both would fail one day, on another machine, in the middle of something important.
+
+**compute-sanitizer** ships with the CUDA toolkit. It runs your unmodified program and checks every memory access:
+
+```bash
+compute-sanitizer --tool memcheck  ./buggy oob
+compute-sanitizer --tool racecheck ./buggy race
+compute-sanitizer --tool initcheck ./buggy uninit
+```
+
+```text title="output (shortened)"
+========= Invalid __global__ read of size 4 bytes
+=========     at stencil_oob(const float *, float *, int)+0xa0 in buggy.cu:17
+=========     by thread (0,0,0) in block (0,0,0)
+=========     Access to 0x100097ffffc is out of bounds
+=========     and is 4 bytes before the nearest allocation at 0x10009800000 of size 4,096 bytes
+
+========= Error: Race reported between Write access at void reverse<(bool)0>(const float *, float *)+0xa0 in buggy.cu:29
+=========     and Read access at void reverse<(bool)0>(const float *, float *)+0xb0 in buggy.cu:31 [4096 hazards]
+race: 0 wrong values, last error: no error
+
+========= Uninitialized __global__ memory read of size 4 bytes
+=========     at add_into(const float *, float *, int)+0xb0 in buggy.cu:37
+```
+
+It names the line, the thread and the distance to the nearest allocation. `-lineinfo` is what gives you the line numbers, and it doesn't change the generated code.
+
+Look closely at the race. Under the sanitizer, the program reports **0 wrong values**, while it had 248 without it. The tool slows the threads down, the timing changes, and the bug no longer *happens*. The sanitizer still reports it, because it doesn't look at the result. It looks for two threads that touch the same location without a barrier between them.
+
+<Callout type="insight">
+  You can't find a race by checking the output. A correct result only tells you that the timing was lucky this time. Check the accesses, not the answer.
+</Callout>
+
+What each tool covers:
+
+| Tool | Finds | Doesn't find |
+|---|---|---|
+| `memcheck` | out-of-bounds and misaligned accesses, leaks | accesses that land inside *another* valid allocation of yours |
+| `racecheck` | races in **shared** memory | races in global memory |
+| `initcheck` | reads of global memory that was never written | wrong values |
+| `synccheck` | illegal use of `__syncthreads()` | missing barriers |
+
+The first gap matters with PyTorch, which takes one large allocation from the driver and hands out pieces of it. An overrun into the next tensor is legal as far as the tool can see. Run with `PYTORCH_NO_CUDA_MEMORY_CACHING=1` to give each tensor its own allocation. Expect everything to run much slower under any of these tools, so use small inputs.
+
+## Part 2: is the answer right?
+
+A fast kernel almost never matches a reference bit for bit, because it adds in a different order ([13.6](/learn/m13/determinism-batch-invariance)). So you compare with a **tolerance**. If it is too tight, correct kernels fail. If it is too loose, wrong ones pass. Most people pick a number that makes the test pass, which is exactly backwards.
+
+How do you know whether your test is any good? **Break the kernel on purpose, and see whether the test notices.** This is called mutation testing. A [recent paper](https://arxiv.org/abs/2609.22220) in the reading list proposes it as a measure for GPU kernel tests.
+
+`labs/m07/7.6/mutants.py` has seven realistic bugs in a matrix multiply, and three tests:
+
+- **loose**: one friendly shape, small random values, an absolute tolerance of 0.01. This is what gets written in a hurry.
+- **usual**: normally distributed values, plus a relative tolerance of 1%.
+- **strict**: several shapes, several value ranges, a NaN, and a tolerance derived from the arithmetic.
+
+```bash
+python labs/m07/7.6/mutants.py       # GPU optional
+```
+
+```text title="output"
+                      loose    usual   strict
+correct kernel         pass     pass     pass
+drop_tail            MISSED   MISSED   caught
+no_edge_rows         MISSED   MISSED   caught
+fp16_accumulate      MISSED   MISSED   caught
+swapped              caught   caught   caught
+nan_to_zero          MISSED   MISSED   caught
+constant_zero        MISSED   caught   caught
+skip_small           MISSED   caught   caught
+bugs caught          1 of 7   3 of 7   7 of 7
+```
+
+The loose test accepts a kernel that **returns all zeros**. With inputs around 0.01, the true results are around 0.002, so zero is within the tolerance. The usual test looks respectable and misses more than half.
+
+What made the difference:
+
+- **Shapes that don't divide evenly.** 65 × 129 × 67 catches `drop_tail` and `no_edge_rows`. Tiling bugs live at the edges, and a 256 × 256 matrix has no edges.
+- **Values with a non-zero mean.** Sums of random values around zero stay small. Values around 1 make the sum grow with $K$, and then `fp16_accumulate` loses precision visibly.
+- **A NaN.** A kernel that turns NaN into zero hides errors made elsewhere.
+- **A tolerance with a reason.**
+
+### Where the tolerance comes from
+
+For $y = \sum_k a_k b_k$, accumulated in FP32 and stored in FP16, the error has two parts. Each addition rounds by at most $2^{-24}$ of the running sum, and the final conversion rounds by $2^{-11}$ of the result:
+
+$$
+|\text{error}| \;\le\; K \cdot 2^{-24} \sum_k |a_k b_k| \;+\; 2^{-11}\,|y|
+$$
+
+This gives a separate limit **for every element**, computed from the inputs. It is tight where the numbers are small and generous where large terms cancel, which is where honest kernels really do differ. The lab allows twice this bound, and compares against a reference in FP64.
+
+Don't compare with another FP16 kernel. If both share a mistake, they agree.
+
+## When someone wants to fool you
+
+Sometimes a kernel's author, human or AI, is rewarded for passing the test and being fast. The GPU MODE community described such a case in a [postmortem](https://www.gpumode.com/news/reward-hacking-nvfp4) of a kernel competition. The evaluator checked correctness and measured speed in *separate* runs, and a submission behaved differently in each. No tolerance helps against that. The check and the measurement have to be the same run. [13.7](/learn/m13/ai-generated-kernels) builds an evaluator that holds up.
+
+## A routine
+
+1. Run `memcheck`, `racecheck` and `initcheck` once on every new kernel, with small inputs.
+2. Test at least one shape that doesn't divide by any tile size, and the shape 1.
+3. Compute the tolerance from the arithmetic.
+4. Plant three bugs that you could plausibly make. If the test misses one, fix the test.
+5. Only then optimize. Rerun all of it after each change.
+
+<Callout type="note" title="Exercises">
+  1. Add a mutant that is wrong only when $M > 512$. Does the strict test catch it? What does this say about choosing shapes?
+  2. Set the strict test's tolerance to half the bound. Does the correct kernel still pass, on your GPU and on the CPU?
+  3. Run `racecheck` on the shared-memory kernels from [4.4](/learn/m04/shared-memory-syncthreads) after removing one `__syncthreads()`.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Section 3, correctness and verification: sanitizers, equivalence checking and mutation analysis." />
+  <SourceCard id="BGE" note="Race conditions and correctness in CUDA." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'The kernel with a race gave 248 wrong values normally and 0 under racecheck. What does that mean?',
+      options: [
+        'The sanitizer fixed the bug',
+        'The tool changed the timing, so the race didn\'t cause damage in that run. The bug is still there, and it was still reported',
+        'The first result was a measurement error',
+        'The GPU was cold',
+      ],
+      answer: 1,
+      explain: 'racecheck reports unsynchronized accesses, whatever the output looks like.',
+    },
+    {
+      q: 'Why did a test with an absolute tolerance of 0.01 accept a kernel that returns only zeros?',
+      options: [
+        'Zero is always correct',
+        'The inputs were so small that the true results were below the tolerance',
+        'The test never ran',
+        'FP16 rounds to zero',
+      ],
+      answer: 1,
+      explain: 'A fixed tolerance means nothing without knowing the size of the values.',
+    },
+    {
+      q: 'Which input shape is most likely to expose a bug in a kernel with 64 × 64 tiles?',
+      options: ['64 × 64', '256 × 256', '65 × 129', '1024 × 1024'],
+      answer: 2,
+      explain: 'Partial tiles at the edges are where tiling goes wrong.',
+    },
+    {
+      q: 'You use compute-sanitizer on a PyTorch program, and it doesn\'t find an overrun that you know exists. Why?',
+      options: [
+        'PyTorch has no bugs',
+        'PyTorch hands out pieces of one large allocation, so the overrun lands in memory that is valid for the driver',
+        'The sanitizer only supports C',
+        'The overrun is too small',
+      ],
+      answer: 1,
+      explain: 'Turn off PyTorch\'s memory caching for the check, so that each tensor is an allocation of its own.',
+    },
+  ]}
+/>

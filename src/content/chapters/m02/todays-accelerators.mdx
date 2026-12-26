@@ -1,0 +1,141 @@
+---
+summary: "You know why GPUs look the way they do. This chapter puts the ideas on real chips: how to read a data sheet, and what each number means for a language model. It covers the traps in the fine print, such as FLOP/s that only exist for matrices full of zeros, and shows that eight accelerators from four companies, built in very different ways, ended up with nearly the same balance."
+duration: 25 min
+objectives:
+  - Find the three numbers that matter for inference in any accelerator's data sheet
+  - Spot sparse, low-precision and two-way figures that make a chip look faster
+  - Turn capacity, bandwidth and FLOP/s into chips needed, a speed limit and a batch size
+  - Describe in one sentence each how GPUs, TPUs and Trainium organize their compute
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+The last seven chapters explained the pressures that shape an AI chip: many simple cores, wide memory, and data movement that costs more than arithmetic. [2.7](/learn/m02/designing-an-llm-processor) let you design one on paper. Now let's look at what the companies actually built.
+
+## Three numbers
+
+A data sheet has a hundred lines. For running a language model, start with three:
+
+| Number | Unit | It decides |
+|---|---|---|
+| **Memory capacity** | GB | whether the model fits, and how many users' conversations fit next to it |
+| **Memory bandwidth** | TB/s | how fast *one* user gets tokens, since every token reads all the weights |
+| **Peak compute** | FLOP/s | how many users can share those reads before the arithmetic becomes the limit |
+
+Dividing the third by the second gives the **ridge**: how many operations the chip can do for every byte it reads. [3.3](/learn/m03/roofline) builds a whole method on it.
+
+## Reading the fine print
+
+**The asterisk.** [NVIDIA's H100 page](https://www.nvidia.com/en-us/data-center/h100/) lists 3,958 teraFLOPS for FP8, with an asterisk: *with sparsity*. That is the rate for matrices in which half of the values are zeros in a prescribed pattern. The weights of ordinary language models don't look like that. For normal, *dense* math the number is half: **1,979**. AMD lists both values on separate lines. When you compare two chips, compare dense with dense.
+
+**The precision.** FLOP/s double each time the numbers get half as wide: FP16, FP8, FP4. A chip that is "twice as fast" may simply be quoted at a lower precision. Compare at the precision you will use.
+
+**Peak.** These are the speeds the hardware can't exceed. Good kernels reach 70–90% of the bandwidth and often much less of the compute.
+
+**Memory units.** Vendors count in GB ($10^9$ bytes) or GiB ($2^{30}$ bytes), a difference of 7%. Usable memory is also a little less than the number on the box.
+
+## Lab: from data sheet to language model 🟢
+
+`labs/m02/2.8/chips.py` takes published dense peak numbers and answers four questions about a 70B model:
+
+```bash
+python labs/m02/2.8/chips.py
+```
+
+```text title="output"
+70.6 B parameters at 8 bits = 71 GB of weights; 4,000 tokens of context per user
+
+                             ridge     one user   chips   users per chip  batch to fill
+                         FLOP/byte   tok/s, max  to fit      (by memory)    the compute
+NVIDIA H100 SXM                591           95       2               56            295
+NVIDIA H200                    412           68       1               86            206
+NVIDIA B200                    562          113       1              139            281
+AMD Instinct MI300X            492           75       1              156            246
+AMD Instinct MI355X            625          113       1              288            312
+Google TPU v7                  626          104       1              156            313
+AWS Trainium2                  421           42       1               34            211
+AWS Trainium3                  510           69       1               90            255
+```
+
+- **One user, tokens per second**: bandwidth divided by the size of the weights. With 8 TB/s and 71 GB, no software can exceed 113 tokens per second for a single user on one chip. (The H100 has two chips' bandwidth here, because the model needs two.)
+- **Chips to fit**: capacity decides. The H100 and the H200 have the same compute. The H200's larger and faster memory turns two chips into one.
+- **Users per chip**: what is left after the weights, divided by the size of one conversation. The MI355X leads because it has the most memory.
+- **Batch to fill the compute**: how many users have to share a step before arithmetic is the limit. For every chip in the table, it is **more than 200**.
+
+Compare the last two columns. On every one of these chips, memory runs out before the batch is large enough to keep the compute busy. That sentence explains much of this course: why people quantize ([Module 12](/learn/m12/number-formats)), shrink the KV cache ([Module 9](/learn/m09/kv-cache-size)) and share prefixes.
+
+<Callout type="insight">
+  Look at the ridge column: 412 to 626. Four companies with different designs arrived within a factor of 1.5 of each other. The balance is set by what memory costs, not by taste.
+</Callout>
+
+## The same problem, solved four ways
+
+**NVIDIA** (Hopper: H100, H200; Blackwell: B200). About 130–150 *streaming multiprocessors*, each running thousands of threads. The programmer writes code for one thread. Matrix math happens in tensor cores inside each multiprocessor. Everything you learned in this module describes this design.
+
+**AMD** (MI300X, MI355X). The same idea with other names: compute units, wavefronts, and local data share. The chip is built from many small dies on a common base, which helps to place more memory stacks around it. That is where the large capacity comes from.
+
+**Google TPU** (v7, "Ironwood"). A few very large matrix units, called *systolic arrays*, in place of many small cores. Numbers flow through a grid of multipliers from one cell to the next, so an operand that has been read once is used many times. There are no threads to program: a compiler plans every movement ahead. This works very well for regular work and less well for irregular work. TPUs are also designed to be
+connected, with up to [9,216 chips in one pod](https://docs.cloud.google.com/tpu/docs/tpu7x).
+
+**AWS Trainium** (2 and 3). A small number of large *NeuronCores* (8 on Trainium2), each with a systolic matrix engine, a vector engine, and its own SRAM that software manages explicitly. According to the [architecture guide](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/guides/architecture/trainium2_arch.html), one core does 158 dense FP8 teraFLOPS. There is no cache that guesses what you need next. The kernel author moves every block.
+
+One axis runs through all four: **how much does the hardware decide at run time, and how much does the software decide in advance?** GPUs schedule threads dynamically and hide memory latency with them ([2.5](/learn/m02/occupancy-latency-hiding)). TPUs and Trainium remove that machinery, spend the area on multipliers, and rely on the compiler.
+
+## What the table can't tell you
+
+- **Software.** A chip with 20% more bandwidth and an attention kernel that reaches half of it loses.
+- **The links between chips**, once a model needs more than one ([14.6](/learn/m14/interconnects)).
+- **Price and availability**, which change monthly and can outweigh all the rest ([16.1](/learn/m16/cost-per-million-tokens)).
+
+[16.7](/learn/m16/hardware-beyond-nvidia) comes back to these chips at the end of the course, with the question of when to move a real service to one.
+
+<Callout type="note" title="Exercises">
+  1. Run the lab with `--params 8 --bits 16 --kv 131`. Which chips are now limited by compute before they run out of memory?
+  2. Find a newer accelerator's data sheet. Add a row. Did you have to halve any number, and why?
+  3. A startup announces a chip with 10 PFLOP/s of FP8 and 2 TB/s of memory bandwidth. Compute its ridge. For which part of inference would it be good?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Section 6, current hardware: the architecture guides behind this chapter." />
+  <SourceCard id="BGE" note="Phase 1: the first principles that these designs follow." />
+  <SourceCard id="FREGLY" note="GPU architecture chapters: Hopper and Blackwell." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A data sheet says "4,000 TFLOPS FP8*", with "*with sparsity". What should you use for an ordinary language model?',
+      options: ['4,000', 'About 2,000, the dense rate', '8,000', '1,000'],
+      answer: 1,
+      explain: 'The sparse figure assumes that half of the values are zeros in a fixed pattern. Ordinary weights are dense.',
+    },
+    {
+      q: 'Which number limits how fast a single user can receive tokens from a large model?',
+      options: ['Memory capacity', 'Memory bandwidth', 'Peak FLOP/s', 'The number of cores'],
+      answer: 1,
+      explain: 'Every token reads all the weights once, so tokens/s ≤ bandwidth ÷ weight size.',
+    },
+    {
+      q: 'The H100 and the H200 have the same peak compute. Why does a 70B FP8 model need two H100s but only one H200?',
+      options: ['The H200 is newer', 'The H200 has 141 GB of memory, against 80 GB', 'The H200 uses sparsity', 'The H100 can\'t run FP8'],
+      answer: 1,
+      explain: '71 GB of weights leave almost no room for KV cache in 80 GB.',
+    },
+    {
+      q: 'What is the main difference between a GPU and a TPU in how work is organized?',
+      options: [
+        'TPUs have no memory',
+        'GPUs run many threads that the hardware schedules, while TPUs use a few large matrix units whose data movement a compiler plans in advance',
+        'GPUs can\'t multiply matrices',
+        'TPUs only do training',
+      ],
+      answer: 1,
+      explain: 'Dynamic scheduling against static planning. Both aim to keep the multipliers fed.',
+    },
+  ]}
+/>

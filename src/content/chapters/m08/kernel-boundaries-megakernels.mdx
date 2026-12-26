@@ -1,0 +1,179 @@
+---
+summary: "Between two kernels, the GPU does nothing useful: one drains, the next has to start. For big kernels nobody notices. In a decode step on a small batch, there are hundreds of tiny ones. This chapter measures the cost of a boundary launched four ways, from 4.8 microseconds down to 1.0, builds a small megakernel with its own barrier, and finds out why even that isn't free."
+duration: 30 min
+objectives:
+  - Measure the cost of a kernel boundary with synchronous, asynchronous and graph launches
+  - Explain what programmatic dependent launch and megakernels remove from it
+  - Write a barrier between blocks inside one kernel, and say when it deadlocks
+  - Decide from kernel durations whether boundaries are worth attacking
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+A decode step is a chain of kernels, each needing the output of the one before. [8.7](/learn/m08/torch-compile-cuda-graphs) removed most of the CPU's cost of launching them. This chapter is about what remains on the GPU itself.
+
+At a boundary between two dependent kernels:
+
+1. **The tail drains.** The last blocks of kernel A are still running, and the other SMs have already finished. They wait.
+2. **The barrier.** The GPU makes sure that everything A wrote is visible.
+3. **The launch.** The next kernel's arguments and code are set up, and its blocks are sent to the SMs.
+4. **The ramp.** The new blocks issue their first loads, and hundreds of cycles pass before data arrives.
+
+During all of that, the memory bus moves nothing. In a bandwidth-bound step that is pure loss.
+
+## Lab: four ways to run 64 steps 🔴
+
+`labs/m08/8.10/boundaries.cu` runs a chain of 64 dependent steps. Each block reads a chunk that a *different* block wrote in the previous step, so no step may start early. It does so in four ways:
+
+- **sync each**: launch, wait on the CPU, launch the next;
+- **async**: queue all 64 at once;
+- **CUDA graph**: record the chain once, replay it with one call;
+- **megakernel**: one single launch, with the 64 steps in a loop inside the kernel.
+
+```bash
+nvcc -O3 -o boundaries labs/m08/8.10/boundaries.cu && ./boundaries
+```
+
+```text title="output (on battery)"
+NVIDIA GeForce RTX 3050 6GB Laptop GPU, 20 SMs: 64 dependent steps, microseconds per step
+
+  elements    sync each        async   CUDA graph   megakernel
+      1024         4.79         1.88         1.17         1.02
+      4096         4.83         1.90         1.20         1.04
+     16384         5.03         2.20         1.50         1.18
+     65536         5.70         2.84         2.13         1.86
+    262144        18.74        15.49        14.32        14.07
+   1048576        75.70        72.59        71.59        71.40
+   4194304       296.77       293.89       292.74       292.52
+```
+
+In the first row there is almost no work, so the time *is* the boundary:
+
+- **4.8 µs** if the CPU waits for each kernel.
+- **1.9 µs** when queued. This one is set by how fast the CPU can launch.
+- **1.2 µs** in a graph. The CPU is out of the picture, and this is roughly the GPU's own cost of ending one kernel and starting the next.
+- **1.0 µs** in the megakernel.
+
+In the last row, a step takes 293 µs and all four are the same. **Boundaries matter only when kernels are short.** At 65,536 elements (a 2 µs step), the choice between async and megakernel is worth 35%. At a million, it's worth 2%.
+
+### Why isn't the megakernel free?
+
+There is no launch inside it. But the steps still depend on each other, so all blocks have to meet between them. The kernel has to bring its own barrier:
+
+```cpp title="labs/m08/8.10/boundaries.cu (excerpt)"
+work(s & 1 ? b : a, s & 1 ? a : b, n, shift, gridDim.x);
+__syncthreads();
+if (threadIdx.x == 0) {
+  __threadfence();                                                // my results are visible before I report in
+  atomicAdd(counter, 1u);
+  while (*(volatile unsigned*)counter < (s + 1) * gridDim.x) {}   // wait for everyone else
+  __threadfence();
+}
+__syncthreads();
+```
+
+One atomic counter in global memory, and everyone polls it. That round trip through the memory system costs about a microsecond, nearly as much as a kernel launch.
+
+So putting everything into one kernel gains little **if you keep the global barriers**. The real gain comes from *removing* them.
+
+<Callout type="warning" title="How to hang a GPU">
+  This barrier works only if **every block is running at the same time**. If the grid is larger than the GPU can hold, the resident blocks wait for blocks that can't start until a resident one ends. That is a deadlock. The lab limits the grid to 4 blocks of 256 threads per SM for this reason. CUDA doesn't guarantee that blocks run concurrently, unless you ask for a cooperative launch.
+</Callout>
+
+## Removing the barrier
+
+Three techniques, in order of ambition:
+
+**Fuse operations that need no barrier.** If step 2 only needs the values that the same block just computed, keep them in registers and go on. Softmax in [5.7](/learn/m05/softmax-kernels) and the fused QKV kernel in [8.8](/learn/m08/fused-qkv-rope-kv) work like this. Always do this first.
+
+**Programmatic dependent launch (PDL).** On Hopper and newer, kernel B may be launched *before* A has finished. B sets itself up, loads its arguments and prefetches weights, and then waits on the device for A's data. The launch and the ramp overlap with A's tail. This needs new instructions, so our Ampere GPU can't show it. [NVIDIA's guide](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html) describes them.
+
+**Megakernels with fine-grained dependencies.** Replace the global barrier with many small ones. A block that processes tiles 0–7 of the MLP needs only the matching tiles of the attention output, and not all of them. So give each group of tiles its own counter, and let the memory-heavy parts of the next layer start loading while the current one finishes. Stanford's
+[Look Ma, No Bubbles](https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles) runs the whole forward pass of Llama-1B in this way as one kernel. The [MPK paper](https://www.usenix.org/conference/osdi26/presentation/cheng) (OSDI 2026) has a compiler generate such kernels from a tensor program.
+
+<Callout type="insight">
+  A megakernel isn't fast because it is one launch. It is fast because it can replace "everyone waits for everyone" with "this tile waits for that tile".
+</Callout>
+
+## When is it worth it?
+
+Estimate before you build. A decode step with 300 kernels and 1.2 µs per boundary loses about 0.36 ms:
+
+| Decode step takes | Lost to boundaries | Then |
+|---|---|---|
+| 1 ms (1B model, batch 1, fast GPU) | 36% | a megakernel is worth thinking about |
+| 10 ms (8B, moderate batch) | 4% | use CUDA Graphs and fuse the obvious |
+| 50 ms (70B, large batch) | under 1% | look elsewhere |
+
+Low-latency serving of small models is where this matters, and a draft model for speculation ([11.3](/learn/m11/speculative-decoding)) is a good example. SGLang has a [low-latency mode](https://www.lmsys.org/blog/2026-10-18-sglang-low-latency-mode/) that uses such fused kernels in production.
+
+The cost is flexibility. A megakernel is built for one model, one GPU and a narrow range of batch sizes. It's hard to profile, because a profiler sees only a single kernel, and hard to debug.
+
+<Callout type="note" title="Not measured here">
+  PDL and real megakernels need a Hopper or newer GPU. The measurements are an open contribution: see [issue #31](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues/31).
+</Callout>
+
+<Callout type="note" title="Exercises">
+  1. Replace the single counter by one counter per block, so that a block waits only for the block whose chunk it reads. How does the first row change?
+  2. Double the number of blocks per SM until the megakernel hangs. (Save your work first. The driver may take a while to recover.) What is the limit on your GPU, and what sets it?
+  3. Profile one decode step of the mini engine from [10.8](/learn/m10/mini-engine). How many kernels does it launch, and what is their median duration? Which row of the lab's table are you in?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Section 2, kernel boundaries and megakernels." />
+  <SourceCard id="FREGLY" note="Asynchronous execution and CUDA Graphs." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the lab, all four methods took the same time at 4 million elements. Why?',
+      options: [
+        'The GPU was throttled',
+        'Each step takes 293 µs, so a boundary of 1 to 5 µs hardly matters',
+        'Graphs are disabled for large sizes',
+        'The CPU became the bottleneck',
+      ],
+      answer: 1,
+      explain: 'The cost of a boundary is roughly fixed. It only matters relative to the length of the kernel.',
+    },
+    {
+      q: 'Why was the lab\'s megakernel only slightly faster than a CUDA graph?',
+      options: [
+        'It used more memory',
+        'It kept a global barrier between steps, and that costs about as much as a launch',
+        'It ran on fewer SMs',
+        'Megakernels are always slow',
+      ],
+      answer: 1,
+      explain: 'The big gains come from replacing global barriers with dependencies between tiles.',
+    },
+    {
+      q: 'When does a barrier between blocks inside a kernel deadlock?',
+      options: [
+        'When the grid has an odd number of blocks',
+        'When some blocks can\'t start until others finish, and those are waiting for them',
+        'When the counter is in shared memory',
+        'Never',
+      ],
+      answer: 1,
+      explain: 'All blocks must be resident at the same time.',
+    },
+    {
+      q: 'What does programmatic dependent launch overlap?',
+      options: [
+        'Two independent streams',
+        'The start-up of the next kernel with the end of the current one',
+        'Prefill and decode',
+        'CPU and GPU memory copies',
+      ],
+      answer: 1,
+      explain: 'The next kernel launches early, prepares and prefetches, then waits on the device for the data it needs.',
+    },
+  ]}
+/>

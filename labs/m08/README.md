@@ -14,6 +14,7 @@ except `8.5/flash.py`, which is NumPy and runs on any laptop.
 | 8.6 | `8.6/triton_kernels.py` | `python triton_kernels.py` | softmax, fused add + RMSNorm, an autotuned matmul and causal FlashAttention in Triton, against PyTorch and cuBLAS |
 | 8.7 | `8.7/compile_graphs.py` | `python compile_graphs.py` | the 7.4 model under eager, `torch.compile`, `mode="reduce-overhead"` and a hand-captured CUDA Graph, at two model sizes |
 | 8.8 | `8.8/fused_qkv.cu` | `nvcc -O2 -arch=native -DUSE_CUBLAS fused_qkv.cu -o fused_qkv -lcublas && ./fused_qkv` | the decode epilogue after the QKV GEMM (RoPE on q and k, k and v into the KV cache) as four kernels and as one |
+| 8.10 | `8.10/boundaries.cu` | `nvcc -O3 -o boundaries boundaries.cu && ./boundaries` | the cost of a kernel boundary: synchronous, queued, CUDA graph, and a megakernel with its own barrier |
 
 **PyTorch** for 8.5–8.7: see the [Module 7 README](../m07/README.md). 8.7 imports the model from `labs/m07/7.4/profile_block.py`.
 

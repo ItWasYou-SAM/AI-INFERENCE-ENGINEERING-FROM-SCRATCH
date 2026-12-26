@@ -1,0 +1,183 @@
+---
+summary: "One customer sends twelve times more requests than the others. With first come, first served, everyone waits 37 seconds behind them. A request limit protects the others, and turns away work that the server had room for. This chapter implements a third option, the virtual token counter, which serves whoever has received the least so far. The quiet tenants wait 0.16 seconds, and nobody is refused."
+duration: 25 min
+objectives:
+  - Explain why first come, first served lets one tenant block all others
+  - Say why fairness for LLMs is counted in tokens and not in requests
+  - Implement a virtual token counter, including the rule for tenants that return after a pause
+  - Compare rate limits, fair scheduling and priorities, and choose one
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Figure from '../../../components/ui/Figure.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import FairQueue from '../../../components/viz/FairQueue.tsx';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+The scheduler from [10.2](/learn/m10/scheduler) admits requests in the order of their arrival. That is fair to *requests*. But a service has *customers*, and one of them can own nearly all of the queue.
+
+Say that tenant C starts a batch job and sends 1,000 requests at once. The next request of tenant A is number 1,001. A has done nothing wrong, and waits for all of C's work.
+
+## What is a fair share?
+
+For a web server you might take turns: one request from A, one from B, one from C. For LLMs, that isn't enough, because requests aren't equal. If A sends 100-token chats and C sends 20,000-token documents, taking turns gives C two hundred times more of the GPU.
+
+So count the **service** each tenant receives, in tokens. Output tokens cost more than input tokens ([16.1](/learn/m16/cost-per-million-tokens)), and get a higher weight:
+
+$$
+\text{service} = w_{\text{in}} \times \text{input tokens} + w_{\text{out}} \times \text{output tokens}, \qquad \text{for example } w_{\text{in}} = 1,\; w_{\text{out}} = 2
+$$
+
+A second difficulty is specific to LLMs: **you don't know the cost in advance.** Operating systems have shared processors fairly for decades, but they can interrupt a program at any time. Here, the length of the answer is unknown until it ends.
+
+## The virtual token counter
+
+The [VTC scheduler](https://arxiv.org/abs/2401.00588) (Sheng et al., OSDI 2024) deals with that by counting as it goes. The rules fit on a napkin:
+
+1. Each tenant has a **counter** of the service received so far.
+2. When there is room in the batch, admit a request from the **waiting tenant with the smallest counter**.
+3. Add the input tokens when a request is admitted, and each output token **when it is generated**.
+4. When a tenant returns after being idle, **raise** its counter to the smallest counter among the active tenants.
+
+Rule 4 is easy to forget, and the system is unusable without it. A tenant that was away all night has a tiny counter. Without the rule, it would be entitled to all the service it "missed", and could block everyone else for hours. Fairness applies to those who are here *now*. Unused time isn't saved up.
+
+Note what is *not* here: no quotas and no limits. If only one tenant has work, it gets the whole server. The paper calls such a scheduler *work-conserving*.
+
+<Figure label="fig. 10.10" caption="Three tenants share a server. A and B send a request now and then. C sends bursts from tick 15 to 60.">
+  <FairQueue client:visible />
+</Figure>
+
+<Callout type="try" title="Try these">
+  1. **First come, first served**: when C's burst begins, the other two lines flatten. A and B wait for more than 20 ticks.
+  2. Switch to the **virtual token counter**. A and B are served almost at once, and C still gets everything they don't use.
+  3. Make **C's requests longer**. Under FCFS everything gets worse for A and B. Under VTC they hardly notice.
+</Callout>
+
+## Lab: one greedy tenant 🟢
+
+`labs/m10/10.10/fairness.py` uses the simulated engine from Module 15 with three tenants. A and B send 1.5 requests per second. C sends 18 per second, for one minute. That is more than the server can handle.
+
+```bash
+python labs/m10/10.10/fairness.py       # Python only, about 10 seconds
+```
+
+```text title="output (a simulation; service = input + 2 × output tokens)"
+one engine; tenants A and B send 1.5 requests/s each; tenant C sends 18/s from second 30 to 90
+
+   policy                      A, B: TTFT p50      p99  C: TTFT p50      p99     service/s in the burst: A, B, C  refused  all done
+   first come, first served           36.73 s  68.67 s      34.60 s  68.52 s         1,393        966     14,852        0     182 s
+   30 requests/min per tenant          0.05 s   0.17 s       0.06 s   0.15 s           831        891        923     1369      86 s
+   120 requests/min                    0.06 s   3.64 s       0.47 s   3.71 s         2,904      2,549      3,622      949     123 s
+   virtual token counter               0.16 s   1.00 s      54.10 s  79.62 s         2,883      2,478     11,559        0     180 s
+```
+
+**First come, first served** treats everyone equally badly. A and B wait 37 seconds because of a queue that isn't theirs.
+
+**A strict request limit** protects A and B perfectly, and refuses 1,369 requests, *including some of A's and B's own*. The server is idle for much of the time. Look at C's service: 923 tokens per second on a server that can do 17,000.
+
+**A looser limit** wastes less, and lets the p99 rise to 3.6 seconds. No setting is right, because the right limit depends on what the others are doing at the moment.
+
+**The virtual token counter** gives A and B nearly everything they ask for, with a median of 0.16 s and a p99 of one second. C gets the rest: 11,559 tokens per second. Nothing is refused, and all of the work is done as early as under FCFS (180 against 182 s).
+
+C's own requests wait longer than before: 54 seconds instead of 35. That is the point. **The one who causes the queue waits in it.**
+
+<Callout type="insight">
+  Limits answer the question "how much may you use?". Fair scheduling answers "who goes next?". The second one needs no guess about the load, and it never leaves the server idle while there is work.
+</Callout>
+
+## The core of the implementation
+
+```python title="labs/m10/10.10/fairness.py (excerpt)"
+t = min({r.session for r in self.waiting}, key=lambda t: self.count.get(t, 0))   # least served so far
+r = next(r for r in self.waiting if r.session == t)                              # its oldest request
+...
+self.charge(r, W_IN * r.prompt)                                                  # charged on admission
+...
+self.charge(r, W_OUT)                                                            # and for every output token
+```
+
+The rest of the engine doesn't change: batching, chunked prefill and paging all work as before. Fairness is a decision about *admission*, and it costs one lookup per free slot.
+
+It isn't perfect. A request that has been admitted runs to its end, so a tenant can get ahead by up to one batch of requests before its counter catches up. The paper proves a bound on this difference. It depends on the batch size and the maximum lengths, and not on how long the system has been running.
+
+## What it doesn't solve
+
+- **The server is still overloaded.** C sends more than it can handle, and VTC decides who suffers. If C's requests must not wait, you need more capacity or load shedding ([15.5](/learn/m15/resiliency)).
+- **The prefix cache pulls in the opposite direction.** Serving requests with a common prefix together is faster ([10.4](/learn/m10/prefix-caching-radix)). Serving tenants in turn breaks up those groups. In practice, allow a tenant to exceed its share by a bounded amount in exchange for cache hits.
+- **One tenant with many keys.** If fairness is per API key, someone will create ten of them. Count per customer.
+- **Several servers.** With one counter per server, a tenant can be ahead on each of them. Fairness across a fleet needs a central queue, like llm-d's flow control ([16.4](/learn/m16/control-plane-llm-d)).
+
+## Which one do you need?
+
+| Situation | Use |
+|---|---|
+| Paying customers with a contractual limit | rate limits. The limit *is* the product |
+| Many equal users sharing a server | fair scheduling |
+| Interactive work and batch jobs together | priorities, with fairness inside each class |
+| A free tier that must never hurt paying users | priorities and a limit |
+
+Weights combine well with VTC. Divide each tenant's service by its weight before adding it to the counter, and a tenant with weight 3 receives three times the share when everyone is busy.
+
+<Callout type="note" title="Exercises">
+  1. Remove rule 4 from the lab. Give tenant B a pause of 60 seconds and then a burst. What happens to A?
+  2. Set `W_OUT` to 1 and then to 8. Give C very long outputs and A very long prompts. Who benefits from which setting?
+  3. Add weights, and give A three times the share of B. Check it with both of them overloading the server.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Section 4, fairness: the paper behind the virtual token counter." />
+  <SourceCard id="FREGLY" note="Dynamic scheduling in inference servers." />
+  <SourceCard id="ICP" note="Section 6.2: flow control and fairness above the engine." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why isn\'t "one request from each tenant in turn" fair for an LLM service?',
+      options: [
+        'It is too slow',
+        'Requests differ in cost by orders of magnitude, so equal requests aren\'t equal service',
+        'Tenants don\'t have IDs',
+        'The batch would be too small',
+      ],
+      answer: 1,
+      explain: 'A tenant with 20,000-token prompts would get far more of the GPU than one with short chats.',
+    },
+    {
+      q: 'A tenant returns after ten idle hours. Why does VTC raise its counter to the smallest active one?',
+      options: [
+        'To punish it',
+        'Otherwise its tiny counter would let it monopolize the server until it had "caught up"',
+        'To save memory',
+        'Because counters can\'t be zero',
+      ],
+      answer: 1,
+      explain: 'Fairness is among the tenants that are competing now. Idle time isn\'t credit.',
+    },
+    {
+      q: 'In the lab, what was the main drawback of 30 requests per minute per tenant?',
+      options: [
+        'The quiet tenants waited longer',
+        'It refused 1,369 requests while the server had plenty of free capacity',
+        'It needed more memory',
+        'It increased TPOT',
+      ],
+      answer: 1,
+      explain: 'A fixed limit doesn\'t know whether anyone else needs the server at the moment.',
+    },
+    {
+      q: 'Under VTC, the greedy tenant\'s median TTFT rose from 35 to 54 seconds. Is this a failure?',
+      options: [
+        'Yes, every tenant should get faster',
+        'No: the server is overloaded by that tenant, and now the wait falls on whoever causes it',
+        'Yes, throughput fell',
+        'No, because the tenant was refused',
+      ],
+      answer: 1,
+      explain: 'The total work was finished at the same time. Only the distribution of the waiting changed.',
+    },
+  ]}
+/>

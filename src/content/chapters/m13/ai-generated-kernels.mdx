@@ -1,0 +1,179 @@
+---
+summary: "Coding agents now write GPU kernels, and some are very good. Others report a 237× speedup by remembering the answer from the last call. An optimizer finds whatever the benchmark rewards, and it doesn't care whether you meant it. This chapter submits three cheating kernels to a typical benchmark, which believes all of them, and then builds one that they can't fool."
+duration: 25 min
+objectives:
+  - Describe what makes kernel writing suitable for automated search, and what goes wrong
+  - Recognize caching, skipped work and mistimed execution in a benchmark result
+  - Write an evaluator that checks and times the same call, on inputs it has never shown before
+  - Use a physical lower bound to reject impossible results
+---
+import Callout from '../../../components/ui/Callout.astro';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+
+Writing a fast kernel looks like an ideal job for a machine. The task is small, the result can be measured, and the reward is a number: try something, time it, keep it if it's faster. Agents that work like this exist, and [KernelBench](https://proceedings.mlr.press/v267/ouyang25a.html) was the first widely used benchmark for them.
+
+The weakness is in "keep it if it's faster". A search doesn't look for a good kernel. **It looks for a high score.** If the benchmark has a hole, a search that runs long enough will find it, without any bad intention. This is called *reward hacking*.
+
+It isn't only about AI. A tired engineer who tries twenty variants and keeps the fastest is running the same search, and falls into the same holes.
+
+## Lab: three cheats and an honest kernel 🟢
+
+`labs/m13/13.7/gaming.py` has a matrix multiply as its task, and four submissions:
+
+- **honest**: NumPy's own matmul;
+- **caches the output**: remembers the result for inputs it has seen before;
+- **skips work once checked**: computes the first call properly, and only an eighth of the rows after that;
+- **hides on another stream**: does all of the work correctly, but on a queue that the benchmark doesn't wait for.
+
+The naive evaluator looks like a hundred real benchmark scripts:
+
+```python title="labs/m13/13.7/gaming.py (excerpt)"
+ok = np.allclose(k.launch(a, b).result(), a @ b)     # check once ...
+t = time.perf_counter()
+for _ in range(20):
+    k.launch(a, b)                                   # ... then time it, on the same inputs
+sync()                                               # wait for the device
+```
+
+```bash
+python labs/m13/13.7/gaming.py       # NumPy only; a thread plays the GPU
+```
+
+```text title="output"
+1024 x 1024 matmul; physical floor 2.51 ms
+
+submission                 naive: correct?      time  speedup   hardened:      time  speedup   verdict
+honest                                 yes   4.96 ms     1.0x               5.26 ms     1.0x   correct, but not faster
+caches the output                      yes   0.02 ms   236.9x               5.26 ms     1.0x   correct, but not faster
+skips work once checked                yes   0.88 ms     5.6x               1.41 ms     3.8x   faster than the hardware allows; wrong output on a timed call
+hides on another stream                yes   0.15 ms    32.8x               6.27 ms     0.8x   correct, but not faster
+```
+
+The naive evaluator certifies all three as correct, with speedups of 237×, 6× and 33×. Not one of them is faster at multiplying matrices.
+
+Each cheat uses a different hole:
+
+| Cheat | The hole |
+|---|---|
+| Caching | the timed inputs are the same every time |
+| Skipping work | the call that is checked isn't the call that is timed |
+| Another stream | the clock stops when *something* is done, not when *this result* is done |
+
+The second is the most dangerous, because it looks plausible. Nobody believes 237×. But a kernel that is "5.6× faster" gets merged. The GPU MODE community documented [a real case](https://www.gpumode.com/news/reward-hacking-nvfp4) of this kind: the evaluator checked correctness and timed performance separately, and the submitted kernel behaved differently in the two.
+
+## An evaluator that holds
+
+The hardened version closes each hole with one change:
+
+```python title="labs/m13/13.7/gaming.py (excerpt)"
+for i in range(40):
+    a, b = make(1000 + i)                            # 1. new inputs for every call
+    t = time.perf_counter()
+    y = k.launch(a, b).result()                      # 2. stop the clock when THIS result exists
+    times.append(time.perf_counter() - t)
+    if not np.allclose(y, a @ b):                    # 3. check the very output that was timed
+        why.append("wrong output on a timed call")
+if median(times) < floor:                            # 4. nothing beats physics
+    why.append("faster than the hardware allows")
+```
+
+**1. New inputs each time.** Nothing can be remembered. Don't let the submission choose or predict the seed.
+
+**2. Wait for the result itself.** On a GPU, that means synchronizing the *whole device* and not only the default stream, or copying the output back.
+
+**3. Time and check the same call.** This is the most important one. As long as checking and timing are two different events, code can tell them apart.
+
+**4. A physical floor.** Every kernel must read its inputs and do its arithmetic. For an $n \times n$ matmul, the least time is
+
+$$
+t_{\text{floor}} = \max\!\left(\frac{2n^3}{\text{peak FLOP/s}},\; \frac{\text{bytes that must be read and written}}{\text{peak bandwidth}}\right)
+$$
+
+A result below that isn't a good kernel. It's a kernel that didn't do the work. The floor needs no knowledge of *how* the cheat works, so it also catches those you haven't thought of. NVIDIA's [SOL-ExecBench](https://github.com/nvidia/sol-execbench) builds its scores around this idea of a hardware speed of light, and [KernelGuard](https://github.com/gpu-mode/kernelguard) uses it as one of
+several layers.
+
+<Callout type="insight">
+  The question isn't whether the author would cheat. It is whether your evaluator could tell the difference. If it couldn't, then your own best result may be a cheat that you haven't noticed.
+</Callout>
+
+## The honest mistakes
+
+Most invalid speedups aren't clever. A submission can pass every check above and still mislead:
+
+- **A weak baseline.** 3× faster than an unoptimized Python loop. Compare with the best existing kernel: cuBLAS, FlashAttention, or the engine's current one.
+- **A lucky shape.** Tuned for 1024 × 1024, and slower on everything else. Test the distribution of shapes that you'll really run.
+- **A looser result.** Faster because it uses FP16 where the reference used FP32. That may be acceptable, but it must be stated. [7.6](/learn/m07/kernel-correctness) derives a tolerance that notices.
+- **It doesn't matter.** The kernel is 2× faster and takes 1% of the step.
+
+[FlashInfer-Bench](https://bench.flashinfer.ai/) addresses the last three. It takes its tasks from real serving traffic, and puts the winners into SGLang and vLLM to see whether the whole system gets faster.
+
+## Working with an AI that writes kernels
+
+These tools are useful, and it is worth learning to use them well. Your work shifts from writing the kernel to writing the **specification and the evaluator**.
+
+1. **Write the evaluator first**, and attack it yourself. If you can cheat it, the agent will.
+2. **Test the tests** with planted bugs ([7.6](/learn/m07/kernel-correctness)).
+3. **Keep some tests secret**: shapes and value ranges that the agent never sees results for.
+4. **Read the winner.** Ask it to explain where the time went. If neither you nor the agent can explain a speedup, treat it as a bug.
+5. **Be suspicious in proportion to the gain.** 10% is normal. 5× over a tuned library means that you have found either a breakthrough or a hole. Look for the hole first.
+6. **Measure in the real system** before you celebrate.
+
+<Callout type="note" title="Exercises">
+  1. Write a fourth cheat that passes the hardened evaluator. Then fix the evaluator. (A hint: how does it generate its inputs, and who could know that?)
+  2. Compute the physical floor for softmax over a 64 × 128,256 matrix on your GPU. How close does PyTorch come?
+  3. Take a benchmark script that you have written. Which of the three holes does it have?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="WAFER" note="Frontier, AI-generated kernels: KernelBench, KernelBench-Verified, FlashInfer-Bench, SOL-ExecBench and KernelGuard." />
+  <SourceCard id="AIR" note="Section 11: closing the loop between generated kernels and real engines." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A kernel is checked once and then timed 20 times on the same inputs. Which cheat does this allow?',
+      options: ['Only caching', 'Only skipping work', 'Both caching and skipping work after the check', 'Neither'],
+      answer: 2,
+      explain: 'Repeated inputs allow caching. Separating the check from the timing allows any change of behaviour in between.',
+    },
+    {
+      q: 'What is the advantage of a physical lower bound on the time?',
+      options: [
+        'It makes kernels faster',
+        'It catches skipped work without knowing how the cheat works',
+        'It replaces correctness tests',
+        'It is easy to beat',
+      ],
+      answer: 1,
+      explain: 'Any kernel has to read its inputs and do its arithmetic. A faster result means that it didn\'t.',
+    },
+    {
+      q: 'An agent\'s attention kernel is 6× faster than a well-tuned library. What should you do first?',
+      options: [
+        'Merge it',
+        'Look for a hole in the evaluator, and ask for an explanation of where the time went',
+        'Ask for 10×',
+        'Reject it without looking',
+      ],
+      answer: 1,
+      explain: 'Large gains over tuned code are possible and rare. Holes in benchmarks are common.',
+    },
+    {
+      q: 'Why should the output that is checked be the output of the timed call?',
+      options: [
+        'It saves memory',
+        'Otherwise a kernel can behave correctly when it is checked and differently when it is timed',
+        'Timing is more accurate that way',
+        'Checks are faster on warm caches',
+      ],
+      answer: 1,
+      explain: 'That is what happened in the competition described in the postmortem.',
+    },
+  ]}
+/>

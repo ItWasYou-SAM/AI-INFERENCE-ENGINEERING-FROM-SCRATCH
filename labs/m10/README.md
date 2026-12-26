@@ -9,6 +9,7 @@
 | 10.7 | `10.7/server.py`, `10.7/load_test.py` | `python server.py` then `python load_test.py` | PyTorch + SmolLM2 | an OpenAI-compatible server around the mini engine, and a load generator for any such server |
 | 10.8 | `10.8/mini_engine.py` | `python mini_engine.py` | PyTorch + SmolLM2 | the mini engine itself: paged KV, continuous batching, chunked prefill, prefix caching, preemption; correctness checks |
 | 10.9 | `10.9/scheduler_sim.py` | `python scheduler_sim.py` | Python only | why requests take hours under load: a scheduler simulator |
+| 10.10 | `10.10/fairness.py` | `python fairness.py` | Python only | one greedy tenant under FCFS, request limits and a virtual token counter |
 
 **The mini engine.** `10.8/mini_engine.py` serves SmolLM2-135M-Instruct (see [`../m09/README.md`](../m09/README.md) to download
 it) with the same parts as vLLM V1: a block pool, requests, a scheduler, a model runner and an engine loop. The labs for 10.1–10.4
