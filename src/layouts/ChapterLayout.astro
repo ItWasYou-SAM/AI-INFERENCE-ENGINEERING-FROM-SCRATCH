@@ -21,7 +21,7 @@ const prev = allChapters[idx - 1];
 const next = allChapters[idx + 1];
 const toc = headings.filter((h) => h.depth === 2);
 if (readingFor(chapter.id).length > 0) toc.push({ depth: 2, slug: 'further-reading', text: 'Further reading' });
-const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : `Module ${chapter.module.num}`;
+const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : chapter.module.id === 'vllm' ? 'Track' : `Module ${chapter.module.num}`;
 ---
 
 <BaseLayout title={`${chapter.id} ${chapter.title}`} description={summary}>
@@ -40,7 +40,7 @@ const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : `Module ${chapt
                 return (
                   <details open={open} class="group mb-1">
                     <summary class:list={['cursor-pointer list-none rounded px-2 py-1 leading-snug hover:bg-paper-2', open && 'font-semibold']}>
-                      <span class="mr-1 font-mono text-xs text-ink-faint">{m.id === 'capstone' ? 'C' : m.num}</span> {m.title}
+                      <span class="mr-1 font-mono text-xs text-ink-faint">{m.id === 'capstone' ? 'C' : m.id === 'vllm' ? 'V' : m.num}</span> {m.title}
                     </summary>
                     <ul class="mt-1 mb-2 ml-3 border-l border-dashed border-rule">
                       {m.chapters.map((ch) => {

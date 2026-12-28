@@ -1,0 +1,247 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "pool",
+ "plan": {},
+ "steps": [
+  {
+   "call": "Before any request",
+   "say": "The prompt cache is turned off, so no block will ever get a label. Eight free blocks wait in the free queue.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "",
+    "hot": [],
+    "used_by": {
+     "1": [],
+     "2": [],
+     "3": [],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "A arrives",
+   "say": "Request A gets 3 blocks from the front of the queue.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     1,
+     2,
+     3
+    ],
+    "used_by": {
+     "1": [
+      "A"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "A is done",
+   "say": "A's 3 blocks are free again. Nobody can find their contents later, so there is no reason to keep them. They go to the front of the queue, to be used again first.",
+   "fn": "",
+   "ran": [],
+   "ask": {
+    "q": "A is done. Its 3 blocks have no labels. Where should they go in the free queue?",
+    "options": [
+     "To the front",
+     "To the back"
+    ],
+    "answer": 0,
+    "no": "The back is for blocks worth keeping. Can anybody still find these?"
+   },
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     3,
+     2,
+     1,
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     1,
+     2,
+     3
+    ],
+    "used_by": {
+     "1": [],
+     "2": [],
+     "3": [],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "B arrives",
+   "say": "Request B gets blocks that were in use a moment ago. The other blocks have never been touched.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     1,
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     3,
+     2
+    ],
+    "used_by": {
+     "1": [],
+     "2": [
+      "B"
+     ],
+     "3": [
+      "B"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 1,
+     "3": 4,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  }
+ ]
+}

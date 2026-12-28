@@ -1,7 +1,7 @@
 // Generates ROADMAP.md from src/data/roadmap.ts (the single source of truth).
 // Run: npm run roadmap
 import { writeFileSync } from 'node:fs';
-import { levels, allChapters } from '../src/data/roadmap.ts';
+import { levels, allChapters, moduleTag } from '../src/data/roadmap.ts';
 import { sources } from '../src/data/sources.ts';
 
 const labIcon = { cpu: '🟢', 'gpu-optional': '🟡', 'gpu-required': '🔴' } as const;
@@ -29,7 +29,7 @@ for (const level of levels) {
   md += `\n## Level ${level.num} — ${level.name}: "${level.question}"\n`;
   for (const m of level.modules) {
     const srcs = m.sources.map((s) => `\`${s.id}\`${s.note ? ` (${s.note})` : ''}`).join(', ');
-    md += `\n### ${m.id === 'capstone' ? 'Capstone' : `M${m.num}`} · ${m.title}\n\n_${m.tagline}_\n\n**Sources:** ${srcs}\n\n`;
+    md += `\n### ${m.id === 'capstone' ? 'Capstone' : moduleTag(m)} · ${m.title}\n\n_${m.tagline}_\n\n**Sources:** ${srcs}\n\n`;
     for (const ch of m.chapters) {
       const tags = [ch.lab ? labIcon[ch.lab] : '', ch.interactive ? '✨' : ''].filter(Boolean).join(' ');
       md += `- **${ch.id}** ${ch.title}${tags ? ` ${tags}` : ''}\n`;

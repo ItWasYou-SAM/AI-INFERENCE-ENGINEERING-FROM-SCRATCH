@@ -1,0 +1,397 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "sched",
+ "plan": {
+  "schedule, waiting requests": [
+   "For each waiting request, in order, while there is budget:",
+   "How many tokens does it need, and how many may it have?",
+   "Its prompt must run in one piece, but does not fit? Stop here",
+   "Let it in: write down its tokens, and take them off the budget"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before the first step",
+   "say": "Three requests wait. The budget is 12 tokens for each step.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {},
+    "running": [],
+    "waiting": [
+     "A",
+     "B",
+     "C"
+    ],
+    "preempted": [],
+    "free": 40,
+    "done": [],
+    "progress": {
+     "A": [
+      0,
+      5
+     ],
+     "B": [
+      0,
+      20
+     ],
+     "C": [
+      0,
+      4
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 1",
+   "say": "A comes in with all 5 tokens. B is too long for what is left, so it comes in with a chunk of 7. The budget is used up, and C must wait.",
+   "fn": "schedule, waiting requests",
+   "ran": [
+    0,
+    1,
+    3
+   ],
+   "ask": {
+    "q": "A needs 5 tokens, B needs 20 and C needs 4. The budget is 12. What happens to C in the first step?",
+    "options": [
+     "It runs, because it is short",
+     "It waits, because B takes the rest of the budget",
+     "It takes B's place"
+    ],
+    "answer": 1,
+    "no": "Requests come in one after the other. B is before C, and may take a part of what it needs."
+   },
+   "state": {
+    "tokens": {
+     "A": 5,
+     "B": 7
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [],
+    "free": 36,
+    "done": [],
+    "progress": {
+     "A": [
+      5,
+      5
+     ],
+     "B": [
+      7,
+      20
+     ],
+     "C": [
+      0,
+      4
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "A": 5,
+       "B": 7
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 2",
+   "say": "Running requests go first: 1 token for A, and 11 more for B. Again nothing is left for C.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 11
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [],
+    "free": 33,
+    "done": [],
+    "progress": {
+     "A": [
+      6,
+      6
+     ],
+     "B": [
+      18,
+      20
+     ],
+     "C": [
+      0,
+      4
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "A": 5,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 11
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 3",
+   "say": "B needs only 2 more tokens. Now there is room, and C comes in with its whole prompt.",
+   "fn": "schedule, waiting requests",
+   "ran": [
+    0,
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 2,
+     "C": 4
+    },
+    "running": [
+     "A",
+     "B",
+     "C"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 32,
+    "done": [],
+    "progress": {
+     "A": [
+      7,
+      7
+     ],
+     "B": [
+      20,
+      20
+     ],
+     "C": [
+      4,
+      4
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "A": 5,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 11
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 2,
+       "C": 4
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "A second scheduler, without chunks",
+   "say": "Now a prompt must run in one piece. The budget is 64 tokens. D and E have 40 each.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {},
+    "running": [],
+    "waiting": [
+     "D",
+     "E"
+    ],
+    "preempted": [],
+    "free": 40,
+    "done": [],
+    "progress": {
+     "D": [
+      0,
+      40
+     ],
+     "E": [
+      0,
+      40
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 64,
+    "blocks": 40,
+    "history": [],
+    "title": "A new example: chunked prefill is off",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 1",
+   "say": "D comes in. For E, 24 tokens are left, and it needs 40. It may not be cut, so it waits.",
+   "fn": "schedule, waiting requests",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "D": 40
+    },
+    "running": [
+     "D"
+    ],
+    "waiting": [
+     "E"
+    ],
+    "preempted": [],
+    "free": 30,
+    "done": [],
+    "progress": {
+     "D": [
+      40,
+      40
+     ],
+     "E": [
+      0,
+      40
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 64,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "D": 40
+      },
+      "preempted": []
+     }
+    ],
+    "title": "A new example: chunked prefill is off",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 2",
+   "say": "D writes 1 token. Now 63 are left, so E fits in one piece.",
+   "fn": "schedule, waiting requests",
+   "ran": [
+    0,
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "D": 1,
+     "E": 40
+    },
+    "running": [
+     "D",
+     "E"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 19,
+    "done": [],
+    "progress": {
+     "D": [
+      41,
+      41
+     ],
+     "E": [
+      40,
+      40
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 64,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "D": 40
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "D": 1,
+       "E": 40
+      },
+      "preempted": []
+     }
+    ],
+    "title": "A new example: chunked prefill is off",
+    "priorities": {}
+   }
+  }
+ ]
+}

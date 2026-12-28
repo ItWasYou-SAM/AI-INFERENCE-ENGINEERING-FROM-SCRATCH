@@ -1,0 +1,104 @@
+---
+summary: "Before two requests can share memory, vLLM must see that their prompts start the same way. It does not compare token by token. It cuts each prompt into blocks and gives every block a hash. The trick is in what goes into that hash. You write both functions that make it."
+duration: 45 min
+objectives:
+  - Explain why a block's hash includes the hash of the block before it
+  - Write vLLM's hash_block_tokens and get_request_block_hasher
+  - Say which tokens get no hash, and why
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+Many requests start with the same text, such as a long system prompt. Computing it once and sharing the result saves a lot of work
+([10.4](/learn/m10/prefix-caching-radix)). To share it, vLLM first has to notice that two prompts begin the same.
+
+## A name for every block
+
+vLLM cuts a prompt into blocks of equal size, and gives each full block a **hash**: a short fingerprint of its contents. Same contents,
+same hash. So "is this block already in memory?" becomes one quick look in a dictionary.
+
+But the tokens alone are not enough. The keys and values of a token depend on **every token before it**, not only on its own block. If two
+prompts have the same second block but a different first block, their second blocks hold different numbers. Sharing them would give wrong
+answers.
+
+So each hash mixes in the hash of the block before it:
+
+```text
+hash of block 1 = H(start value,      tokens of block 1, extra keys)
+hash of block 2 = H(hash of block 1,  tokens of block 2, extra keys)
+hash of block 3 = H(hash of block 2,  tokens of block 3, extra keys)
+```
+
+Now a hash stands for the whole prompt up to the end of its block. If two hashes are equal, everything before them is equal too.
+
+## Watch it work
+
+Real blocks are bigger: 64 tokens by default in this release. Here they hold 4, and words stand in for tokens.
+
+<StageFigure stage={2} caption="Three requests, and the hashes that vLLM gives their blocks." />
+
+The last step is the one to remember. One changed word at the start changes every hash after it.
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 2
+python lab.py watch 2     # keep this open next to your editor
+```
+
+You write two functions in `vllm/v1/core/kv_cache_utils.py`:
+
+- **`hash_block_tokens`** makes one hash. It is a few lines.
+- **`get_request_block_hasher`** returns a function. That inner function takes a request, and returns the hashes of its full blocks that
+  have none yet. vLLM calls it again whenever the request grows.
+
+<Callout type="note" title="What you can ignore">
+  The parameter `num_hash_lookahead_tokens` is for one kind of speculative decoding. Pretend it is always 0. Images and LoRA adapters also
+  change a hash, and `generate_block_hash_extra_keys` already handles them. Call it, and pass on what it gives you.
+</Callout>
+
+Stuck? `python lab.py hint 2` gives one hint at a time. When the live view shows that every step matches, let vLLM decide:
+
+```bash
+python lab.py check 2
+python lab.py diff 2      # your version next to vLLM's
+```
+
+<Callout type="try" title="Explain it in your own words">
+  Your version is shorter than vLLM's. Read the diff, and find the case that vLLM handles and yours does not. When it is turned on, what
+  would go wrong with your version?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" note="kv_cache_utils.py, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: "Two prompts have the same second block, but their first blocks differ. May they share the second block?",
+      options: ['Yes, the tokens are the same', 'No, its keys and values depend on the first block too', 'Only if they come from the same user', 'Only on the same GPU'],
+      answer: 1,
+      explain: 'A token\'s keys and values depend on all tokens before it. That is why each hash includes the hash of the block before.',
+    },
+    {
+      q: 'Blocks hold 4 tokens, and a request has 11. How many hashes does it have?',
+      options: ['1', '2', '3', '11'],
+      answer: 1,
+      explain: 'Two blocks are full. The third has 3 tokens, and gets its hash when the next token arrives.',
+    },
+    {
+      q: 'Why does the hasher return only the new hashes?',
+      options: ['Old hashes may be wrong', 'It saves memory on the GPU', 'It runs every time the request grows, and the old hashes cannot change', 'Because dictionaries are small'],
+      answer: 2,
+      explain: 'Earlier tokens never change, so their hashes never change. Doing them again for every new token would waste time.',
+    },
+  ]}
+/>

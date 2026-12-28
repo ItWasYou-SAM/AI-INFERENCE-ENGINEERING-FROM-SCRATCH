@@ -1,0 +1,98 @@
+---
+summary: "Until now you wrote code that was missing. From here on, the code is there, but it is wrong. Learn how to go from a user's report to a test, and from the test to the bug. This first bug is one small condition."
+duration: 45 min
+objectives:
+  - Turn a report from a user into a test that fails
+  - Find a bug by following the test, not by guessing
+  - Say why a bug that gives no wrong answers still matters
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+A user writes:
+
+> I run vLLM with the prompt cache turned off, to keep things simple. The answers are right. But I watched which memory blocks are used, and I
+> saw something odd. After a request ends, the next one does not get the blocks that just became free. It gets blocks that have not been used
+> for the longest time. With the cache turned on, everything is as it should be.
+
+We wrote this report for you, but **the bug is real**. It was in vLLM for some time, and somebody found it and fixed it. We put it back into your copy.
+
+## How to work on a bug
+
+Most people want to look at the code at once. Do these steps in this order instead:
+
+1. **Say what should happen.** If you cannot say it in one sentence, you cannot test it.
+2. **Write a test that fails.** Make it as small as you can. Now you know that you understood the report.
+3. **Find the place.** Follow your test through the code, and look for the first moment when something is not as you expect.
+4. **Fix it.** Your test passes. Then run the tests around it, to see that you broke nothing else.
+
+A test that never failed proves nothing. It may be testing something else.
+
+## What should happen
+
+A block without a label is of no use to anybody after its request ends. So it should be the first one to be used again. Memory that was just used
+is often still in the fast caches close to the processor.
+
+<StageFigure stage="b1" caption="How it should be, with the prompt cache turned off." />
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start b1
+python lab.py watch b1     # the same example, on your broken vLLM
+```
+
+`start` puts the bug into your vLLM, and makes an almost empty test file for you: `tests/v1/core/test_my_b1.py`. The comment at the top of it
+shows how to build a small pool. Write one test. Then:
+
+```bash
+python lab.py check b1
+```
+
+`check` runs your test on a vLLM with the bug and on one without it. A good test fails on the first and passes on the second. When your
+test is good, it asks you to fix the bug. At the end, a hidden test and vLLM's own tests look at your fix.
+
+You wrote this part of vLLM yourself in [stage 4](/learn/vllm/block-pool), so you know where to look.
+
+```bash
+python lab.py hint b1      # one hint at a time
+python lab.py diff b1      # your fix next to vLLM's, and a link to the pull request
+```
+
+<Callout type="note" title="Do not spoil it for yourself">
+  The answers are on your computer, in `bugs.toml` and in the original vLLM. If you compare your files with the release, you see the bug at once.
+  Try it without that first.
+</Callout>
+
+<Callout type="try" title="Explain it in your own words">
+  Read the pull request after your fix. The bug came in with a change that was meant to change nothing but speed, and the fix came
+  without a test. What does your test do that vLLM's tests did not? And who was hurt by it, although every answer was right?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/block_pool.py" note="block_pool.py, without the bug. Open it after you have found it." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'You write a test for a bug, and it passes at once, before you fixed anything. What does that tell you?',
+      options: ['The bug is already gone', 'The test does not test the bug', 'The code is right, and the user is wrong', 'Nothing, tests are random'],
+      answer: 1,
+      explain: 'Usually the test does something else than the report. Read the report again: when exactly does it go wrong?',
+    },
+    {
+      q: 'Your test fails before the fix. What else should you check?',
+      options: ['That it is long enough', 'That it fails for the reason you expect', 'That it uses the GPU', 'Nothing'],
+      answer: 1,
+      explain: 'A typo makes a test fail too. Read the message: it should be about the bug.',
+    },
+  ]}
+/>

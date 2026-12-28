@@ -2,7 +2,7 @@
 
 > Generated from `src/data/roadmap.ts` by `npm run roadmap`. Do not edit by hand.
 
-4 levels · 18 modules · 126 chapters.
+4 levels · 19 modules · 141 chapters.
 
 Each chapter follows the same arc: **Concept → Animation / interactive → Code lab → Sources → Quiz**.
 
@@ -20,6 +20,7 @@ Lab tags: 🟢 CPU or browser · 🟡 GPU optional · 🔴 GPU required (Colab o
 | `XPOST` | [Akshay Pachaar on X](https://x.com/akshay_pachaar/status/2020840784782913605) — Akshay Pachaar *(placeholder)* | post |
 | `ICP` | [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) — Twinkll Sisodia | paper |
 | `FREGLY` | *AI Systems Performance Engineering* — Chris Fregly | book |
+| `VLLM` | [vLLM](https://github.com/vllm-project/vllm) — The vLLM project | repo |
 | `AIR` | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) — AER Labs community | repo |
 | `WAFER` | [AI Performance Engineering](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Wafer | repo |
 
@@ -282,3 +283,25 @@ _Deploy, instrument, load-test, tune, route, and publish a reproducible benchmar
 - **C.1** Deploy and instrument 🔴
 - **C.2** Load-test, quantize and speculate 🔴
 - **C.3** Route and publish the benchmark 🔴
+
+### V · Inside vLLM: rebuild the core
+
+_Blank out real functions in vLLM, write them again yourself, and let vLLM's own tests check your work. No GPU needed._
+
+**Sources:** `VLLM` (v0.36.0: vllm/v1/core and its tests)
+
+- **V.1** Set up, and follow one request 🟢 ✨
+- **V.2** Stage 2: block hashing 🟢 ✨
+- **V.3** Stage 3: the free queue 🟢 ✨
+- **V.4** Stage 4: the block pool 🟢 ✨
+- **V.5** Stage 5: finding a cached prefix 🟢 ✨
+- **V.6** Stage 6: the request queues 🟢 ✨
+- **V.7** Stage 7: preemption 🟢 ✨
+- **V.8** Stage 8: scheduling running requests 🟢 ✨
+- **V.9** Stage 9: letting waiting requests in 🟢 ✨
+- **V.10** Stage 10: all your code together 🟢 ✨
+- **V.11** Bug 1: the memory that never gets reused 🟢 ✨
+- **V.12** Bug 2: the important request that has to wait 🟢 ✨
+- **V.13** Bug 3: two strangers, one hash 🟢 ✨
+- **V.14** Bug 4: remembering what never happened 🟢 ✨
+- **V.15** Your own contribution

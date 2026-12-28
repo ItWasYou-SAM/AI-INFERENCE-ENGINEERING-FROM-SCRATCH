@@ -1,0 +1,96 @@
+---
+summary: "Every running request needs a little more memory with every few tokens it writes. Sooner or later there is none left. Then somebody must give theirs back, and start again later. You write the function that makes this happen without losing a single word."
+duration: 40 min
+objectives:
+  - Explain why vLLM can run out of memory although every request fitted at first
+  - Write _preempt_request
+  - Say what a preempted request loses, and what it keeps
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+vLLM lets requests in when their prompts fit in memory. But nobody knows how long the answers will be. All of them grow, a block at a time,
+and at some point no block is free.
+
+If every request just waited for memory, nobody would ever finish, and nobody would give any back. So vLLM chooses one request that must
+**give its memory back**, so that the others can go on. This is called **preemption** ([10.2](/learn/m10/scheduler)).
+
+## What is lost, and what is not
+
+The preempted request loses its keys and values, everything the model had worked out so far. It does **not** lose its tokens. The prompt and
+the words it has already written are only a short list of numbers, and vLLM keeps them.
+
+When there is room again, the request comes back. The model reads the prompt *and* the words written so far, all at once, and then goes on
+writing. The user sees a short pause, and nothing else.
+
+## Watch it work
+
+<StageFigure stage={7} caption="Two requests, and not enough memory for both." />
+
+Each bar is one step of the engine, and shows how many tokens each request computed in it.
+
+Look at the last step. B computes 9 tokens at once: its prompt of 7, and the 2 it had already written. And B is still before C, although C has
+been waiting all the time.
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 7
+python lab.py watch 7     # keep this open next to your editor
+```
+
+You write one method, `_preempt_request` in `vllm/v1/core/sched/scheduler.py`. When it is called, the request has already been taken out of
+`self.running`. Four things are left to do:
+
+1. Give back its memory. `self._free_request_blocks(request)` does that.
+2. Mark it as preempted, with `request.status`.
+3. Forget its progress: none of its tokens are computed now.
+4. Put it back in the waiting queue. It has already waited once, so it goes to the front.
+
+Then a little bookkeeping. Count one more in `request.num_preemptions` and in `self._num_preempted_reqs`, for the statistics. And add the
+request's id to the set `self.reset_preempted_req_ids`, which tells other parts of vLLM about it. The tests do not notice if you forget
+`_num_preempted_reqs`.
+
+<Callout type="note" title="What you can ignore">
+  vLLM's version is longer. The rest is for images, for speculative decoding, and for a mode where the next step starts before the last one has
+  finished. The tests of this stage do not need `timestamp` or `drop_stale_output`.
+</Callout>
+
+```bash
+python lab.py hint 7      # one hint at a time
+python lab.py check 7
+python lab.py diff 7
+```
+
+<Callout type="try" title="Explain it in your own words">
+  With the prompt cache turned on, coming back is often much cheaper. Use what you wrote in [stage 4](/learn/vllm/block-pool) and
+  [stage 5](/learn/vllm/cached-prefix) to explain why. When would it not help?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" note="scheduler.py, at the release this track uses. Search for _preempt_request." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A request with a prompt of 100 tokens has written 20 words (20 tokens) and is preempted. What must be computed when it comes back, if nothing is cached?',
+      options: ['Nothing', 'The 20 written tokens', 'The 100 prompt tokens', 'All 120 tokens'],
+      answer: 3,
+      explain: 'Its keys and values are gone, for the prompt and for what it wrote. The tokens themselves were kept, so nothing has to be written again.',
+    },
+    {
+      q: 'Why must some request be preempted? Why not let all of them wait?',
+      options: ['Waiting is too slow', 'If all of them wait, none finishes, and no memory ever becomes free', 'The GPU would get too hot', 'Users would notice'],
+      answer: 1,
+      explain: 'Memory becomes free when a request ends. If nobody can go on, nobody ends.',
+    },
+  ]}
+/>

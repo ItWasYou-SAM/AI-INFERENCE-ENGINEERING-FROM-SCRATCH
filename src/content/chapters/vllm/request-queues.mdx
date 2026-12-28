@@ -1,0 +1,99 @@
+---
+summary: "More requests arrive than can run at once, so they wait in line. But which line? vLLM has two: one where the first to come is the first to go, and one where important requests go ahead. You write both."
+duration: 30 min
+objectives:
+  - Explain the difference between first come, first served and priority scheduling
+  - Write a priority queue with Python's heapq
+  - Say why a request can come back to the front of the queue
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+A server gets more requests than it can run at the same time. The others wait. The part of vLLM that decides who goes next is the
+**scheduler** ([10.2](/learn/m10/scheduler)), and it starts with a queue.
+
+## Two kinds of line
+
+**First come, first served.** Like a line in a shop. It is simple, and nobody waits forever. This is what vLLM uses if you do not ask for
+anything else.
+
+**By priority.** Each request has a number, and a **smaller number is more important**. A chat with a waiting user could get 0, and a report
+that runs at night could get 5. If two requests have the same number, the one that came first goes first.
+
+Both queues have the same methods, so the scheduler does not need to know which one it has.
+
+## Why a heap?
+
+In the priority queue, new requests come in at any place in the order. Sorting the whole list for every new request would be slow. A
+**heap** is a list that is only sorted as much as needed: the smallest item is always at position 0, and adding or taking one out needs
+only a few swaps, even with thousands of requests. Python has it built in, as `heapq`.
+
+There is one thing to remember. Only position 0 is sure to be right. The rest of the list is *not* in order.
+
+## Watch it work
+
+The same requests go into both queues.
+
+<StageFigure stage={6} caption="Four requests in two queues." />
+
+The last step happens when a request was taken out, but could not run after all. It should not lose its place, so it goes back to the
+front. In [stage 7](/learn/vllm/preemption) you will see why this happens.
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 6
+python lab.py watch 6     # keep this open next to your editor
+```
+
+You write eight short methods in `vllm/v1/core/sched/request_queue.py`, four for each queue. Most of them are one line.
+
+- **`FCFSRequestQueue`** is a Python `deque`, so `self` can already do almost everything.
+- **`PriorityRequestQueue`** keeps its requests in the list `self._heap`. Requests can be compared with `<`: vLLM has already taught them to
+  look at the priority first, and then at the arrival time.
+
+When a queue is empty, `peek_request` and `pop_request` should raise an `IndexError`. The tests of this stage do not check that.
+
+<Callout type="warning" title="Looking is not taking">
+  `__iter__` is used to look at the queue, for example to count things. If it takes the requests out while it goes through them, the queue is
+  empty afterwards, and nobody's request will ever run.
+</Callout>
+
+```bash
+python lab.py hint 6      # one hint at a time
+python lab.py check 6
+python lab.py diff 6
+```
+
+<Callout type="try" title="Explain it in your own words">
+  Important requests keep coming, all day long. What happens to a request with priority 5? Think of a way to be fair to it. A related
+  problem, being fair to every *customer*, is in [10.10](/learn/m10/fair-scheduling).
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/request_queue.py" note="request_queue.py, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Two requests wait in the priority queue: A with priority 3, and B with priority 1. Who goes first?',
+      options: ['A, because 3 is higher', 'B, because a smaller number is more important', 'The one that came first', 'Both at once'],
+      answer: 1,
+      explain: 'In vLLM a smaller number is more important. The time of arrival only decides between equal priorities.',
+    },
+    {
+      q: 'What is always true for a heap in Python?',
+      options: ['The whole list is sorted', 'The smallest item is at position 0', 'The newest item is at the end', 'It has no equal items'],
+      answer: 1,
+      explain: 'Only the first position is sure. That is enough for a queue, and it is much cheaper than sorting everything.',
+    },
+  ]}
+/>

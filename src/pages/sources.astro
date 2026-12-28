@@ -2,7 +2,7 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import SourceCard from '../components/ui/SourceCard.astro';
 import { sources } from '../data/sources';
-import { allModules, allChapters } from '../data/roadmap';
+import { allModules, allChapters, moduleTag } from '../data/roadmap';
 import { reading, tierMeta, kindGlyph, READING_CHECKED, type Tier } from '../data/reading';
 
 const chapterById = new Map(allChapters.map((c) => [c.id, c]));
@@ -37,7 +37,7 @@ const usedBy = (id: string) => allModules.filter((m) => m.sources.some((s) => s.
                 )}
                 {usedBy(s.id).map((m) => (
                   <a href={`/learn/${m.id}/${m.chapters[0].slug}`} class="rounded border border-rule px-1.5 py-0.5 font-mono text-[0.65rem] text-ink-soft hover:text-ink">
-                    {m.id === 'capstone' ? 'Capstone' : `M${m.num}`} · {m.title}
+                    {m.id === 'capstone' ? 'Capstone' : moduleTag(m)} · {m.title}
                   </a>
                 ))}
               </div>
@@ -67,7 +67,7 @@ const usedBy = (id: string) => allModules.filter((m) => m.sources.some((s) => s.
       groups.map(({ m, items }) => (
         <div class="mt-10" data-group>
           <h3 class="font-display text-xl">
-            <span class="mr-1 font-mono text-sm text-ink-faint">{m.id === 'capstone' ? 'C' : `M${m.num}`}</span> {m.title}
+            <span class="mr-1 font-mono text-sm text-ink-faint">{moduleTag(m)}</span> {m.title}
           </h3>
           <ul class="mt-3 divide-y divide-dashed divide-rule border-y border-dashed border-rule">
             {items.map((e) => (

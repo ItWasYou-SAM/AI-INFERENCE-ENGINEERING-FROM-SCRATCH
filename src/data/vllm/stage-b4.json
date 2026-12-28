@@ -1,0 +1,421 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "pool",
+ "plan": {},
+ "steps": [
+  {
+   "call": "Before any request",
+   "say": "Eight free blocks, with room for 4 tokens each. The scheduler goes by priority, and the prompt cache is on.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "",
+    "hot": [],
+    "used_by": {
+     "1": [],
+     "2": [],
+     "3": [],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "look": null
+   }
+  },
+  {
+   "call": "Step 1",
+   "say": "Request A has 22 tokens and is not important. The model computes the first 12. That fills 3 blocks, and they get labels.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "A1",
+     "2": "A2",
+     "3": "A3"
+    },
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     1,
+     2,
+     3
+    ],
+    "used_by": {
+     "1": [
+      "A"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 4,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "look": null
+   }
+  },
+  {
+   "call": "Step 2",
+   "say": "The more important request B arrives. A and B compute 6 tokens each. A has 18 now: 4 full blocks, and half of a fifth.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 1,
+     "5": 1,
+     "6": 1,
+     "7": 1,
+     "8": 0
+    },
+    "labels": {
+     "1": "A1",
+     "2": "A2",
+     "3": "A3",
+     "4": "A4",
+     "6": "B1"
+    },
+    "free": [
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7
+    ],
+    "used_by": {
+     "1": [
+      "A"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [
+      "A"
+     ],
+     "5": [
+      "A"
+     ],
+     "6": [
+      "B"
+     ],
+     "7": [
+      "B"
+     ],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 4,
+     "4": 4,
+     "5": 2,
+     "6": 4,
+     "7": 2,
+     "8": 0
+    },
+    "look": null
+   }
+  },
+  {
+   "call": "Step 3",
+   "say": "A is scheduled first, for its last 4 tokens. Then B needs a block, and none is free. So A loses its memory, before the model has run. Four of its blocks were really computed, and keep their labels. The fifth is only half done, so it has none.",
+   "fn": "",
+   "ran": [],
+   "ask": {
+    "q": "A was scheduled to fill its fifth block. But it loses its memory before the model runs. May that block keep a label?",
+    "options": [
+     "Yes, A was scheduled",
+     "No, it was never computed"
+    ],
+    "answer": 1,
+    "no": "A label is a promise: whoever finds this block can use what is in it."
+   },
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 1,
+     "7": 1,
+     "8": 1
+    },
+    "labels": {
+     "1": "A1",
+     "2": "A2",
+     "3": "A3",
+     "4": "A4",
+     "6": "B1",
+     "7": "B2",
+     "8": "B3"
+    },
+    "free": [
+     5,
+     4,
+     3,
+     2,
+     1
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     6,
+     7,
+     8
+    ],
+    "used_by": {
+     "1": [],
+     "2": [],
+     "3": [],
+     "4": [],
+     "5": [],
+     "6": [
+      "B"
+     ],
+     "7": [
+      "B"
+     ],
+     "8": [
+      "B"
+     ]
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 4,
+     "4": 4,
+     "5": 2,
+     "6": 4,
+     "7": 4,
+     "8": 4
+    },
+    "look": null
+   }
+  },
+  {
+   "call": "C looks in the cache",
+   "say": "Request C starts with the same prompt as A. It finds the 4 blocks that were computed, which is 16 tokens, and computes the rest itself.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 1,
+     "7": 1,
+     "8": 1
+    },
+    "labels": {
+     "1": "A1",
+     "2": "A2",
+     "3": "A3",
+     "4": "A4",
+     "6": "B1",
+     "7": "B2",
+     "8": "B3"
+    },
+    "free": [
+     5,
+     4,
+     3,
+     2,
+     1
+    ],
+    "hit": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "hit_tokens": 16
+   },
+   "show": {
+    "request": "C",
+    "hot": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "used_by": {
+     "1": [],
+     "2": [],
+     "3": [],
+     "4": [],
+     "5": [],
+     "6": [
+      "B"
+     ],
+     "7": [
+      "B"
+     ],
+     "8": [
+      "B"
+     ]
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 4,
+     "4": 4,
+     "5": 2,
+     "6": 4,
+     "7": 4,
+     "8": 4
+    },
+    "look": [
+     {
+      "tokens": [
+       20,
+       21,
+       22,
+       23
+      ],
+      "block": 1,
+      "note": "found"
+     },
+     {
+      "tokens": [
+       24,
+       25,
+       26,
+       27
+      ],
+      "block": 2,
+      "note": "found"
+     },
+     {
+      "tokens": [
+       28,
+       29,
+       30,
+       31
+      ],
+      "block": 3,
+      "note": "found"
+     },
+     {
+      "tokens": [
+       32,
+       33,
+       34,
+       35
+      ],
+      "block": 4,
+      "note": "found"
+     },
+     {
+      "tokens": [
+       36,
+       37,
+       38,
+       39
+      ],
+      "block": null,
+      "note": "not found"
+     },
+     {
+      "tokens": [
+       40,
+       41,
+       1,
+       2
+      ],
+      "block": null,
+      "note": "not checked"
+     }
+    ]
+   }
+  }
+ ]
+}

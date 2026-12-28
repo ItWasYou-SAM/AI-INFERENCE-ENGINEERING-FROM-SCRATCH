@@ -8,7 +8,7 @@ import SpeedOfLight from '../components/home/SpeedOfLight.tsx';
 import MythCards from '../components/home/MythCards.tsx';
 import LevelCards from '../components/home/LevelCards.tsx';
 import ScrollProgress from '../components/home/ScrollProgress.tsx';
-import { levels, allChapters } from '../data/roadmap';
+import { levels, allChapters, moduleTag } from '../data/roadmap';
 import { sources } from '../data/sources';
 
 const steps = [
@@ -29,7 +29,7 @@ const levelCards = levels.map((l) => ({
   question: l.question,
   href: firstOf(l.num),
   chapters: l.modules.reduce((n, m) => n + m.chapters.length, 0),
-  modules: l.modules.map((m) => ({ label: m.id === 'capstone' ? 'C' : `M${m.num}`, title: m.title })),
+  modules: l.modules.map((m) => ({ label: moduleTag(m), title: m.title })),
 }));
 ---
 

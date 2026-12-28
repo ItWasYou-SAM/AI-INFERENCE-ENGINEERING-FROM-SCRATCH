@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
-import type { Level } from '../../data/roadmap';
+import { moduleTag, type Level } from '../../data/roadmap';
 
 const PROGRESS_KEY = 'inference-progress-v1';
 const LAB = {
@@ -107,7 +107,7 @@ export default function RoadmapExplorer({ levels, written }: { levels: Level[]; 
                       onClick={() => setOpen(isOpen ? null : m.id)}
                       className="flex w-full items-start gap-4 p-4 text-left sm:p-5"
                     >
-                      <span className="mt-0.5 w-10 shrink-0 font-mono text-sm text-ink-faint">{m.id === 'capstone' ? 'CAP' : `M${m.num}`}</span>
+                      <span className="mt-0.5 w-10 shrink-0 font-mono text-sm text-ink-faint">{m.id === 'capstone' ? 'CAP' : moduleTag(m)}</span>
                       <span className="min-w-0 flex-1">
                         <span className="block font-display text-xl leading-snug">{m.title}</span>
                         <span className="mt-1 block text-sm text-ink-soft">{m.tagline}</span>

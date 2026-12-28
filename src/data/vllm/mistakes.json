@@ -1,0 +1,476 @@
+[
+ {
+  "name": "Forgot the parent",
+  "about": "The hash of block 2 does not include the hash of block 1.",
+  "stage": "2",
+  "kind": "chain",
+  "at": 2,
+  "steps": 7,
+  "mine": {
+   "call": "hash_block_tokens(block 1's hash, block 2)",
+   "say": "Block 2 mixes in the hash of block 1. So its hash stands for all 8 tokens up to here, not just its own 4.",
+   "fn": "hash_block_tokens",
+   "ran": [
+    0,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "307130"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      1
+     ]
+    ]
+   }
+  },
+  "want": {
+   "call": "hash_block_tokens(block 1's hash, block 2)",
+   "say": "Block 2 mixes in the hash of block 1. So its hash stands for all 8 tokens up to here, not just its own 4.",
+   "fn": "hash_block_tokens",
+   "ran": [
+    0,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "bee96b"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      1
+     ]
+    ]
+   }
+  },
+  "prev": {
+   "call": "hash_block_tokens(no parent, block 1)",
+   "say": "The first block has no block before it, so its parent is a fixed starting hash.",
+   "fn": "hash_block_tokens",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      0
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "Forgot a link",
+  "about": "A block leaves the queue, but only one of its two neighbours is updated.",
+  "stage": "3",
+  "kind": "list",
+  "at": 3,
+  "steps": 8,
+  "mine": {
+   "call": "remove(block 5)",
+   "say": "Block 5 leaves from the middle. Its neighbours 4 and 6 now point at each other. No other block changes, however long the queue is.",
+   "fn": "remove",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "Block 5 sits between 4 and 6. When it leaves from the middle, which blocks must change their links?",
+    "options": [
+     "Only 4 and 6 (and 5 itself)",
+     "Every block behind it",
+     "The head and the tail"
+    ],
+    "answer": 0,
+    "no": "Each block only knows its two neighbours."
+   },
+   "state": {
+    "forward": [
+     4,
+     6
+    ],
+    "backward": [
+     6,
+     5,
+     "broken"
+    ],
+    "count": 2,
+    "out": [
+     1,
+     2,
+     3,
+     5
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     5
+    ]
+   }
+  },
+  "want": {
+   "call": "remove(block 5)",
+   "say": "Block 5 leaves from the middle. Its neighbours 4 and 6 now point at each other. No other block changes, however long the queue is.",
+   "fn": "remove",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "Block 5 sits between 4 and 6. When it leaves from the middle, which blocks must change their links?",
+    "options": [
+     "Only 4 and 6 (and 5 itself)",
+     "Every block behind it",
+     "The head and the tail"
+    ],
+    "answer": 0,
+    "no": "Each block only knows its two neighbours."
+   },
+   "state": {
+    "forward": [
+     4,
+     6
+    ],
+    "backward": [
+     6,
+     4
+    ],
+    "count": 2,
+    "out": [
+     1,
+     2,
+     3,
+     5
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     5
+    ]
+   }
+  },
+  "prev": {
+   "call": "popleft_n(2)",
+   "say": "Blocks 2 and 3 leave together. The head now points at block 4.",
+   "fn": "popleft_n",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "forward": [
+     4,
+     5,
+     6
+    ],
+    "backward": [
+     6,
+     5,
+     4
+    ],
+    "count": 3,
+    "out": [
+     1,
+     2,
+     3
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     2,
+     3
+    ]
+   }
+  }
+ },
+ {
+  "name": "Forgot to count",
+  "about": "A second request shares a block, but the block's counter stays the same.",
+  "stage": "4",
+  "kind": "pool",
+  "at": 3,
+  "steps": 11,
+  "mine": {
+   "call": "touch([1]) for B",
+   "say": "Request B starts with the same system prompt, so it shares block 1. Two requests use it now, and nothing is recomputed.",
+   "fn": "touch",
+   "ran": [
+    0,
+    2
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A"
+    },
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     1
+    ],
+    "used_by": {
+     "1": [
+      "A",
+      "B"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  "want": {
+   "call": "touch([1]) for B",
+   "say": "Request B starts with the same system prompt, so it shares block 1. Two requests use it now, and nothing is recomputed.",
+   "fn": "touch",
+   "ran": [
+    0,
+    2
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 2,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A"
+    },
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     1
+    ],
+    "used_by": {
+     "1": [
+      "A",
+      "B"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  "prev": {
+   "call": "cache_full_blocks() for A",
+   "say": "A's first two blocks are full, so vLLM labels them. Later requests can find them by label. Block 3 is only half full, so it gets none.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A"
+    },
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     1,
+     2
+    ],
+    "used_by": {
+     "1": [
+      "A"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  }
+ }
+]

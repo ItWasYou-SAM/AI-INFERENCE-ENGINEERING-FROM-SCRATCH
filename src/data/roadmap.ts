@@ -377,9 +377,36 @@ export const levels: Level[] = [
           c('C.3', 'route-and-publish', 'Route and publish the benchmark', { lab: 'gpu-required' }),
         ],
       },
+      {
+        id: 'vllm',
+        num: 18,
+        title: 'Inside vLLM: rebuild the core',
+        tagline: "Blank out real functions in vLLM, write them again yourself, and let vLLM's own tests check your work. No GPU needed.",
+        sources: [{ id: 'VLLM', note: 'v0.36.0: vllm/v1/core and its tests' }],
+        chapters: [
+          c('V.1', 'one-request', 'Set up, and follow one request', { lab: 'cpu', interactive: true }),
+          c('V.2', 'block-hashing', 'Stage 2: block hashing', { lab: 'cpu', interactive: true }),
+          c('V.3', 'free-queue', 'Stage 3: the free queue', { lab: 'cpu', interactive: true }),
+          c('V.4', 'block-pool', 'Stage 4: the block pool', { lab: 'cpu', interactive: true }),
+          c('V.5', 'cached-prefix', 'Stage 5: finding a cached prefix', { lab: 'cpu', interactive: true }),
+          c('V.6', 'request-queues', 'Stage 6: the request queues', { lab: 'cpu', interactive: true }),
+          c('V.7', 'preemption', 'Stage 7: preemption', { lab: 'cpu', interactive: true }),
+          c('V.8', 'running-requests', 'Stage 8: scheduling running requests', { lab: 'cpu', interactive: true }),
+          c('V.9', 'waiting-requests', 'Stage 9: letting waiting requests in', { lab: 'cpu', interactive: true }),
+          c('V.10', 'all-together', 'Stage 10: all your code together', { lab: 'cpu', interactive: true }),
+          c('V.11', 'bug-never-reused', 'Bug 1: the memory that never gets reused', { lab: 'cpu', interactive: true }),
+          c('V.12', 'bug-waiting-in-vain', 'Bug 2: the important request that has to wait', { lab: 'cpu', interactive: true }),
+          c('V.13', 'bug-two-strangers', 'Bug 3: two strangers, one hash', { lab: 'cpu', interactive: true }),
+          c('V.14', 'bug-never-happened', 'Bug 4: remembering what never happened', { lab: 'cpu', interactive: true }),
+          c('V.15', 'your-own-contribution', 'Your own contribution'),
+        ],
+      },
     ],
   },
 ];
+
+/** Short name of a module in lists: M9, C for the capstone, V for the vLLM track. */
+export const moduleTag = (m: Pick<Module, 'id' | 'num'>) => (m.id === 'capstone' ? 'C' : m.id === 'vllm' ? 'V' : `M${m.num}`);
 
 export interface FlatChapter extends Chapter {
   module: Module;

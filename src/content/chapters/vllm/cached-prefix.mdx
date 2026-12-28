@@ -1,0 +1,97 @@
+---
+summary: "Everything so far comes together here. A new request arrives, and vLLM asks: how much of this prompt have we already computed? You write the search, and learn about two small rules that surprise almost everyone the first time."
+duration: 45 min
+objectives:
+  - Write the search for the longest cached prefix
+  - Explain why the search can stop at the first miss
+  - Explain why a fully cached prompt still computes something
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+Blocks have names ([stage 2](/learn/vllm/block-hashing)), and labelled blocks stay in memory after their request ends
+([stage 4](/learn/vllm/block-pool)). Now a new request can profit from it.
+
+## The search
+
+Take the request's block hashes in order. For each one, ask the pool if it has a block with that name. Keep the blocks you find, and **stop
+at the first miss**.
+
+Stopping is safe. Each hash has the one before it mixed in, so if block 3 is not there, a match for block 4 would be useless: the request
+cannot use a prefix with a hole in it.
+
+## Two rules that surprise people
+
+**Always leave something to compute.** Suppose the whole prompt is in the cache. The model still has to run on at least one token, because
+its output is where the next token comes from. So the search may cover at most the prompt's length minus one.
+
+**Whole blocks only.** The search works in full blocks. Together with the first rule, this has a funny effect: a prompt of exactly 8 cached
+tokens, with blocks of 4, reuses only 4.
+
+## Watch it work
+
+<StageFigure stage={5} caption="Four prompts look for their prefix in the cache." />
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 5
+python lab.py watch 5     # keep this open next to your editor
+```
+
+This time the work is in two files:
+
+- **`FullAttentionManager.find_longest_cache_hit`** in `single_type_kv_cache_manager.py` is the search itself.
+- **`KVCacheManager.get_computed_blocks`** in `kv_cache_manager.py` is what the scheduler calls. It checks if caching is on, finds the limit,
+  starts the search and packs the result.
+
+Between them sits a coordinator, which passes the call along. You do not need to change it.
+
+The tests of this stage do not notice if you forget to check whether caching is on. Some requests must not read from the cache, so do not
+leave it out.
+
+<Callout type="note" title="What you can ignore">
+  The search has many parameters. You need `block_hashes`, `max_length`, `kv_cache_group_ids`, `block_pool` and `block_size`. The others are for
+  models that split or mix their caches. A normal model has one group, so `kv_cache_group_ids` has one entry, but return one list per entry. The third value of `get_computed_blocks` is for those models too. For a
+  normal model it is always 0.
+</Callout>
+
+```bash
+python lab.py hint 5      # one hint at a time
+python lab.py check 5
+python lab.py diff 5
+```
+
+<Callout type="try" title="Explain it in your own words">
+  Your chat app puts today's date and time at the very start of its system prompt. Use what you learned in stages 2 and 5 to explain what
+  that does to the cache, and how to fix it.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/single_type_kv_cache_manager.py" note="find_longest_cache_hit, at the release this track uses." />
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_manager.py" note="get_computed_blocks, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why may the search stop at the first block that is not cached?',
+      options: ['Later blocks are always smaller', 'A prefix with a hole in it cannot be used', 'The cache is sorted', 'To save GPU memory'],
+      answer: 1,
+      explain: 'Reuse only works from the start of the prompt without gaps. And since hashes are chained, later blocks of the same prompt would not be useful on their own.',
+    },
+    {
+      q: 'Blocks hold 4 tokens. A prompt has 12 tokens, and all of them are cached. How many are reused?',
+      options: ['12', '11', '8', '4'],
+      answer: 2,
+      explain: 'At least one token must be computed, so at most 11 may be reused. That is two whole blocks, or 8 tokens.',
+    },
+  ]}
+/>

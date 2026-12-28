@@ -1,0 +1,231 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "calls",
+ "plan": {},
+ "steps": [
+  {
+   "call": "Request.update_block_hashes()",
+   "say": "The prompt has 10 tokens. vLLM cuts it into blocks of 4, and gives each full block a hash. The hash is how others will find it later.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/request.py",
+    "name": "Request.update_block_hashes",
+    "depth": 0,
+    "stage": "2"
+   }
+  },
+  {
+   "call": "Scheduler.add_request()",
+   "say": "The request joins the waiting queue. Nothing runs yet.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "name": "Scheduler.add_request",
+    "depth": 0,
+    "stage": null
+   }
+  },
+  {
+   "call": "Scheduler.schedule()",
+   "say": "The engine starts a step. The scheduler decides which requests run, and how many tokens each one may compute.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "name": "Scheduler.schedule",
+    "depth": 0,
+    "stage": null
+   }
+  },
+  {
+   "call": "KVCacheManager.get_computed_blocks()",
+   "say": "First question for a new request: has another request already computed the start of this prompt?",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/kv_cache_manager.py",
+    "name": "KVCacheManager.get_computed_blocks",
+    "depth": 1,
+    "stage": "5"
+   }
+  },
+  {
+   "call": "FullAttentionManager.find_longest_cache_hit()",
+   "say": "It looks up the block hashes, one by one. This is the first request, so nothing is found.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/single_type_kv_cache_manager.py",
+    "name": "FullAttentionManager.find_longest_cache_hit",
+    "depth": 2,
+    "stage": "5"
+   }
+  },
+  {
+   "call": "KVCacheManager.allocate_slots()",
+   "say": "The request needs memory for all 10 tokens. That is 3 blocks of 4.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/kv_cache_manager.py",
+    "name": "KVCacheManager.allocate_slots",
+    "depth": 1,
+    "stage": null
+   }
+  },
+  {
+   "call": "BlockPool.get_new_blocks()",
+   "say": "The block pool hands out 3 free blocks, and marks each one as used by one request.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/block_pool.py",
+    "name": "BlockPool.get_new_blocks",
+    "depth": 2,
+    "stage": "4"
+   }
+  },
+  {
+   "call": "FreeKVCacheBlockQueue.popleft_n()",
+   "say": "The blocks come off the front of the free queue.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/kv_cache_utils.py",
+    "name": "FreeKVCacheBlockQueue.popleft_n",
+    "depth": 3,
+    "stage": "3"
+   }
+  },
+  {
+   "call": "BlockPool.cache_full_blocks()",
+   "say": "The two full blocks are labelled with their hashes. From now on, other requests can find them.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/block_pool.py",
+    "name": "BlockPool.cache_full_blocks",
+    "depth": 2,
+    "stage": null
+   }
+  },
+  {
+   "call": "Scheduler.update_from_output()",
+   "say": "The model has run, and gives back one new token. The scheduler adds it to the request.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "name": "Scheduler.update_from_output",
+    "depth": 0,
+    "stage": null
+   }
+  },
+  {
+   "call": "Request.update_block_hashes()",
+   "say": "New token, so vLLM checks again: is another block full? Not yet, so there is no new hash.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/request.py",
+    "name": "Request.update_block_hashes",
+    "depth": 1,
+    "stage": "2"
+   }
+  },
+  {
+   "call": "Scheduler.schedule()",
+   "say": "The next step. The request now needs only one token at a time.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "name": "Scheduler.schedule",
+    "depth": 0,
+    "stage": null
+   }
+  },
+  {
+   "call": "Scheduler.update_from_output()",
+   "say": "The second token arrives. That is all this request asked for, so it is finished.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "name": "Scheduler.update_from_output",
+    "depth": 0,
+    "stage": null
+   }
+  },
+  {
+   "call": "KVCacheManager.free()",
+   "say": "The request gives back its blocks.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/kv_cache_manager.py",
+    "name": "KVCacheManager.free",
+    "depth": 1,
+    "stage": null
+   }
+  },
+  {
+   "call": "BlockPool.free_blocks()",
+   "say": "No other request uses them, so every count goes to 0. The two labelled blocks keep their contents, in case someone needs them.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/block_pool.py",
+    "name": "BlockPool.free_blocks",
+    "depth": 2,
+    "stage": "4"
+   }
+  },
+  {
+   "call": "FreeKVCacheBlockQueue.append_n()",
+   "say": "The labelled blocks join the back of the free queue, to be kept as long as possible.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {},
+   "show": {
+    "file": "vllm/v1/core/kv_cache_utils.py",
+    "name": "FreeKVCacheBlockQueue.append_n",
+    "depth": 3,
+    "stage": "3"
+   }
+  }
+ ]
+}

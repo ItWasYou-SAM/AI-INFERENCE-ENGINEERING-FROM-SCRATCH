@@ -1,0 +1,411 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "sched",
+ "plan": {
+  "_preempt_request": [
+   "Give back all of its memory",
+   "Mark it as preempted",
+   "Forget its progress, but keep the tokens it wrote",
+   "Put it back at the front of the waiting queue"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before the first step",
+   "say": "Three requests wait. There are only 4 blocks of memory, with room for 4 tokens each.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {},
+    "running": [],
+    "waiting": [
+     "A",
+     "B",
+     "C"
+    ],
+    "preempted": [],
+    "free": 4,
+    "done": [],
+    "progress": {
+     "A": [
+      0,
+      7
+     ],
+     "B": [
+      0,
+      7
+     ],
+     "C": [
+      0,
+      3
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 4,
+    "history": [],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 1",
+   "say": "A and B each have a prompt of 7 tokens, and get 2 blocks. All the memory is in use now, so C must wait.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 7,
+     "B": 7
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "A": [
+      7,
+      7
+     ],
+     "B": [
+      7,
+      7
+     ],
+     "C": [
+      0,
+      3
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 4,
+    "history": [
+     {
+      "tokens": {
+       "A": 7,
+       "B": 7
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 2",
+   "say": "A and B compute one token each. Their blocks are full now.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 1
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "A": [
+      8,
+      8
+     ],
+     "B": [
+      8,
+      8
+     ],
+     "C": [
+      0,
+      3
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 4,
+    "history": [
+     {
+      "tokens": {
+       "A": 7,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 3",
+   "say": "A needs a third block, and there is none. So B, the last one that came in, must give back its memory. Its progress is 0 again. It goes to the front of the queue, before C, because it has waited before.",
+   "fn": "_preempt_request",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "Both running requests need one more block, and no block is free. What does vLLM do?",
+    "options": [
+     "Both wait",
+     "The last one that came in gives back its memory",
+     "It writes over old tokens"
+    ],
+    "answer": 1,
+    "no": "If both wait, nobody ever gives memory back, and nothing moves again."
+   },
+   "state": {
+    "tokens": {
+     "A": 1
+    },
+    "running": [
+     "A"
+    ],
+    "waiting": [
+     "B",
+     "C"
+    ],
+    "preempted": [
+     "B"
+    ],
+    "free": 1,
+    "done": [],
+    "progress": {
+     "A": [
+      9,
+      9
+     ],
+     "B": [
+      0,
+      9
+     ],
+     "C": [
+      0,
+      3
+     ]
+    },
+    "times_preempted": {
+     "B": 1
+    }
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 4,
+    "history": [
+     {
+      "tokens": {
+       "A": 7,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1
+      },
+      "preempted": [
+       "B"
+      ]
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 4",
+   "say": "A goes on alone. B needs 3 blocks to start again, and only 1 is free. So it waits, and C waits behind it.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1
+    },
+    "running": [
+     "A"
+    ],
+    "waiting": [
+     "B",
+     "C"
+    ],
+    "preempted": [],
+    "free": 1,
+    "done": [],
+    "progress": {
+     "A": [
+      10,
+      10
+     ],
+     "B": [
+      0,
+      9
+     ],
+     "C": [
+      0,
+      3
+     ]
+    },
+    "times_preempted": {
+     "B": 1
+    }
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 4,
+    "history": [
+     {
+      "tokens": {
+       "A": 7,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1
+      },
+      "preempted": [
+       "B"
+      ]
+     },
+     {
+      "tokens": {
+       "A": 1
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 5",
+   "say": "A is done, and its memory is free. B starts again. It computes its 7 prompt tokens and the 2 it had already written, all at once: 9 tokens. The user of B sees only a short pause. C comes in too.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "B": 9,
+     "C": 3
+    },
+    "running": [
+     "B",
+     "C"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 0,
+    "done": [
+     "A"
+    ],
+    "progress": {
+     "A": [
+      10,
+      11
+     ],
+     "B": [
+      9,
+      9
+     ],
+     "C": [
+      3,
+      3
+     ]
+    },
+    "times_preempted": {
+     "B": 1
+    }
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 4,
+    "history": [
+     {
+      "tokens": {
+       "A": 7,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1
+      },
+      "preempted": [
+       "B"
+      ]
+     },
+     {
+      "tokens": {
+       "A": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "B": 9,
+       "C": 3
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  }
+ ]
+}

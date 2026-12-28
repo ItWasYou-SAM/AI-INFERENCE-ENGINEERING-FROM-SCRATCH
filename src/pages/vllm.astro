@@ -1,0 +1,172 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Mistakes from '../components/vllm/Mistakes.astro';
+import Setup from '../components/vllm/Setup.mdx';
+import StageFigure from '../components/vllm/StageFigure.astro';
+import recording from '../data/vllm/stage-4.json';
+import { allChapters, allModules } from '../data/roadmap';
+
+const chapters = allChapters.filter((c) => c.module.id === 'vllm');
+const parts = [
+  { name: 'Rebuild it', text: 'Each stage begins with a clean vLLM where only its own functions are missing. Going in order is easiest, but you can start anywhere.', chapters: chapters.slice(0, 10) },
+  { name: 'Fix real bugs', text: 'Bugs that vLLM really had. You get a report from a user. You write a test that fails, find the bug, and compare your fix with the one that was merged.', chapters: chapters.slice(10, 14) },
+  { name: 'Contribute', text: 'You know this part of vLLM now. Find something of your own.', chapters: chapters.slice(14) },
+];
+const track = allModules.find((m) => m.id === 'vllm')!;
+const about: Record<string, string> = {
+  'V.1': "Install vLLM's CPU version, then follow one request through the files you will work in.",
+  'V.2': 'Give every block of a prompt a fingerprint, so that vLLM can see when two prompts start the same.',
+  'V.3': 'Write a linked list that can give up a block from its middle without searching.',
+  'V.4': 'Count who uses each block, keep the useful ones, and choose which to give away next.',
+  'V.5': 'Search for the part of a prompt that was already computed, so that nobody computes it twice.',
+  'V.6': 'Write two waiting lines: first come first served, and by priority.',
+  'V.7': 'Take the memory back from one request, so that the others can go on, without losing a word.',
+  'V.8': 'Share the tokens of a step between the running requests, and choose who loses when memory runs out.',
+  'V.9': 'Decide how much of a new prompt fits into this step, and let the request in.',
+  'V.10': 'Put all your code into one vLLM, and let a small real model write with it.',
+  'V.11': 'Go from a report to a test, and from the test to the bug. The answers are right, but the memory is used in the wrong order.',
+  'V.12': 'An important request has memory and budget, and still does not get its turn.',
+  'V.13': 'Two requests that have nothing to do with each other get the same hash.',
+  'V.14': 'Very rarely, an answer makes no sense. The hardest one, and still in the release you installed.',
+  'V.15': 'Find a problem yourself, make sure it is real and free, and send a fix that is easy to say yes to.',
+};
+const steps = [
+  ['Read', 'A short page explains one idea. Its figure plays a recording of real vLLM.'],
+  ['Start', 'One command blanks out a few functions in your own copy of vLLM.'],
+  ['Write', 'You write them again. A live view next to your editor updates on every save.'],
+  ['Check', "vLLM's own tests decide whether your code is right."],
+  ['Compare', "See your version next to vLLM's, and find out what theirs handles that yours does not."],
+];
+const questions: [string, string, string[]?][] = [
+  ['Do I need a GPU?', 'No. This part of vLLM decides who runs and where memory is. It is plain Python, and it runs on a laptop.'],
+  ['What should I know already?', 'Python, and a little git. If the KV cache is new to you, start with these two chapters:', ['1.5', '9.3']],
+  ['What if I get stuck?', "Ask for a hint. Most stages and all bugs have three, and they come one at a time. vLLM's answer is there too, if you really want it."],
+  ['Can I break anything?', 'No. Your copy of vLLM lives in its own folder. Delete that folder and run setup again to start over.'],
+  ['Which vLLM is this?', `The release ${recording.vllm}. The track stays on one release, because the exercises and the tests must fit together exactly.`],
+  ['Is this made by the vLLM project?', 'No. It is an independent, free course. vLLM is open source under the Apache 2.0 license.'],
+];
+---
+
+<BaseLayout title="Inside vLLM" description="Blank out real functions in vLLM, write them again yourself, and let vLLM's own tests check your work. Free, and no GPU needed.">
+  <section class="mx-auto max-w-5xl px-5 pt-14">
+    <h1 class="rise max-w-3xl text-5xl sm:text-6xl">Rebuild the heart of <span class="text-blue italic">vLLM</span>, one function at a time</h1>
+    <p class="rise mt-6 max-w-2xl text-lg text-ink-soft" style="animation-delay:80ms">
+      Not a toy copy. You blank out real functions in the real vLLM, write them again yourself, and vLLM's own tests tell you if they work.
+      Then you find and fix bugs that vLLM really had.
+      It is free, and you do not need a GPU.
+    </p>
+    <div class="rise mt-7 flex flex-wrap gap-3" style="animation-delay:140ms">
+      <a href={chapters[0].path} class="rounded-full bg-ink px-6 py-3 font-mono text-xs text-paper transition-colors hover:bg-blue">Set up and start</a>
+      <a href="#stages" class="rounded-full border border-ink px-6 py-3 font-mono text-xs transition-colors hover:bg-ink hover:text-paper">See the stages</a>
+    </div>
+  </section>
+
+  <section class="mx-auto mt-16 max-w-5xl px-5" aria-labelledby="see">
+    <h2 id="see" class="text-3xl sm:text-4xl">See what vLLM does</h2>
+    <p class="mt-3 max-w-2xl text-ink-soft">
+      Four requests share eight blocks of memory. Step through it. Twice, you have to guess what happens next.
+    </p>
+    <StageFigure stage={4} caption="The block pool, from stage 4." />
+  </section>
+
+  <section class="mx-auto mt-16 max-w-5xl px-5" aria-labelledby="wrong">
+    <h2 id="wrong" class="text-3xl sm:text-4xl">Then see where your code goes wrong</h2>
+    <p class="mt-3 mb-6 max-w-2xl text-ink-soft">
+      A failing test says that something is wrong. The live view shows you where. It runs your code and vLLM's on the same small example, and
+      stops at the first difference. Here are three mistakes that are easy to make.
+    </p>
+    <Mistakes />
+  </section>
+
+  <section class="mx-auto mt-20 max-w-5xl px-5" aria-labelledby="how">
+    <h2 id="how" class="text-3xl sm:text-4xl">How a stage works</h2>
+    <ol class="mt-7 grid gap-x-8 gap-y-6 sm:grid-cols-2 lg:grid-cols-5 lg:gap-x-6">
+      {steps.map(([name, text], i) => (
+        <li class="border-t-2 border-ink pt-3">
+          <h3 class="text-xl"><span class="mr-1.5 font-mono text-sm text-ink-soft">{i + 1}</span>{name}</h3>
+          <p class="mt-1.5 text-[0.95rem] leading-relaxed text-ink-soft">{text}</p>
+        </li>
+      ))}
+    </ol>
+  </section>
+
+  <section id="stages" class="mx-auto mt-20 max-w-5xl scroll-mt-20 px-5" aria-labelledby="stages-title">
+    <h2 id="stages-title" class="text-3xl sm:text-4xl">Rebuild, fix, contribute</h2>
+    {parts.map((part) => (
+      <div class="mt-9 grid gap-x-10 gap-y-3 lg:grid-cols-[1fr_2.2fr]">
+        <div>
+          <h3 class="text-2xl">{part.name}</h3>
+          <p class="mt-1.5 max-w-xl text-[0.95rem] leading-relaxed text-ink-soft">{part.text}</p>
+        </div>
+        <ol class="divide-y divide-dashed divide-rule border-y border-dashed border-rule">
+          {part.chapters.map((c) => (
+            <li>
+              <a href={c.path} data-chapter-row={c.key} class="group grid grid-cols-[3.25rem_1fr_auto] items-baseline gap-x-2 py-4 transition-colors hover:bg-paper-2">
+                <span class="pl-1 font-mono text-sm text-ink-soft">{c.id}</span>
+                <span>
+                  <span class="block font-display text-lg leading-snug group-hover:underline">{c.title}</span>
+                  <span class="mt-0.5 block text-[0.95rem] text-ink-soft">{about[c.id]}</span>
+                </span>
+                <span data-done hidden class="pr-2 font-mono text-xs text-ink">✓ done</span>
+              </a>
+            </li>
+          ))}
+        </ol>
+      </div>
+    ))}
+  </section>
+
+  <section class="mx-auto mt-20 max-w-5xl px-5" aria-labelledby="setup">
+    <h2 id="setup" class="text-3xl sm:text-4xl">Set it up once</h2>
+    <div class="mt-6 grid gap-8 lg:grid-cols-[1.4fr_1fr]">
+      <div class="min-w-0 space-y-4">
+        <Setup />
+      </div>
+      <div>
+        <h3 class="text-xl">You need</h3>
+        <ul class="mt-2 list-disc space-y-1.5 pl-5 text-ink-soft">
+          <li>Linux. On Windows, WSL2 should work, but we have not tested it.</li>
+          <li>Python 3.11 or newer, <a class="text-blue underline underline-offset-4" href="https://git-scm.com/">git</a> and <a class="text-blue underline underline-offset-4" href="https://docs.astral.sh/uv/">uv</a>.</li>
+          <li>6 GB of free disk. Setup uses about 3.5 GB of it.</li>
+        </ul>
+        <p class="mt-4 text-ink-soft">
+          Nothing has to be compiled. When setup ends, it runs some of vLLM's tests on your computer to prove that everything works.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="mx-auto mt-20 max-w-5xl px-5" aria-labelledby="questions">
+    <h2 id="questions" class="text-3xl sm:text-4xl">Questions</h2>
+    <dl class="mt-6 grid gap-x-10 gap-y-7 md:grid-cols-2">
+      {questions.map(([q, a, links = []]) => (
+        <div>
+          <dt class="font-display text-lg">{q}</dt>
+          <dd class="mt-1 text-[0.95rem] leading-relaxed text-ink-soft">
+            {a}
+            {links.map((id) => {
+              const c = allChapters.find((x) => x.id === id)!;
+              return <a class="mt-1 block text-blue underline underline-offset-4" href={c.path}>{c.id} {c.title}</a>;
+            })}
+          </dd>
+        </div>
+      ))}
+    </dl>
+    <p class="mt-12">
+      <a href={chapters[0].path} class="inline-block rounded-full bg-ink px-6 py-3 font-mono text-xs text-paper transition-colors hover:bg-blue">Set up and start</a>
+      <span class="ml-4 text-ink-soft">{track.chapters.length} pages are ready.</span>
+    </p>
+  </section>
+</BaseLayout>
+
+<script>
+  import { getDone } from '../lib/progress';
+  // the same progress as the "Mark chapter complete" button at the end of each page
+  const mark = () => {
+    const done = getDone();
+    document.querySelectorAll<HTMLElement>('[data-chapter-row]').forEach((row) => {
+      row.querySelector<HTMLElement>('[data-done]')!.hidden = !done.has(row.dataset.chapterRow!);
+    });
+  };
+  document.addEventListener('astro:page-load', mark);
+</script>
