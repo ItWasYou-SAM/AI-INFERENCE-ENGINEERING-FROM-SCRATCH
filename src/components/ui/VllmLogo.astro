@@ -1,0 +1,15 @@
+---
+// The official vLLM logo, unchanged, from https://github.com/vllm-project/media-kit. `mark` is the small one without letters.
+// The files have empty space around the logo, so give them a bit more height than the text beside them.
+interface Props { mark?: boolean; class?: string; alt?: string }
+const { mark, class: extra = '', alt = 'vLLM' } = Astro.props;
+---
+
+{mark ? (
+  <img src="/brand/vllm-mark.svg" width="96" height="96" alt={alt} class={extra} />
+) : (
+  <>
+    <img src="/brand/vllm-logo.svg" width="384" height="192" alt={alt} class:list={[extra, 'dark:hidden']} />
+    <img src="/brand/vllm-logo-dark.svg" width="384" height="192" alt={alt} class:list={[extra, 'not-dark:hidden']} />
+  </>
+)}

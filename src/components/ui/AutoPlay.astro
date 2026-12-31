@@ -1,0 +1,29 @@
+---
+// Makes the figure inside it play by itself, with a Pause and Play button below. What it plays is in src/data/tours.ts.
+interface Props { class?: string }
+const { class: extra } = Astro.props;
+---
+
+<auto-figure class:list={['block', extra]}>
+  <div data-box><slot /></div>
+  <div data-bar class="invisible mt-4 flex items-center gap-3 border-t border-dashed border-rule pt-3 font-mono text-xs text-ink-soft">
+    <button type="button" class="min-w-[5.6rem] rounded-md border border-ink-soft bg-paper px-3 py-1.5 text-ink transition-colors hover:bg-paper-3">
+      <span data-sign aria-hidden="true">❚❚</span> <span data-word>Pause</span>
+    </button>
+    <span data-hint>playing by itself · touch anything to take over</span>
+  </div>
+</auto-figure>
+
+<script>
+  import { Autoplay } from '../../lib/autoplay';
+
+  // a custom element starts again by itself when the site swaps pages without a full reload
+  class AutoFigure extends HTMLElement {
+    #player?: Autoplay;
+    connectedCallback() {
+      this.#player = new Autoplay(this.querySelector('[data-box]')!, this.querySelector('[data-bar]')!);
+    }
+    disconnectedCallback() { this.#player?.destroy(); }
+  }
+  if (!customElements.get('auto-figure')) customElements.define('auto-figure', AutoFigure);
+</script>

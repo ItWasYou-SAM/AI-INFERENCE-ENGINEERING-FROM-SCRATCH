@@ -1,22 +1,26 @@
 ---
+import { X_HANDLE } from '../data/roadmap';
 import { ClientRouter } from 'astro:transitions';
 import Analytics from '@vercel/analytics/astro';
 import '@fontsource-variable/fraunces/full.css';
 import '@fontsource-variable/source-serif-4';
 import '@fontsource-variable/jetbrains-mono';
 import '../styles/global.css';
-import KVHorizon from '../components/viz/KVHorizon.tsx';
+import SiteFooter from '../components/ui/SiteFooter.astro';
 import SiteHeader from '../components/ui/SiteHeader.astro';
 
 interface Props {
   title: string;
   description?: string;
   wide?: boolean;
+  /** The picture that link previews show, from public/, 1200 x 630 */
+  card?: { src: string; alt: string };
 }
-const { title, description = 'Learn AI inference engineering from first principles: GPUs, CUDA, KV caches, serving engines and distributed inference.' } = Astro.props;
+const { title, description = 'Learn AI inference engineering from first principles: GPUs, CUDA, KV caches, serving engines and distributed inference.',
+  card = { src: '/og-home.jpg', alt: 'Inference engineering, from scratch. Below the words, requests travel between cities on a dark globe.' } } = Astro.props;
 const fullTitle = title === 'Home' ? 'Inference Engineering, from Scratch' : `${title} · Inference Engineering`;
 const canonical = new URL(Astro.url.pathname, Astro.site).href;
-const ogImage = new URL('/og.jpg', Astro.site).href;
+const ogImage = new URL(card.src, Astro.site).href;
 ---
 
 <!doctype html>
@@ -34,8 +38,10 @@ const ogImage = new URL('/og.jpg', Astro.site).href;
     <meta property="og:image" content={ogImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Inference Engineering, from Scratch: how LLMs are served, from GPU memory to KV caches, batching and routing." />
+    <meta property="og:image:alt" content={card.alt} />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content={`@${X_HANDLE}`} />
+    <meta name="twitter:creator" content={`@${X_HANDLE}`} />
     <meta name="twitter:title" content={fullTitle} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={ogImage} />
@@ -63,21 +69,7 @@ const ogImage = new URL('/og.jpg', Astro.site).href;
     <main id="main">
       <slot />
     </main>
-    <!-- The page ends on the KV cache: what the model remembers -->
-    <footer class="relative mt-24 h-[31rem] overflow-hidden bg-[#030407] text-[#f4f2ec] sm:h-[34rem]">
-      <KVHorizon client:visible top={0.47} />
-      <div class="pointer-events-none relative mx-auto flex h-[47%] max-w-6xl flex-col items-center justify-center px-5 pt-6 text-center">
-        <p class="font-display text-[1.7rem] whitespace-nowrap sm:text-4xl">Inference<span class="text-[#8f8d86]">/</span><span class="italic">from scratch</span></p>
-        <p class="mt-3 text-[0.98rem] text-[#cfcdc6]">Built on open-source repos, books and papers.</p>
-        <nav class="pointer-events-auto mt-5 flex flex-wrap justify-center gap-x-7 gap-y-2 font-mono text-xs" aria-label="Footer">
-          {
-            [['/roadmap', 'Roadmap'], ['/sources', 'Sources'], ['/learn/m09/kv-cache-size', 'The KV cache, 9.1'], ['https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH', 'GitHub']].map(([href, label]) => (
-              <a href={href} class="underline decoration-[#f4f2ec]/35 underline-offset-[6px] transition-colors hover:decoration-current">{label}</a>
-            ))
-          }
-        </nav>
-      </div>
-    </footer>
+    <SiteFooter />
 
     <script>
       // reveal-on-scroll for any element with .reveal

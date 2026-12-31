@@ -40,7 +40,10 @@ const c = (id: string, slug: string, title: string, extra: Partial<Chapter> = {}
   ...extra,
 });
 
-export const levels: Level[] = [
+/** The vLLM track. While this is false, /vllm says "coming soon", its chapters are not built, and nothing links to them. */
+export const VLLM_OPEN: boolean = false;
+
+const everything: Level[] = [
   {
     num: 1,
     name: 'Beginner',
@@ -405,6 +408,9 @@ export const levels: Level[] = [
   },
 ];
 
+/** What readers can see now. */
+export const levels: Level[] = VLLM_OPEN ? everything : everything.map((l) => ({ ...l, modules: l.modules.filter((m) => m.id !== 'vllm') }));
+
 /** Short name of a module in lists: M9, C for the capstone, V for the vLLM track. */
 export const moduleTag = (m: Pick<Module, 'id' | 'num'>) => (m.id === 'capstone' ? 'C' : m.id === 'vllm' ? 'V' : `M${m.num}`);
 
@@ -434,3 +440,9 @@ export const labMeta: Record<Lab, { label: string; short: string; color: string 
   'gpu-optional': { label: 'GPU optional', short: 'GPU optional', color: 'var(--amber)' },
   'gpu-required': { label: 'GPU required (Colab or a rented GPU)', short: 'GPU', color: 'var(--red)' },
 };
+
+/** The author's account on X, without the @. */
+export const X_HANDLE = 'ItWasYou_SAM';
+export const COFFEE_URL = 'https://buymeacoffee.com/shivamsingi';
+/** The link preview picture of the vLLM track. Other pages use the default one. */
+export const vllmCard = { src: '/og-vllm.jpg', alt: 'Rebuild the heart of vLLM, one function at a time. The live view shows where your code differs from vLLM.' };

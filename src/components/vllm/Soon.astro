@@ -1,0 +1,186 @@
+---
+// What /vllm shows until the track opens (VLLM_OPEN in src/data/roadmap.ts): how vLLM works in four moving drawings, and the code window of the home page.
+import Welcome from './Welcome.astro';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Rebuild from '../home/Rebuild.astro';
+import VllmLogo from '../ui/VllmLogo.astro';
+import { vllmCard, X_HANDLE } from '../../data/roadmap';
+
+const REPO = 'https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH';
+const range = (n: number) => Array.from({ length: n }, (_, i) => i);
+
+// 1. the engine: which request (b, y, w) owns each block of memory; '-' is free
+const owners = 'bbbyyw' + 'ybbw-y' + 'wyb-bb' + 'y-wbyy' + 'b-y-w-';
+const lines = [['b', 5], ['y', 4], ['w', 3], ['b', 4]] as const;
+const ways = { in: 'M196 185 C225 185 225 185 254 185', memory: 'M446 185 C475 185 485 185 510 185', gpu: 'M736 185 C765 185 775 185 800 185', back: 'M880 278 C880 350 780 350 600 350 C440 350 350 350 350 300' };
+
+// 2. pages: request -> the free blocks its pieces went to (column, row)
+const pages = { b: [[0, 1], [3, 0], [1, 3], [2, 2]], y: [[2, 0], [0, 3], [3, 2]] } as Record<string, number[][]>;
+
+// 3. four seats, [colour, start, end] in hundredths of the time shown
+const seats = [
+  [['b', 0, 30], ['y', 31, 74], ['w', 75, 100]],
+  [['y', 0, 54], ['b', 55, 100]],
+  [['w', 0, 20], ['b', 21, 60], ['y', 61, 100]],
+  [['b', 0, 44], ['w', 45, 79], ['y', 80, 100]],
+] as [string, number, number][][];
+
+---
+
+<BaseLayout title="Inside vLLM, coming soon" card={vllmCard} description="Soon: rebuild real functions of vLLM yourself, checked by vLLM's own tests, and fix bugs it really had. Free, and no GPU needed.">
+  <Welcome />
+  <vllm-soon class="block">
+    <section class="mx-auto flex max-w-5xl flex-col items-center px-5 pt-16 text-center sm:pt-20">
+      <p class="rise rounded-full bg-[#ffc93c] px-4 py-1.5 font-mono text-sm text-[#0a1f4d]">Coming soon</p>
+      <h1 class="rise mt-6 text-[clamp(3.2rem,10vw,7.5rem)] leading-none">Go inside <span class="whitespace-nowrap"><VllmLogo class="soon-logo" /></span></h1>
+      <p class="rise mt-6 max-w-xl text-lg text-ink-soft" style="animation-delay:80ms">Take real functions out of vLLM, and write them again yourself. Free, and no GPU needed.</p>
+      <a href={`https://x.com/${X_HANDLE}`} target="_blank" rel="noopener" class="rise mt-7 rounded-full bg-ink px-7 py-3.5 font-mono text-xs text-paper transition-colors hover:bg-blue" style="animation-delay:140ms">Follow me to hear when it opens</a>
+    </section>
+
+    <section class="mx-auto mt-14 max-w-6xl px-5" aria-label="How vLLM works">
+      <div>
+        <p class="text-center text-sm text-ink-soft sm:hidden">Swipe the drawing to see all of it →</p>
+        <div class="overflow-x-auto" tabindex="0" role="group" aria-label="Drawing of the engine">
+          <svg viewBox="0 0 980 372" class="w-full min-w-[42rem]" role="img" aria-label="Requests enter the scheduler. It gives them blocks of memory and sends them to the GPU. The new tokens go back to the scheduler for the next step.">
+            <g class="label"><text x="104" y="56">Requests</text><text x="350" y="56">Scheduler</text><text x="623" y="56">KV cache memory</text><text x="880" y="56">GPU</text></g>
+            <g class="way">{Object.values(ways).map((d) => <path d={d}></path>)}</g>
+            {lines.map(([c, n], r) => (
+              <g transform={`translate(12 ${78 + r * 56})`}><rect class="line" width="184" height="42" rx="21"></rect>
+                {range(n).map((i) => <rect class={c} x={18 + i * 30} y="11" width="20" height="20" rx="6"></rect>)}</g>
+            ))}
+            <rect class="line" x="256" y="78" width="188" height="214" rx="18"></rect>
+            <text class="small" x="276" y="108">running now</text>
+            {(['b', 'y', 'w'] as const).map((c, i) => (
+              <g transform={`translate(276 ${122 + i * 34})`}><rect class="slot" width="148" height="22" rx="7"></rect><rect class={`${c} grow`} style={`--i:${i}`} width="148" height="22" rx="7"></rect></g>
+            ))}
+            <text class="small" x="276" y="246">waiting</text>
+            <rect class="b wait" x="276" y="256" width="46" height="20" rx="7"></rect>
+            <g transform="translate(512 78)"><rect class="line" width="224" height="214" rx="18"></rect>
+              {[...owners].map((c, i) => <rect class={c === '-' ? 'free' : `${c} cell`} style={`--i:${i % 7}`} x={17 + (i % 6) * 33} y={18 + Math.floor(i / 6) * 37} width="26" height="28" rx="6"></rect>)}</g>
+            <g transform="translate(802 100)">
+              {range(6).map((i) => <path class="pin" d={`M${24 + i * 22} 0v-12M${24 + i * 22} 158v12`}></path>)}
+              <rect class="line" width="158" height="158" rx="16"></rect>
+              {range(25).map((i) => <rect class={`${'byw'[(i * 7) % 3]} core`} style={`--i:${(i * 7) % 11}`} x={17 + (i % 5) * 26} y={17 + Math.floor(i / 5) * 26} width="19" height="19" rx="4"></rect>)}
+            </g>
+            {Object.entries(ways).flatMap(([k, d]) => (['b', 'y', 'w'] as const).map((c, i) => <rect class={`${c} go`} style={`offset-path:path('${d}');--t:${k === 'back' ? 3 : 1.5}s;--d:${(-i * (k === 'back' ? 1 : 0.5)).toFixed(1)}s`} x="-6" y="-6" width="12" height="12" rx="4"></rect>))}
+            <text class="small mid" x="600" y="338">one new token for each request</text>
+          </svg>
+        </div>
+        <div class="mt-2 flex justify-center"><button type="button" data-toggle class="rounded-full border border-rule px-4 py-2 font-mono text-xs text-ink-soft transition-colors hover:border-ink hover:text-ink">Pause the drawings</button></div>
+      </div>
+    </section>
+
+    <section class="mx-auto mt-20 max-w-6xl px-5" aria-labelledby="code">
+      <h2 id="code" class="mb-9 text-center text-3xl sm:text-4xl">The real code. <span class="text-ink-soft">Written by you.</span></h2>
+      <Rebuild link={false} />
+    </section>
+
+    <section class="mx-auto mt-24 max-w-6xl px-5" aria-label="Three ideas you will build">
+      <div class="grid gap-x-10 gap-y-14 md:grid-cols-3">
+        <article class="text-center">
+          <svg viewBox="0 0 320 210" role="img" aria-label="The pieces of two requests go to free blocks anywhere in memory.">
+            <g class="label s"><text x="12" y="18" style="text-anchor:start">Two requests</text><text x="232" y="18">Memory</text></g>
+            {range(16).map((i) => <rect class="free" x={164 + (i % 4) * 36} y={34 + Math.floor(i / 4) * 42} width="28" height="32" rx="6"></rect>)}
+            {Object.entries(pages).flatMap(([c, list], r) => list.map(([x, y], i) => {
+              const k = r * 4 + i, from = { x: 12 + r * 38, y: 34 + i * 42 }, to = { x: 164 + x * 36, y: 34 + y * 42 };
+              return <><rect class={`${c} soft`} x={from.x} y={from.y} width="28" height="32" rx="6"></rect>
+                <path class={`${c} thread`} pathLength="1" style={`--i:${k}`} d={`M${from.x + 28} ${from.y + 16}C${from.x + 78} ${from.y + 16} ${to.x - 44} ${to.y + 16} ${to.x} ${to.y + 16}`}></path>
+                <rect class={`${c} land`} style={`--i:${k}`} x={to.x} y={to.y} width="28" height="32" rx="6"></rect></>;
+            }))}
+          </svg>
+          <h2 class="mt-4 text-xl">Paged memory</h2>
+          <p class="mt-1 mx-auto max-w-xs text-[0.95rem] leading-snug text-ink-soft">A chat does not need one long row. Its pieces go wherever a block is free.</p>
+        </article>
+
+        <article class="text-center">
+          <svg viewBox="0 0 320 210" role="img" aria-label="Four places on the GPU. When one request ends, the next one takes its place at once.">
+            <g class="label s"><text x="160" y="18">Time</text></g><path class="arrow" d="M186 13h112m-7-5 7 5-7 5"></path>
+            <clipPath id="soon-time"><rect class="reveal-time" x="12" y="26" width="296" height="180"></rect></clipPath>
+            {seats.map((_, r) => <rect class="slot" x="12" y={34 + r * 42} width="296" height="32" rx="8"></rect>)}
+            <g clip-path="url(#soon-time)">
+              {seats.flatMap((row, r) => row.map(([c, a, b]) => <rect class={c} x={12 + a * 2.96} y={34 + r * 42} width={(b - a) * 2.96} height="32" rx="8"></rect>))}
+            </g>
+            <path class="now" d="M12 28v172"></path>
+          </svg>
+          <h2 class="mt-4 text-xl">Continuous batching</h2>
+          <p class="mt-1 mx-auto max-w-xs text-[0.95rem] leading-snug text-ink-soft">One request ends, the next takes its place at once. No place stays empty.</p>
+        </article>
+
+        <article class="text-center">
+          <svg viewBox="0 0 320 210" role="img" aria-label="Two prompts begin the same. The shared beginning is computed once, and then they part.">
+            <path class="way" d="M40 105H150C180 105 176 58 204 58H280M150 105C180 105 176 152 204 152H280"></path>
+            {range(3).map((i) => <rect class="w" x={20 + i * 46} y="87" width="36" height="36" rx="8"></rect>)}
+            {range(2).map((i) => <><rect class="b" x={204 + i * 46} y="40" width="36" height="36" rx="8"></rect><rect class="y" x={204 + i * 46} y="134" width="36" height="36" rx="8"></rect></>)}
+            <path class="arrow" d="M22 140v8h124v-8"></path><g class="label s"><text x="84" y="170">computed once</text></g>
+            <circle class="b go" r="7" style="offset-path:path('M38 105H150C180 105 176 58 204 58H270');--t:3.6s;--d:0s"></circle>
+            <circle class="y go" r="7" style="offset-path:path('M150 105C180 105 176 152 204 152H270');--t:3.6s;--d:-1.8s"></circle>
+          </svg>
+          <h2 class="mt-4 text-xl">Shared beginnings</h2>
+          <p class="mt-1 mx-auto max-w-xs text-[0.95rem] leading-snug text-ink-soft">Two prompts start with the same words? vLLM reads those words only once.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="mx-auto mt-20 max-w-2xl px-5 text-center">
+      <p class="text-lg text-ink-soft">To hear when it opens, <a class="text-blue underline underline-offset-4" href={`https://x.com/${X_HANDLE}`}>follow @{X_HANDLE} on X</a> or <a class="text-blue underline underline-offset-4" href={REPO}>watch the project on GitHub</a>.</p>
+      <p class="mt-4 text-sm text-ink-soft">An independent course, not made by the vLLM project. The vLLM logo belongs to the vLLM project. The drawings are our own and show the ideas, not every detail.</p>
+    </section>
+  </vllm-soon>
+</BaseLayout>
+
+<style>
+  h1 :global(.soon-logo) { display: inline-block; height: 1.46em; width: auto; max-width: none; margin: -0.5em -0.3em -0.42em -0.24em; vertical-align: baseline; }
+  :global([data-theme='dark']) h1 :global(.soon-logo[src$='logo.svg']), :global([data-theme='light']) h1 :global(.soon-logo[src$='dark.svg']) { display: none; }
+  vllm-soon { --b: #3b8bea; --y: #ffc22e; --w: #fff; --edge: color-mix(in srgb, currentColor 75%, transparent); }
+  :global([data-theme='dark']) vllm-soon { --b: #4da3ff; --y: #ffc93c; --edge: transparent; }
+  svg { display: block; width: 100%; }
+  .b { fill: var(--b); } .y { fill: var(--y); } .w { fill: var(--w); }
+  :is(rect, circle):is(.b, .y, .w) { stroke: var(--edge); stroke-width: 1.4; }
+  .line { fill: color-mix(in srgb, currentColor 3%, transparent); stroke: color-mix(in srgb, currentColor 75%, transparent); stroke-width: 2; }
+  .slot { fill: color-mix(in srgb, currentColor 8%, transparent); }
+  .free { fill: none; stroke: color-mix(in srgb, currentColor 40%, transparent); stroke-width: 1.5; stroke-dasharray: 4 4; }
+  .pin, .arrow { fill: none; stroke: color-mix(in srgb, currentColor 75%, transparent); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+  .arrow { stroke-width: 1.8; }
+  .way, .way path { fill: none; stroke: color-mix(in srgb, currentColor 40%, transparent); stroke-width: 2; stroke-dasharray: 3 6; stroke-linecap: round; }
+  .label text { fill: currentColor; font: 20px var(--font-display); text-anchor: middle; }
+  .label.s text { font-size: 15px; }
+  .small { fill: var(--color-ink-soft); font: 14px var(--font-mono); }
+  .mid { text-anchor: middle; }
+  .thread { fill: none; stroke-width: 2.5; stroke-dasharray: 1; }
+  .thread.b { stroke: var(--b); } .thread.y { stroke: var(--y); }
+  .now { stroke: currentColor; stroke-width: 2; }
+  .go { offset-rotate: 0deg; opacity: 0; }
+  .now { transform: translateX(296px); }
+  @media (prefers-reduced-motion: no-preference) {
+    .go { animation: soon-go var(--t) var(--d) linear infinite; }
+    .grow { transform-box: fill-box; transform-origin: 0 50%; animation: soon-grow 3s calc(var(--i) * -0.9s) ease-in-out infinite; }
+    .wait { animation: soon-blink 3s ease-in-out infinite; }
+    .cell { animation: soon-cell 3s calc(var(--i) * -0.43s) ease-in-out infinite; }
+    .core { animation: soon-core 1.5s calc(var(--i) * -0.137s) linear infinite; }
+    .thread { animation: soon-thread 7s calc(var(--i) * 0.42s) both infinite; }
+    .land { transform-box: fill-box; transform-origin: 50% 50%; animation: soon-land 7s calc(var(--i) * 0.42s) both infinite; }
+    .reveal-time { transform-origin: 12px 0; animation: soon-time 7s linear infinite; }
+    .now { animation: soon-now 7s linear infinite; }
+    .still :is(.go, .grow, .wait, .cell, .core, .thread, .land, .reveal-time, .now) { animation-play-state: paused; }
+  }
+  @media (prefers-reduced-motion: reduce) { [data-toggle] { display: none; } }
+  @keyframes soon-go { 0% { offset-distance: 0%; opacity: 0; } 12%, 86% { opacity: 1; } 100% { offset-distance: 100%; opacity: 0; } }
+  @keyframes soon-grow { 0% { transform: scaleX(0.12); } 85%, 100% { transform: scaleX(1); } }
+  @keyframes soon-blink { 50% { opacity: 0.35; } }
+  @keyframes soon-cell { 50% { opacity: 0.55; } }
+  @keyframes soon-core { 0% { opacity: 1; } 60%, 100% { opacity: 0.18; } }
+  @keyframes soon-thread { 0% { stroke-dashoffset: 1; opacity: 1; } 9%, 52% { stroke-dashoffset: 0; opacity: 1; } 58%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+  @keyframes soon-land { 0%, 7% { transform: scale(0); } 11% { transform: scale(1.15); } 14%, 52% { transform: none; opacity: 1; } 58%, 100% { opacity: 0; } }
+  @keyframes soon-time { 0% { transform: scaleX(0); } 82%, 100% { transform: none; } }
+  @keyframes soon-now { 0% { transform: none; } 82%, 100% { transform: translateX(296px); } }
+</style>
+
+<script>
+  class VllmSoon extends HTMLElement {
+    connectedCallback() {
+      const button = this.querySelector<HTMLButtonElement>('[data-toggle]')!;
+      button.onclick = () => { button.textContent = this.classList.toggle('still') ? 'Play the drawings' : 'Pause the drawings'; };
+    }
+  }
+  if (!customElements.get('vllm-soon')) customElements.define('vllm-soon', VllmSoon);
+</script>

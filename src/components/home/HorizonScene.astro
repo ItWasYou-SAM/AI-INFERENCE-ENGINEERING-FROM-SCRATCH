@@ -1,0 +1,30 @@
+---
+// One glowing scene (src/components/home/horizon.ts) that fills its parent. No framework, and it rests while it is off screen.
+interface Props { scene?: string; top: number; bow?: number; label?: string }
+const { scene = 'kv', top, bow, label } = Astro.props;
+---
+
+<horizon-scene data-scene={scene} data-top={top} data-bow={bow} class="absolute inset-0 block">
+  <canvas class="absolute inset-0 h-full w-full" class:list={[scene === 'kv' && 'cursor-pointer']} role={label ? 'img' : undefined} aria-label={label} aria-hidden={label ? undefined : 'true'}></canvas>
+</horizon-scene>
+
+<script>
+  import { horizon, type Horizon, type SceneId } from './horizon';
+
+  class HorizonScene extends HTMLElement {
+    view?: Horizon;
+    #near?: IntersectionObserver;
+    connectedCallback() {
+      const { scene, top, bow } = this.dataset;
+      // nothing is drawn before the scene comes near the screen
+      this.#near = new IntersectionObserver(([e]) => {
+        if (!e.isIntersecting) return;
+        this.#near!.disconnect();
+        this.view = horizon(this.querySelector('canvas')!, scene as SceneId, { top: Number(top), bow: bow ? Number(bow) : undefined });
+      }, { rootMargin: '300px' });
+      this.#near.observe(this);
+    }
+    disconnectedCallback() { this.#near?.disconnect(); this.view?.destroy(); }
+  }
+  if (!customElements.get('horizon-scene')) customElements.define('horizon-scene', HorizonScene);
+</script>

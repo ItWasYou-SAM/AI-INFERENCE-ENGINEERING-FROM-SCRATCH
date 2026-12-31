@@ -1,0 +1,172 @@
+---
+// Three live pictures, drawn as glowing blocks like the entrance. Each one starts in view and rests off screen.
+const users = [
+  { ctx: '4K', fit: 107, size: 1 }, { ctx: '8K', fit: 53, size: 2 }, { ctx: '16K', fit: 26, size: 4 }, { ctx: '32K', fit: 13, size: 8 },
+];
+const WEIGHTS = 27, OTHER = 15, ALL = 149;            // one block is 0.54 GB: the KV cache of one user with 4,096 tokens
+const cuts = [ // measured in labs/m10/10.3: RTX 3050 laptop, 32 people reading, one prompt of 6,000 tokens
+  { pieces: 1, pause: 271, first: 271 }, { pieces: 3, pause: 124, first: 311 }, { pieces: 13, pause: 47, first: 491 }, { pieces: 27, pause: 36, first: 748 },
+];
+const stops = [ // the example request of chapter 0.2
+  { name: 'Request', ms: 15 }, { name: 'Tokenize', ms: 3 }, { name: 'Wait in line', ms: 27 }, { name: 'Read the prompt', ms: 120 }, { name: 'Write', ms: 30 },
+];
+const answer = ['It', 'stores', 'past', 'keys', 'and', 'values', 'so', 'attention', 'never', 'recomputes', 'them.'];
+---
+
+<home-watch class="block">
+  <div class="grid gap-4 lg:grid-cols-2">
+    <article class="card lg:col-span-2" data-play="memory">
+      <header>
+        <h3>One GPU. <span>How many people?</span></h3>
+        <p>Each person needs memory for every token of the conversation. Longer chats, fewer people. Mistral 7B on 80 GB. <a href="/learn/m09/kv-cache-size">Chapter 9.1</a></p>
+      </header>
+      <div class="mt-5 grid items-end gap-6 md:grid-cols-[1fr_12rem]">
+        <div class="memory" aria-hidden="true">
+          {Array.from({ length: ALL }, (_, i) => <i class:list={[i < WEIGHTS ? 'w' : i < WEIGHTS + OTHER ? 'o' : 'u']}></i>)}
+        </div>
+        <div>
+          <p class="num"><b data-count>107</b> people</p>
+          <p class="mt-1 text-sm text-[#a9a79f]">at the same time, with <span data-ctx>4K</span> tokens each</p>
+          <div class="mt-4 flex gap-1.5" role="group" aria-label="Tokens for each person">
+            {users.map((u, i) => <button type="button" class="pick" data-fit={u.fit} data-size={u.size} data-ctx={u.ctx} aria-pressed={i === 0 ? 'true' : 'false'}>{u.ctx}</button>)}
+          </div>
+        </div>
+      </div>
+      <p class="key"><i class="w"></i> weights, 14.5 GB <i class="o"></i> other, 8 GB <i class="u"></i> KV cache, 57.5 GB</p>
+    </article>
+
+    <article class="card" data-play="cuts">
+      <header>
+        <h3>One long prompt. <span>Everybody waits.</span></h3>
+        <p>Cut it into pieces, and the pause is almost gone. Measured on a laptop GPU. <a href="/learn/m10/chunked-prefill">Chapter 10.3</a></p>
+      </header>
+      <ul class="cuts">
+        {cuts.map((c) => (
+          <li>
+            <span class="mb-1.5 flex justify-between text-sm"><span class="text-[#d6d4cd]">{c.pieces} {c.pieces === 1 ? 'piece' : 'pieces'}</span><span class="font-mono"><b style={`color:${c.pause > 100 ? '#ff9d8c' : '#8ee0ad'}`}>{c.pause} ms</b> pause</span></span>
+            <span class="track" aria-hidden="true"><span class="fill" class:list={[c.pause > 100 && 'bad']} style={`--w:${(c.pause / 271) * 100}%`}></span></span>
+          </li>
+        ))}
+      </ul>
+      <p class="mt-auto pt-4 text-sm text-[#a9a79f]">The price: the long prompt's own first token comes after {cuts[3].first} ms, not {cuts[0].first}.</p>
+    </article>
+
+    <article class="card" data-play="trip">
+      <header>
+        <h3>One request. <span>Five stops.</span></h3>
+        <p>Most of the wait for the first word is reading the prompt. <a href="/learn/m00/life-of-a-request">Chapter 0.2</a></p>
+      </header>
+      <ol class="trip">
+        {stops.map((s) => <li><i style={`--g:${Math.max(6, Math.sqrt(s.ms) * 7)}`} aria-hidden="true"></i><span>{s.name}</span><small>{s.ms} ms{s.name === 'Write' ? ' a token' : ''}</small></li>)}
+      </ol>
+      <p class="answer" aria-label={answer.join(' ')}>{answer.map((w) => <span aria-hidden="true">{w} </span>)}</p>
+      <p class="mt-auto pt-3 text-sm text-[#a9a79f]">Example times, not a measurement.</p>
+    </article>
+  </div>
+</home-watch>
+
+<style>
+  .card { position: relative; display: flex; flex-direction: column; overflow: hidden; padding: clamp(1.2rem, 2.6vw, 1.9rem); border-radius: 14px; color: #f4f2ec; background: radial-gradient(90% 70% at 50% 115%, rgb(24 92 150 / 0.38), transparent 70%), #05070b; border: 1px solid rgb(255 255 255 / 0.1); }
+  h3 { font-size: 1.55rem; }
+  h3 span { color: #8f9099; }
+  header p { margin-top: 0.4rem; max-width: 38rem; font-size: 0.98rem; line-height: 1.5; color: #c4c2bb; }
+  header a { font-family: var(--font-mono); font-size: 0.72rem; white-space: nowrap; color: #f4f2ec; text-decoration: underline; text-decoration-color: rgb(255 255 255 / 0.4); text-underline-offset: 4px; }
+  header a:hover { text-decoration-color: currentColor; }
+
+  .memory { display: grid; grid-template-columns: repeat(30, 1fr); gap: 4px; }
+  .memory i, .key i { aspect-ratio: 1; border-radius: 3px; border: 1px solid rgb(120 160 190 / 0.22); }
+  .w { background: #56524a; border-color: #8a8477 !important; }
+  .o { background: repeating-linear-gradient(45deg, #3a3832 0 2px, #1b1a18 2px 4px); }
+  .memory .u { transition: background-color 0.35s, border-color 0.35s, box-shadow 0.35s; }
+  .memory .on, .key .u { background: #17649f; border-color: #7fd3ff; box-shadow: 0 0 7px rgb(80 180 255 / 0.4); }
+  .memory .on.alt { background: #0f4470; border-color: #55a9dc; }
+  .num { font-size: 1.1rem; }
+  .num b { font: 500 3.6rem/1 var(--font-display); font-variant-numeric: tabular-nums; }
+  .pick { flex: 1; padding: 0.45rem 0; border: 1px solid rgb(255 255 255 / 0.25); border-radius: 7px; font: 0.8rem var(--font-mono); color: #d6d4cd; transition: background-color 0.2s, color 0.2s, border-color 0.2s; }
+  .pick:hover { border-color: rgb(255 255 255 / 0.6); }
+  .pick[aria-pressed='true'] { background: #f4f2ec; border-color: #f4f2ec; color: #0b0d12; }
+  .key { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.45rem; margin-top: 1rem; font: 0.74rem var(--font-mono); color: #a9a79f; }
+  .key i { width: 11px; }
+  .key i:not(:first-child) { margin-left: 0.8rem; }
+
+  .cuts { display: grid; gap: 1rem; margin-top: 1.4rem; }
+  .track { display: block; height: 20px; border-radius: 5px; border: 1px solid rgb(120 160 190 / 0.22); overflow: hidden; }
+  .fill { display: block; height: 100%; width: var(--w); border-radius: 4px; background: #17649f; box-shadow: inset 0 0 0 1px #7fd3ff; }
+  .fill.bad { background: #8f3a2f; box-shadow: inset 0 0 0 1px #ff9d8c; }
+  .play .fill { animation: grow 1.1s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+  .play .cuts li:nth-child(2) .fill { animation-delay: 0.35s; }
+  .play .cuts li:nth-child(3) .fill { animation-delay: 0.7s; }
+  .play .cuts li:nth-child(4) .fill { animation-delay: 1.05s; }
+  @keyframes grow { from { width: 0; } }
+
+  .trip { display: flex; gap: 6px; margin-top: 1.6rem; }
+  .trip li { flex: var(--g, 1) 1 0; min-width: 0; font-size: 0.86rem; line-height: 1.25; color: #d6d4cd; }
+  .trip li:nth-child(4) { flex-grow: 2.6; }
+  .trip i { display: block; height: 30px; margin-bottom: 0.55rem; border-radius: 5px; border: 1px solid #7fd3ff; background: #17649f; box-shadow: 0 0 9px rgb(80 180 255 / 0.3); }
+  .trip span, .trip small { display: block; }
+  .trip small { margin-top: 0.15rem; font: 0.72rem var(--font-mono); color: #a9a79f; }
+  .play .trip i { animation: lit 5.2s both; }
+  .play .trip li:nth-child(2) i { animation-delay: 0.35s; }
+  .play .trip li:nth-child(3) i { animation-delay: 0.6s; }
+  .play .trip li:nth-child(4) i { animation-delay: 1s; }
+  .play .trip li:nth-child(5) i { animation-delay: 2.2s; }
+  @keyframes lit { from { background: transparent; border-color: rgb(120 160 190 / 0.25); box-shadow: none; } 9% { background: #bfe8ff; box-shadow: 0 0 22px rgb(120 210 255 / 0.9); } 22%, to { background: #17649f; } }
+  .answer { margin-top: 1.3rem; min-height: 3.2em; font: 1.12rem/1.5 var(--font-display); }
+  .play .answer span { animation: word 0.3s ease-out both; animation-delay: calc(2.3s + var(--i) * 0.16s); }
+  @keyframes word { from { opacity: 0; } }
+
+  @media (max-width: 640px) {
+    .memory { grid-template-columns: repeat(15, 1fr); }
+    .trip { flex-direction: column; gap: 9px; }
+    .trip li, .trip li:nth-child(4) { display: grid; grid-template-columns: 5.5rem 1fr auto; align-items: center; gap: 0.7rem; }
+    .trip i { height: 16px; margin: 0; width: calc(var(--g) * 1%); min-width: 10px; }
+  }
+</style>
+
+<script>
+  class HomeWatch extends HTMLElement {
+    #off = new AbortController();
+    #timers: number[] = [];
+    connectedCallback() {
+      const { signal } = (this.#off = new AbortController());
+      const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      this.querySelectorAll<HTMLElement>('.answer span').forEach((s, i) => s.style.setProperty('--i', String(i)));
+
+      const blocks = [...this.querySelectorAll<HTMLElement>('.memory .u')], picks = [...this.querySelectorAll<HTMLButtonElement>('.pick')];
+      const count = this.querySelector('[data-count]')!, ctx = this.querySelector('[data-ctx]:not(.pick)')!;
+      let raf = 0, turn = 0, auto = !calm, at = 0;
+      const fill = (fit: number, size: number, share: number) => {
+        const people = Math.round(fit * share);
+        blocks.forEach((b, i) => { const who = Math.floor(i / size); b.classList.toggle('on', who < people); b.classList.toggle('alt', who % 2 === 1); });
+        count.textContent = String(people);
+      };
+      const pick = (i: number) => {
+        at = i;
+        const { fit, size, ctx: name } = picks[i].dataset;
+        picks.forEach((p, k) => p.setAttribute('aria-pressed', String(k === i)));
+        ctx.textContent = name!;
+        cancelAnimationFrame(raf);
+        if (calm) return fill(+fit!, +size!, 1);
+        const start = performance.now();
+        const frame = (now: number) => { const k = Math.min(1, (now - start) / 1300); fill(+fit!, +size!, 1 - (1 - k) ** 2); if (k < 1) raf = requestAnimationFrame(frame); };
+        raf = requestAnimationFrame(frame);
+      };
+      fill(107, 1, 1);
+      picks.forEach((p, i) => p.addEventListener('click', () => { auto = false; clearInterval(turn); pick(i); }, { signal }));
+
+      const eye = new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          const card = e.target as HTMLElement;
+          if (card.dataset.play === 'memory') {
+            clearInterval(turn);
+            if (e.isIntersecting && auto) { pick(at); turn = window.setInterval(() => pick((at + 1) % picks.length), 3600); this.#timers.push(turn); }
+          } else card.classList.toggle('play', e.isIntersecting && !calm);
+        }
+      }, { threshold: 0.45 });
+      this.querySelectorAll('[data-play]').forEach((c) => eye.observe(c));
+      signal.addEventListener('abort', () => { eye.disconnect(); cancelAnimationFrame(raf); this.#timers.forEach(clearInterval); });
+    }
+    disconnectedCallback() { this.#off.abort(); }
+  }
+  if (!customElements.get('home-watch')) customElements.define('home-watch', HomeWatch);
+</script>
