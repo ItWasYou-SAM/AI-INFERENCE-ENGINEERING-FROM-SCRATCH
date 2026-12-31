@@ -16,7 +16,7 @@ interface Props {
 const { title, description = 'Learn AI inference engineering from first principles: GPUs, CUDA, KV caches, serving engines and distributed inference.' } = Astro.props;
 const fullTitle = title === 'Home' ? 'Inference Engineering, from Scratch' : `${title} · Inference Engineering`;
 const canonical = new URL(Astro.url.pathname, Astro.site).href;
-const ogImage = new URL('/og.jpg', Astro.site).href;
+const ogImage = new URL('/og-home.jpg', Astro.site).href;
 ---
 
 <!doctype html>
@@ -34,7 +34,7 @@ const ogImage = new URL('/og.jpg', Astro.site).href;
     <meta property="og:image" content={ogImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Inference Engineering, from Scratch: how LLMs are served, from GPU memory to KV caches, batching and routing." />
+    <meta property="og:image:alt" content="Inference engineering, from scratch. Below the words, requests travel between cities on a dark globe." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content={fullTitle} />
     <meta name="twitter:description" content={description} />
