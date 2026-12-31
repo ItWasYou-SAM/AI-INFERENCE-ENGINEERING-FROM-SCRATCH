@@ -1,0 +1,95 @@
+---
+summary: "The running requests have their tokens. Is anything left in the budget? Then the scheduler opens the door for those who wait. You decide how much of a new prompt fits into this step, and you let the request in."
+duration: 40 min
+objectives:
+  - Explain when a waiting request may come in, and when it must wait
+  - Write the two decisions that let a request in
+  - Compare serving with chunked prefill and without it
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+In [stage 8](/learn/vllm/running-requests), the running requests took their tokens from the budget. Now it is the turn of the waiting ones.
+This happens in **every step**, not only when all others are done. That is the idea behind **continuous batching**
+([10.1](/learn/m10/continuous-batching)): new requests join as soon as there is room.
+
+## Five questions at the door
+
+For the first request in the queue, the scheduler asks:
+
+1. May one more request run? A server has a limit, called `max_num_seqs`.
+2. Is there budget left in this step?
+3. Is a part of the prompt already in the cache? You wrote that search in [stage 5](/learn/vllm/cached-prefix).
+4. How many tokens can it compute now?
+5. Is there enough memory?
+
+If there is no budget or no memory for it, the scheduler stops. It does not look at the next request in the queue, even if that one is
+shorter. Otherwise, short requests could pass a long one again and again, and the long one would never run.
+
+## With chunks, or in one piece
+
+With **chunked prefill**, a long prompt may take what is left of the budget, and do the rest later. That is how vLLM normally works. It can
+be turned off. Then a prompt runs in one piece, or not at all in this step.
+
+## Watch it work
+
+<StageFigure stage={9} caption="Letting requests in, first with chunks and then without." />
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 9
+python lab.py watch 9     # keep this open next to your editor
+```
+
+Again there are blank places in `schedule()`, two this time. Search the file for `>>> stage 9`.
+
+| Place | What you decide |
+|:--|:--|
+| **the size of the chunk** | `num_new_tokens` is everything the request still needs. Make it fit into this step. |
+| **let it in** | The request has its memory. Note its tokens, take them off both budgets, and mark it as running. |
+
+In the first place, you may need to stop letting requests in. The code is inside a loop, so `break` does that. Do it when chunked prefill is
+off (`self.scheduler_config.enable_chunked_prefill`) and the prompt does not fit into `request_token_budget`.
+
+In the second place, also set `request.num_computed_tokens`. It is not always 0: the variable `num_computed_tokens` holds what was found in
+the cache.
+
+```bash
+python lab.py hint 9      # one hint at a time
+python lab.py check 9
+python lab.py diff 9
+```
+
+<Callout type="try" title="Explain it in your own words">
+  In the figure, C needs only 4 tokens, but it waits for two steps behind B. Would it be better to let C go first? Who would be happy, and who
+  would not?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" note="scheduler.py, at the release this track uses. Search for 'schedule the WAITING requests'." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Chunked prefill is off. The budget is 64, and 30 tokens are left. The next request has a prompt of 40. What happens?',
+      options: ['It computes 30 tokens now', 'It waits for a later step', 'It is refused', 'Another request must stop'],
+      answer: 1,
+      explain: 'Without chunks, a prompt runs in one piece or not at all. It stays first in the queue.',
+    },
+    {
+      q: 'When can a new request join?',
+      options: ['When all running requests are done', 'Once every second', 'In any step that has budget and memory left', 'Only when the server starts'],
+      answer: 2,
+      explain: 'That is continuous batching. Nobody has to wait for the whole batch to finish.',
+    },
+  ]}
+/>

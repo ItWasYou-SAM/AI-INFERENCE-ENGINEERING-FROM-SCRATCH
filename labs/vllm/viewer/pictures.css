@@ -1,0 +1,161 @@
+/* The pictures of the vLLM stages, in the course's paper-and-ink theme. The colour tokens come from global.css.
+   Small text uses --ink-soft or darker: --ink-faint, --green and --amber are too light for it on the light paper. */
+.v-fig { --v-ok: color-mix(in srgb, var(--green) 80%, var(--ink)); --v-am: color-mix(in srgb, var(--amber) 72%, var(--ink)); --v-red: color-mix(in srgb, var(--red) 90%, var(--ink));
+  --v-a: var(--blue); --v-b: var(--v-ok); --v-c: var(--violet); --v-d: var(--v-am); --v-e: color-mix(in srgb, var(--teal) 75%, var(--ink)); --v-tab: color-mix(in srgb, var(--highlight), var(--paper) 25%);
+  --v-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, monospace; color: var(--ink); font-size: 17px; line-height: 1.6; }
+.v-fig *, .v-fig { box-sizing: border-box; }
+.v-fig [hidden] { display: none !important; }
+.v-fig button { font: 13.5px var(--v-mono); min-height: 40px; padding: 0 15px; border: 1px solid var(--ink-soft); border-radius: 7px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.v-fig button:hover:not(:disabled) { background: var(--paper-3); }
+.v-fig button:disabled { border: 1px dashed var(--rule); background: none; color: var(--ink-soft); cursor: default; }
+.v-fig button.v-primary:not(:disabled) { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.v-fig button.v-link { border: 0; background: none; text-decoration: underline; text-underline-offset: 5px; padding: 0 6px; margin-left: -6px; }
+.v-fig :focus-visible { outline: 2px dashed var(--blue); outline-offset: 3px; }
+.v-sheet { background: var(--paper); border: 1px solid var(--rule); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+.v-canvas { min-width: 0; padding: 24px 26px 26px; background: var(--paper-2) linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 20px 20px; background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px); }
+.v-say { min-height: 116px; margin-bottom: 14px; }
+.v-say p { margin: 0; font-size: 1.05rem; line-height: 1.5; max-width: 38rem; }
+.v-say .v-call { font: 13px/1.5 var(--v-mono); color: var(--ink-soft); margin: 0 0 4px; overflow-wrap: anywhere; }
+.v-say pre { font: 13.5px/1.6 var(--v-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; background: none; padding: 0; }
+.v-say .v-extra { color: var(--ink-soft); font-size: 0.95rem; margin-top: 8px; }
+.v-say.v-bad .v-call, .v-say.v-bad strong { color: var(--v-red); }
+.v-say.v-good strong { color: var(--v-ok); }
+.v-row { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; }
+.v-head { display: flex; justify-content: space-between; gap: 10px; margin: 20px 0 6px; font: 12.5px var(--v-mono); color: var(--ink-soft); }
+.v-head b { color: var(--ink); font-weight: 600; }
+.v-req { font: 700 11.5px/18px var(--v-mono); width: 18px; flex: none; text-align: center; border-radius: 4px; color: var(--paper); background: var(--c); }
+.v-hot { box-shadow: 0 0 0 4px var(--highlight); }
+.v-count { font: 13px var(--v-mono); color: var(--ink-soft); margin: 14px 0 0; }
+.v-count.v-wrong { color: var(--v-red); font-weight: 700; }
+.v-arrow { font-style: normal; color: var(--ink-soft); flex: none; }
+/* pool */
+.v-pool { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 26px 12px; padding-top: 20px; }
+.v-block { position: relative; background: var(--paper); border: 1.5px solid var(--ink); border-radius: 3px 7px 7px 7px; padding: 9px 11px 10px; }
+.v-tab { position: absolute; left: -1.5px; bottom: 100%; font: 600 11.5px/17px var(--v-mono); padding: 0 8px; border: 1.5px solid var(--ink); border-bottom: 0; border-radius: 5px 5px 0 0; background: var(--v-tab); white-space: nowrap; }
+.v-id, .v-refs, .v-note { font: 12px var(--v-mono); color: var(--ink-soft); white-space: nowrap; }
+.v-refs b { font-size: 19px; line-height: 1; color: var(--ink); }
+.v-note { font-weight: 600; }
+.v-who { display: flex; gap: 3px; }
+.v-slots { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; margin: 9px 0 8px; }
+.v-slots i { height: 15px; border-radius: 2px; border: 1px solid var(--rule); }
+.v-slots .v-full { background: var(--ink-soft); border-color: var(--ink-soft); }
+.v-free { border-style: dashed; border-color: var(--ink-faint); background: transparent; }
+.v-free .v-tab { border-style: dashed; border-color: var(--ink-faint); }
+.v-free .v-full { opacity: 0.32; }
+.v-block.v-wrong { border: 1.5px solid var(--red); box-shadow: 0 0 0 2px var(--red); }
+.v-block.v-wrong .v-tab { border-color: var(--red); bottom: calc(100% + 2px); }
+.v-block.v-wrong .v-note, .v-block.v-wrong .v-refs b { color: var(--v-red); }
+.v-queue { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 6px; padding: 7px; border: 1px solid var(--rule); border-left: 4px solid var(--ink); border-radius: 4px; background: var(--paper); min-height: 54px; align-items: center; }
+.v-queue span { height: 38px; display: grid; place-content: center; text-align: center; font: 600 14px/1.05 var(--v-mono); border: 1px dashed var(--ink-soft); border-radius: 4px; }
+.v-queue .v-kept { background: var(--v-tab); }
+.v-queue small { font-size: 10.5px; font-weight: 400; }
+.v-queue em { grid-column: 1 / -1; font: 13px var(--v-mono); color: var(--ink-soft); }
+.v-queue.v-bad { border-color: var(--red); }
+.v-queue .v-wrong { border: 2px solid var(--red); }
+.v-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+.v-lookname { font: 600 12.5px var(--v-mono); }
+.v-look { border: 1.5px dashed var(--ink-faint); border-radius: 6px; padding: 5px 10px; background: var(--paper); font: 12.5px/1.5 var(--v-mono); }
+.v-look b { display: block; font-weight: 600; color: var(--ink-soft); }
+.v-look.v-found { border: 1.5px solid var(--ink); }
+.v-look.v-found b { color: var(--v-ok); }
+.v-look.v-wrong { border: 2px solid var(--red); }
+.v-look.v-wrong b { color: var(--v-red); }
+/* list */
+.v-links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--rule); border-radius: 6px; background: var(--paper); }
+.v-links.v-bad { border: 1.5px solid var(--red); }
+.v-node { min-width: 38px; padding: 0 8px; height: 38px; display: inline-grid; place-content: center; font: 600 15px var(--v-mono); border: 1.5px solid var(--ink); border-radius: 6px; background: var(--paper); }
+.v-node.v-wrong { border-color: var(--red); color: var(--v-red); }
+.v-end { font: 12px var(--v-mono); color: var(--ink-soft); border-bottom: 1px dashed var(--ink-soft); }
+.v-out { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; min-height: 40px; font: 12.5px var(--v-mono); }
+.v-out .v-node { border-style: dashed; }
+.v-out em { color: var(--ink-soft); }
+/* chain */
+.v-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
+.v-hash { border: 1.5px solid var(--ink); border-radius: 7px; padding: 7px 9px; background: var(--paper); font: 12.5px/1.4 var(--v-mono); }
+.v-hash.v-free { border: 1.5px dashed var(--ink-faint); background: transparent; }
+.v-words { display: grid; grid-template-columns: repeat(4, auto); gap: 3px; margin-bottom: 6px; }
+.v-words span { min-width: 24px; padding: 1px 5px; text-align: center; border: 1px solid var(--rule); border-radius: 3px; }
+.v-words .v-gap { border-style: dashed; }
+.v-hash code { font: 600 13px var(--v-mono); background: none; border: 0; padding: 0; color: var(--ink); }
+.v-hash.v-free code { font-weight: 400; color: var(--ink-soft); }
+.v-hash small { margin-left: 8px; font-size: 12px; color: var(--v-ok); }
+.v-hash.v-shared code { background: var(--v-tab); padding: 1px 5px; border-radius: 3px; }
+.v-hash.v-wrong { border: 2px solid var(--red); }
+.v-hash.v-wrong small { color: var(--v-red); }
+/* queues */
+.v-line { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 58px; padding: 8px; border: 1px solid var(--rule); border-left: 4px solid var(--ink); border-radius: 4px; background: var(--paper); }
+.v-line.v-bad { border-color: var(--red); }
+.v-ticket { display: flex; align-items: center; gap: 7px; padding: 8px 10px; border: 1.5px solid var(--ink); border-radius: 6px; font: 12px var(--v-mono); }
+.v-ticket small { font-size: 12px; color: var(--ink-soft); }
+.v-ticket.v-wrong { border-color: var(--red); }
+.v-line em, .v-group em { font: 13px var(--v-mono); color: var(--ink-soft); }
+/* sched */
+.v-title { margin: 0 0 4px; color: var(--ink); font-weight: 600; }
+.v-bars { display: grid; gap: 5px; }
+.v-step { display: grid; grid-template-columns: 58px minmax(0, 1fr) 46px; align-items: center; gap: 8px; font: 12px var(--v-mono); color: var(--ink-soft); }
+.v-bar { display: flex; gap: 2px; height: 30px; }
+.v-part { flex: 1 1 0; min-width: 16px; overflow: hidden; display: grid; grid-auto-flow: column; justify-content: center; align-content: center; gap: 4px; border-radius: 3px; color: var(--paper); background: var(--c); white-space: nowrap; }
+.v-rest { flex: 1 1 0; display: grid; place-content: center; border: 1px dashed var(--ink-faint); border-radius: 3px; overflow: hidden; }
+.v-past .v-bar { height: 18px; }
+.v-past .v-part { font-size: 11px; }
+.v-now .v-stepname, .v-now .v-used { color: var(--ink); font-weight: 700; }
+.v-step.v-wrong .v-bar { outline: 2px solid var(--red); outline-offset: 2px; border-radius: 3px; }
+.v-step.v-wrong .v-stepname, .v-over { color: var(--v-red); font-weight: 700; }
+.v-groups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
+.v-group { padding: 10px 12px; border: 1px solid var(--rule); border-radius: 6px; background: var(--paper); font: 12px/1.6 var(--v-mono); min-height: 96px; }
+.v-group > b { display: block; margin-bottom: 6px; }
+.v-group.v-wrong { border: 2px solid var(--red); }
+.v-member { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; margin-bottom: 5px; }
+.v-prog, .v-member small { color: var(--ink-soft); font-size: 12px; }
+.v-member .v-lost, .v-need { color: var(--v-red); font-weight: 700; font-size: 12px; }
+.v-memory { margin-top: 14px; font: 12.5px var(--v-mono); color: var(--ink-soft); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.v-memory b { color: var(--ink); }
+.v-memory.v-wrong { color: var(--v-red); font-weight: 700; }
+.v-cells { display: inline-flex; gap: 3px; }
+.v-cells i { width: 18px; height: 14px; border: 1px solid var(--ink-soft); border-radius: 2px; }
+.v-cells .v-full { background: var(--ink-soft); }
+/* calls */
+.v-calls { list-style: none; margin: 0; padding: 0; }
+.v-calls li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 0; padding: 4px 8px 4px calc(10px + var(--depth) * 18px); border-left: 3px solid transparent; font: 12.5px/1.5 var(--v-mono); color: var(--ink-soft); }
+.v-calls .v-fn { overflow-wrap: anywhere; }
+.v-calls .v-file { flex-basis: 100%; font-size: 12px; display: none; }
+.v-calls .v-now { background: var(--highlight); border-color: var(--v-am); color: var(--ink); font-weight: 600; }
+.v-calls .v-now .v-file { display: block; font-weight: 400; }
+.v-stage { font-size: 11.5px; padding: 0 6px; border: 1px solid currentColor; border-radius: 4px; white-space: nowrap; }
+/* controls */
+.v-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 14px; padding: 14px 26px; border-top: 1px solid var(--rule); }
+.v-buttons { display: flex; gap: 8px; }
+.v-fig .v-buttons .v-link { margin-left: 0; }
+.v-steps { display: flex; gap: 4px; flex: 1 1 100%; margin: 0; padding: 0; list-style: none; }
+.v-steps li { flex: 1; min-width: 0; margin: 0; }
+.v-fig .v-steps button { width: 100%; min-height: 36px; padding: 0; border: 0; border-bottom: 3px solid transparent; border-radius: 4px; font-size: 12.5px; background: var(--paper-3); }
+.v-fig .v-steps button:disabled { background: none; border: 1px dashed var(--rule); }
+.v-fig .v-steps .v-done { border-bottom-color: var(--v-ok); }
+.v-fig .v-steps [aria-current] { background: var(--ink); color: var(--paper); font-weight: 700; }
+.v-fig .v-steps .v-wrong { border-bottom-color: var(--red); color: var(--v-red); font-weight: 700; }
+.v-fig .v-steps .v-wrong[aria-current] { background: var(--v-red); color: var(--paper); }
+.v-total { font: 13px var(--v-mono); color: var(--ink-soft); }
+/* the website's side panel: the function in words */
+.v-split { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
+.v-side { border-left: 1px solid var(--rule); min-width: 0; }
+.v-side h4 { font: 600 13px var(--v-mono); margin: 0; padding: 12px 18px; border-bottom: 1px solid var(--rule); overflow-wrap: anywhere; }
+.v-plan { list-style: none; counter-reset: p; margin: 0; padding: 10px 0; }
+.v-plan li { counter-increment: p; margin: 0; padding: 6px 18px 6px 44px; position: relative; border-left: 3px solid transparent; font-size: 15px; line-height: 1.45; color: var(--ink-soft); }
+.v-plan li::before { content: counter(p); position: absolute; left: 18px; top: 7px; font: 12.5px var(--v-mono); }
+.v-plan .v-ran { background: var(--highlight); border-color: var(--v-am); color: var(--ink); }
+.v-side p { margin: 0; padding: 12px 18px; font-size: 14.5px; line-height: 1.5; color: var(--ink-soft); }
+.v-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.v-fig .v-options button { border-style: dashed; font: 1rem 'Source Serif 4 Variable', Georgia, serif; padding: 6px 15px; text-align: left; }
+.v-fig .v-options .v-no { border: 1px solid var(--v-red); color: var(--v-red); }
+/* hashes need the full width, so the words go below */
+.v-stacked { grid-template-columns: minmax(0, 1fr); }
+.v-stacked .v-side { border-left: 0; border-top: 1px solid var(--rule); }
+@media (max-width: 900px) { .v-split { grid-template-columns: minmax(0, 1fr); } .v-side { border-left: 0; border-top: 1px solid var(--rule); } }
+@media (max-width: 560px) {
+  .v-canvas { padding: 18px 14px 20px; } .v-controls { padding: 14px; } .v-say { min-height: 150px; }
+  .v-pool { gap: 26px 8px; } .v-block { padding: 7px 7px 8px; } .v-slots { gap: 2px; } .v-tab { font-size: 11px; padding: 0 5px; }
+  .v-block .v-req { width: 15px; font-size: 11px; line-height: 16px; } .v-refs, .v-note { font-size: 11px; } .v-block.v-wrong .v-word { display: none; }
+  .v-queue { gap: 3px; padding: 5px; } .v-queue small { font-size: 9.5px; } .v-steps { gap: 2px; }
+  .v-groups { gap: 6px; } .v-group { padding: 8px; } .v-step { grid-template-columns: 46px minmax(0, 1fr) 40px; gap: 6px; font-size: 11px; } .v-ticket { padding: 6px 7px; gap: 5px; }
+  .v-links { gap: 5px; padding: 10px 8px; } .v-node { min-width: 30px; height: 34px; padding: 0 5px; }
+}

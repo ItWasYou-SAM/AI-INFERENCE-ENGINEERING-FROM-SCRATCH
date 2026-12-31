@@ -126,6 +126,10 @@ cd labs/m09/9.3 && python paged.py
   4. When the pool fills mid-generation, a paged engine must evict a request. Implement "recompute": free its blocks and re-queue it ([10.2](/learn/m10/scheduler)).
 </Callout>
 
+<Callout type="try" vllm title="Now build it in vLLM">
+  The real free list and block pool are waiting for you. In the vLLM track you write [the free queue](/learn/vllm/free-queue) and [the block pool](/learn/vllm/block-pool) yourself, and vLLM's own tests check them. No GPU needed.
+</Callout>
+
 ## Sources
 
 <Sources>

@@ -27,7 +27,7 @@ A model keeps notes on every token of your chat. This is the **KV cache**. Doubl
 
 ## Figures you can play with
 
-Press a button or drag a slider, and see what changes.
+They start when you scroll to them. Press a button or drag a slider, and you are in control.
 
 <table>
   <tr>
@@ -52,7 +52,7 @@ Most people use vLLM. Few have opened it. In the next part of the course, you ta
 - **See your mistake.** A live view runs your code next to vLLM's and stops at the first difference.
 - **Fix four bugs it really had,** then prepare your own contribution.
 
-It is not in this repository yet. Star or watch the project to hear about it. This part is independent and not made by the vLLM project.
+It is not open on the site yet. Star or watch the project to hear when it is. This part is independent and not made by the vLLM project.
 
 ## The path
 

@@ -1,10 +1,11 @@
 ---
 import 'katex/dist/katex.min.css';
 import BaseLayout from './BaseLayout.astro';
+import VllmLogo from '../components/ui/VllmLogo.astro';
 import LabBadge from '../components/ui/LabBadge.astro';
 import SourceCard from '../components/ui/SourceCard.astro';
 import FurtherReading from '../components/ui/FurtherReading.astro';
-import { levels, allChapters, type FlatChapter } from '../data/roadmap';
+import { levels, allChapters, vllmCard, VLLM_OPEN, type FlatChapter } from '../data/roadmap';
 import { readingFor } from '../data/reading';
 
 interface Props {
@@ -21,21 +22,49 @@ const prev = allChapters[idx - 1];
 const next = allChapters[idx + 1];
 const toc = headings.filter((h) => h.depth === 2);
 if (readingFor(chapter.id).length > 0) toc.push({ depth: 2, slug: 'further-reading', text: 'Further reading' });
-const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : `Module ${chapter.module.num}`;
+const inTrack = chapter.module.id === 'vllm';
+const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : chapter.module.id === 'vllm' ? 'Track' : `Module ${chapter.module.num}`;
 ---
 
-<BaseLayout title={`${chapter.id} ${chapter.title}`} description={summary}>
+<BaseLayout title={`${chapter.id} ${chapter.title}`} description={summary} card={chapter.module.id === 'vllm' ? vllmCard : undefined}>
   <div class="mx-auto grid max-w-7xl gap-10 px-5 lg:grid-cols-[15rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_12rem]">
     <!-- Sidebar: the whole roadmap, current module open -->
     <aside class="hidden lg:block">
       <nav class="sticky top-20 max-h-[calc(100vh-6rem)] overflow-y-auto pt-8 pr-2 pb-10 text-sm" data-lenis-prevent aria-label="Chapters">
-        {
-          levels.map((level) => (
+        {inTrack ? (
+          <>
+            <a href="/vllm" class="mb-3 block w-fit rounded px-2 transition-opacity hover:opacity-80" aria-label="Inside vLLM, all pages">
+              <VllmLogo class="-ml-2.5 h-16 w-auto" alt="" />
+              <span class="eyebrow -mt-1 block text-ink-soft">Inside vLLM</span>
+            </a>
+            <ul class="ml-3 border-l border-dashed border-rule">
+              {chapter.module.chapters.map((ch) => {
+                const key = `vllm/${ch.slug}`;
+                return (
+                  <li>
+                    <a
+                      href={`/learn/${key}`}
+                      data-chapter-link={key}
+                      aria-current={key === chapter.key ? 'page' : undefined}
+                      class:list={['relative -ml-px flex gap-2 border-l py-1 pl-3 pr-1 leading-snug transition-colors', key === chapter.key ? 'border-blue text-ink' : 'border-transparent text-ink-soft hover:text-ink']}
+                    >
+                      <span class="w-7 shrink-0 font-mono text-[0.7rem] text-ink-faint">{ch.id}</span>
+                      <span>{ch.title}</span>
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
+            <a href="/roadmap" class="mt-5 inline-block px-2 text-ink-soft underline decoration-rule underline-offset-4 hover:text-ink">← All course chapters</a>
+          </>
+        ) : (
+          <>
+            {levels.map((level) => (
             <div class="mb-5">
               <p class="eyebrow mb-2">
                 L{level.num} · {level.name}
               </p>
-              {level.modules.map((m) => {
+              {level.modules.filter((m) => m.id !== 'vllm').map((m) => {
                 const open = m.id === chapter.module.id;
                 return (
                   <details open={open} class="group mb-1">
@@ -68,14 +97,21 @@ const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : `Module ${chapt
                 );
               })}
             </div>
-          ))
-        }
+          ))}
+            <a href="/vllm" class="group mt-2 block rounded-lg border border-dashed border-rule p-3 leading-snug transition-colors hover:border-ink-soft hover:bg-paper-2">
+              <VllmLogo class="-mt-2 -ml-2 h-12 w-auto" alt="" />
+              {!VLLM_OPEN && <span class="eyebrow mb-0.5 block text-ink-soft">Coming soon</span>}
+              <span class="block">{VLLM_OPEN ? <>Now you can move <b>inside vLLM</b></> : <b>Go inside vLLM</b>} <span class="inline-block transition-transform group-hover:translate-x-1" aria-hidden="true">→</span></span>
+            </a>
+          </>
+        )}
       </nav>
     </aside>
 
     <article class="min-w-0 pt-10">
       <header class="rise mb-10 max-w-[42rem]">
         <p class="eyebrow mb-3">
+          {inTrack && <VllmLogo mark class="mr-1.5 inline-block h-5 w-5 align-[-0.3em]" alt="" />}
           L{chapter.level.num} {chapter.level.name} · {modLabel}: {chapter.module.title}
         </p>
         <h1 class="text-4xl sm:text-5xl" transition:name={`ch-${chapter.key}`}>
@@ -198,6 +234,12 @@ const modLabel = chapter.module.id === 'capstone' ? 'Capstone' : `Module ${chapt
         tag.style.color = 'var(--green)';
       }
     });
+    // Long menus open at the current chapter
+    const here = btn && document.querySelector<HTMLElement>(`[data-chapter-link="${btn.dataset.key}"]`), menu = here?.closest('nav');
+    if (here && menu) {
+      const row = here.getBoundingClientRect(), box = menu.getBoundingClientRect();
+      if (row.bottom > box.bottom - 40) menu.scrollTop += row.top - box.top - box.height / 2;
+    }
     // Scroll-spy for the ToC
     const links = document.querySelectorAll<HTMLAnchorElement>('[data-toc]');
     if (links.length) {

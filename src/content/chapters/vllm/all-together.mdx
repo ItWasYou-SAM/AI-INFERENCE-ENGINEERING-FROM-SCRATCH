@@ -1,0 +1,96 @@
+---
+summary: "You have rebuilt the core of vLLM, piece by piece. Now all the pieces go into one vLLM, vLLM's tests check them together, and a small real model writes its answers with your code underneath."
+duration: 30 min
+objectives:
+  - Put your stages together with git
+  - Watch a request use everything you wrote
+  - See a real model run on your code
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+So far, every stage started from a clean vLLM with only one part missing. In this stage you write nothing new. You put your parts together.
+
+## Before you start
+
+Each stage lives on its own git branch in your copy of vLLM. A stage joins in when you have **passed** it, and its work is **committed**:
+
+```bash
+cd labs/vllm
+python lab.py status              # which stages have you passed?
+git -C .work/vllm status          # where are you, and is something not committed?
+git -C .work/vllm commit -am "Stage 9 done"     # use the number of the stage you are on
+```
+
+Only the stage you worked on last can have something that is not committed, because the tool never lets you leave a stage before that.
+
+You do not need all of them. For a stage that is missing, vLLM's own code stays in place, and you can add yours later.
+
+## Put it together 🟢
+
+```bash
+python lab.py start 10
+python lab.py check 10    # the tests of all your stages, in one run
+```
+
+The first command merges your branches into a new one. If two stages changed the same lines, it stops, puts everything back as it was, and tells
+you which file to look at. You can run it again whenever you have finished another stage.
+
+## Watch it work
+
+Here the queue, the scheduler, the block pool and the prompt cache all work at once. To see the same picture with **your** code, run
+`python lab.py watch 10`.
+
+<StageFigure stage={10} caption="Three requests use everything you built." />
+
+Look at the last step. C lost its memory and had to come back, but most of its prompt was still in the cache. Free blocks that keep their
+contents ([stage 4](/learn/vllm/block-pool)) and the search for a cached prefix ([stage 5](/learn/vllm/cached-prefix)) made that cheap.
+
+## Let a real model use it
+
+```bash
+python lab.py run "Why is the sky blue?"
+```
+
+This starts SmolLM2, a very small language model, inside your vLLM. Two more requests run next to yours, so that your scheduler has something
+to decide. When the answer is there, you see how often each of your functions was called.
+
+The first time, it downloads about 270 MB, and compiles small programs for your CPU. That takes a few minutes, and needs a C compiler such as
+`gcc`. After that it is much faster. The model is tiny, so do not trust its answers. The point is that every word went through your code.
+
+<Callout type="insight" title="What you can do now">
+  You know where vLLM decides who runs, and where their memory is. You have changed that code, and proved that your change is right. This is
+  exactly how work on a real engine goes: understand one part, change it, and let the tests judge.
+</Callout>
+
+<Callout type="try" title="Explain it in your own words">
+  Tell a friend what happens between sending a prompt and seeing the first word, in ten sentences or less. Use the parts you wrote. If you get
+  stuck at one of them, that is the stage to look at again.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core" note="The folder you have been working in, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In the figure, C has 11 tokens but computes only 3 when it arrives. Why?',
+      options: ['The budget is too small', 'Its first 8 tokens are the same as those of an earlier request, and are still in memory', 'It skips words that are not important', 'The other tokens are computed later'],
+      answer: 1,
+      explain: 'Two whole blocks of its prompt were already computed. It shares them, and computes only the rest.',
+    },
+    {
+      q: 'Which part of vLLM did you not touch at all?',
+      options: ['The scheduler', 'The block pool', 'The code that runs the model on the hardware', 'The request queues'],
+      answer: 2,
+      explain: 'You rebuilt the part that decides who runs and where their memory is. The kernels that do the maths are the subject of modules 4 to 8.',
+    },
+  ]}
+/>

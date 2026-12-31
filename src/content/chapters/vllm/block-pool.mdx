@@ -1,0 +1,108 @@
+---
+summary: "The block pool is the heart of vLLM's memory. It knows how many requests use each block, which blocks hold a prompt worth keeping, and which one to give away next. Four short functions do all of it, and you write them."
+duration: 60 min
+objectives:
+  - Explain what a reference count is for, and when a block becomes free
+  - Say why a free block can still be useful, and which one vLLM gives away first
+  - Write get_new_blocks, touch, free_blocks and _maybe_evict_cached_block
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+A request asks for memory and gives it back. In between, others may share it. The **block pool** keeps track of all this with two simple
+ideas.
+
+## Idea 1: count the users
+
+Every block has a **reference count**, `ref_cnt`: the number of requests that use it right now. A new block starts at 1. When another request
+shares it, the count goes up. When a request finishes, the count goes down. At 0, the block is free.
+
+## Idea 2: free does not mean empty
+
+When a request finishes, its blocks still hold the keys and values of its prompt. Someone may send the same prompt again in a minute. So
+vLLM does not erase them. A full block keeps its **label**, the hash from [stage 2](/learn/vllm/block-hashing), and waits in the free queue
+from [stage 3](/learn/vllm/free-queue).
+
+Where it waits decides how long it survives:
+
+- **No label:** nobody can ever find it again, so it goes to the **front**, to be reused first.
+- **Labelled:** it goes to the **back**, to be kept as long as possible.
+
+When a labelled block finally reaches the front and is handed out, its label must go. This is called **eviction**.
+
+## Watch it work
+
+<StageFigure stage={4} caption="Four requests share a pool of eight blocks." />
+
+vLLM keeps block 0 for itself, so the numbers start at 1.
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 4
+python lab.py watch 4     # keep this open next to your editor
+```
+
+You write four methods of `BlockPool` in `vllm/v1/core/block_pool.py`:
+
+| Method | Its job |
+|:--|:--|
+| `get_new_blocks` | Hand out blocks from the front of the queue |
+| `touch` | One more request uses these blocks |
+| `free_blocks` | One request less uses these blocks |
+| `_maybe_evict_cached_block` | Remove the label of a block, if it has one |
+
+`get_new_blocks` should raise a `ValueError` when there are not enough free blocks, and `_maybe_evict_cached_block` returns whether it
+removed a label. This stage's tests do not check these two, so look at them again in the diff.
+
+The free queue already has what you need: `popleft_n`, `remove`, `prepend_n` and `append_n`.
+
+<Callout type="note" title="What you can ignore">
+  You will see `metrics_collector`, `_reuse_watchers` and blocks that belong to another pool. They are for monitoring and for special setups,
+  and this stage's tests do not need them. The parameter `evict_first` of `free_blocks` is also for a special setup. Do skip blocks where `is_null` is true: that is block 0.
+</Callout>
+
+```bash
+python lab.py hint 4      # one hint at a time
+python lab.py check 4
+python lab.py diff 4
+```
+
+<Callout type="try" title="Explain it in your own words">
+  A request gives back its blocks from last to first. Look at the step where A finishes. If it gave them back from first to last, which of its
+  labelled blocks would be evicted first, and why would that be worse?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/block_pool.py" note="block_pool.py, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Two requests share a block, and one of them finishes. What happens to the block?',
+      options: ['It is freed', 'Its count goes from 2 to 1, and it stays in use', 'It is copied', 'It moves to the back of the queue'],
+      answer: 1,
+      explain: 'A block is free only when its count reaches 0.',
+    },
+    {
+      q: 'Why do labelled blocks go to the back of the free queue?',
+      options: ['They are bigger', 'They are slower to read', 'They might be wanted again, so they are given away last', 'The GPU needs them there'],
+      answer: 2,
+      explain: 'A block without a label can never be found again, so losing it costs nothing. A labelled one can save work.',
+    },
+    {
+      q: 'A free, labelled block is reused by a new request. What must touch() do?',
+      options: ['Only raise the count', 'Take it out of the free queue and raise the count', 'Remove its label', 'Copy it to a new block'],
+      answer: 1,
+      explain: 'If it stayed in the free queue, get_new_blocks could hand it to someone else while it is in use.',
+    },
+  ]}
+/>

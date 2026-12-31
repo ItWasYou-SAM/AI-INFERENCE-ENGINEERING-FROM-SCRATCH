@@ -20,6 +20,7 @@ Lab tags: 🟢 CPU or browser · 🟡 GPU optional · 🔴 GPU required (Colab o
 | `XPOST` | [Akshay Pachaar on X](https://x.com/akshay_pachaar/status/2020840784782913605) — Akshay Pachaar *(placeholder)* | post |
 | `ICP` | [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) — Twinkll Sisodia | paper |
 | `FREGLY` | *AI Systems Performance Engineering* — Chris Fregly | book |
+| `VLLM` | [vLLM](https://github.com/vllm-project/vllm) — The vLLM project | repo |
 | `AIR` | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) — AER Labs community | repo |
 | `WAFER` | [AI Performance Engineering](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Wafer | repo |
 

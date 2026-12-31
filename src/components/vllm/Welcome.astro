@@ -1,0 +1,53 @@
+---
+// Opens with the vLLM page and asks for support. Closes by itself after a few seconds; the time stands still while the
+// reader points at it or uses the keyboard in it. Without JavaScript it never opens.
+import CoffeeCup from '../ui/CoffeeCup.astro';
+import Kivi from '../ui/Kivi.astro';
+import { COFFEE_URL, VLLM_OPEN, X_HANDLE } from '../../data/roadmap';
+---
+
+<dialog data-welcome tabindex="-1" aria-labelledby="welcome-title" class="m-auto w-[min(27rem,calc(100vw-2rem))] overflow-hidden rounded-3xl border border-rule bg-paper p-0 text-ink shadow-2xl outline-none">
+  <div class="px-5 pt-6 pb-5 text-center sm:px-8">
+    <button type="button" data-close class="absolute top-3 right-3 grid h-10 w-10 place-items-center rounded-full text-ink-soft transition-colors hover:bg-paper-3 hover:text-ink" aria-label="Close">
+      <svg class="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"></path></svg>
+    </button>
+    <Kivi id="welcome" class="mx-auto h-[8.8rem] w-[8rem]" />
+    <h2 id="welcome-title" class="mt-3 font-display text-2xl leading-tight">{VLLM_OPEN ? 'Before you go inside vLLM' : 'Inside vLLM is coming soon'}</h2>
+    <p class="mx-auto mt-2 max-w-xs leading-snug text-ink-soft">This course is free. If it helps you, please support me. It means a lot!</p>
+    <div class="mt-5 grid gap-2.5 sm:grid-cols-2">
+      <a href={`https://x.com/${X_HANDLE}`} target="_blank" rel="noopener" class="flex h-11 items-center justify-center gap-2 rounded-full bg-[#0b0b0d] px-4 text-[0.95rem] text-white ring-1 ring-white/25 transition hover:brightness-150">
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path></svg>
+        Follow me on X
+      </a>
+      <a href={COFFEE_URL} target="_blank" rel="noopener" class="flex h-11 items-center justify-center gap-2 rounded-full bg-[#ffdd00] px-4 text-[0.95rem] text-[#0d0c22] ring-1 ring-black/15 transition hover:brightness-105">
+        <CoffeeCup class="h-5 w-5" /> Buy me a coffee
+      </a>
+    </div>
+    <button type="button" data-close class="mt-3 px-3 py-2 text-[0.95rem] text-ink-soft underline decoration-rule underline-offset-4 transition-colors hover:text-ink">{VLLM_OPEN ? 'Continue to vLLM' : 'See what is coming'}</button>
+  </div>
+  <span data-time class="block h-1 bg-blue" aria-hidden="true"></span>
+</dialog>
+
+<style>
+  dialog::backdrop { background: rgb(8 10 16 / 0.6); backdrop-filter: blur(3px); }
+  [data-time] { transform-origin: 0 50%; }
+  @media (prefers-reduced-motion: no-preference) {
+    dialog[open] { animation: arrive 0.4s cubic-bezier(0.2, 0.9, 0.3, 1.15); }
+    dialog[open] [data-time] { animation: time 9s linear both; }
+    dialog:hover [data-time], dialog:has(:focus-visible) [data-time] { animation-play-state: paused; }
+  }
+  @media (prefers-reduced-motion: reduce) { [data-time] { display: none; } }
+  @keyframes arrive { from { opacity: 0; transform: translateY(18px) scale(0.96); } }
+  @keyframes time { to { transform: scaleX(0); } }
+</style>
+
+<script>
+  document.addEventListener('astro:page-load', () => {
+    const box = document.querySelector<HTMLDialogElement>('dialog[data-welcome]');
+    if (!box || box.open) return;
+    box.addEventListener('click', (e) => { if (e.target === box || (e.target as Element).closest('[data-close]')) box.close(); });
+    box.querySelector('[data-time]')!.addEventListener('animationend', () => box.close());
+    box.showModal();
+    box.focus(); // not the first button: that would hold the time
+  });
+</script>

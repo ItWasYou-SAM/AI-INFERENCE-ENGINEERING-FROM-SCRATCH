@@ -1,0 +1,549 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "sched",
+ "plan": {
+  "schedule, running requests": [
+   "For each running request, oldest first:",
+   "How many tokens does it need, and how many may it have?",
+   "No memory left? Choose who loses, and try again",
+   "Write down its tokens, and take them off the budget"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before the first step",
+   "say": "In every step, the model may compute 12 tokens in total. That is the budget. A has a short prompt, B a long one.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {},
+    "running": [],
+    "waiting": [
+     "A",
+     "B"
+    ],
+    "preempted": [],
+    "free": 40,
+    "done": [],
+    "progress": {
+     "A": [
+      0,
+      5
+     ],
+     "B": [
+      0,
+      20
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 1",
+   "say": "A takes 5 tokens. B needs 20, but only 7 are left, so it gets a first piece. Letting them in is stage 9.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 5,
+     "B": 7
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 36,
+    "done": [],
+    "progress": {
+     "A": [
+      5,
+      5
+     ],
+     "B": [
+      7,
+      20
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "A": 5,
+       "B": 7
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 2",
+   "say": "Now both are running. A is writing, so it needs only 1 token. B is still reading its prompt, and gets the other 11.",
+   "fn": "schedule, running requests",
+   "ran": [
+    0,
+    1,
+    3
+   ],
+   "ask": {
+    "q": "The budget is 12. A is writing, and needs 1 token. B still has 13 tokens of its prompt to read. How many does B get?",
+    "options": [
+     "13",
+     "11",
+     "12"
+    ],
+    "answer": 1,
+    "no": "A comes first, and takes its token off the budget."
+   },
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 11
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 33,
+    "done": [],
+    "progress": {
+     "A": [
+      6,
+      6
+     ],
+     "B": [
+      18,
+      20
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "A": 5,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 11
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 3",
+   "say": "B needs only its last 2 tokens. The rest of the budget stays unused, because nobody is waiting.",
+   "fn": "schedule, running requests",
+   "ran": [
+    0,
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 2
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 33,
+    "done": [],
+    "progress": {
+     "A": [
+      7,
+      7
+     ],
+     "B": [
+      20,
+      20
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 40,
+    "history": [
+     {
+      "tokens": {
+       "A": 5,
+       "B": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 11
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 2
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "A second scheduler, by priority",
+   "say": "Now requests have priorities, and a smaller number is more important. C has priority 1. There are only 5 blocks of memory, with room for 4 tokens each.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {},
+    "running": [],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [],
+    "free": 5,
+    "done": [],
+    "progress": {
+     "C": [
+      0,
+      7
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 5,
+    "history": [],
+    "title": "A new example: requests with priorities",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 1",
+   "say": "C is alone, and computes its prompt of 7 tokens.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "C": 7
+    },
+    "running": [
+     "C"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 3,
+    "done": [],
+    "progress": {
+     "C": [
+      7,
+      7
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 5,
+    "history": [
+     {
+      "tokens": {
+       "C": 7
+      },
+      "preempted": []
+     }
+    ],
+    "title": "A new example: requests with priorities",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 2",
+   "say": "Two more arrive: D with priority 0, and E with priority 1. C writes 1 token, D and E read their prompts. All 5 blocks are in use now.",
+   "fn": "schedule, running requests",
+   "ran": [
+    0,
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "C": 1,
+     "D": 7,
+     "E": 3
+    },
+    "running": [
+     "C",
+     "D",
+     "E"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "C": [
+      8,
+      8
+     ],
+     "D": [
+      7,
+      7
+     ],
+     "E": [
+      3,
+      3
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 5,
+    "history": [
+     {
+      "tokens": {
+       "C": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "C": 1,
+       "D": 7,
+       "E": 3
+      },
+      "preempted": []
+     }
+    ],
+    "title": "A new example: requests with priorities",
+    "priorities": {
+     "C": 1,
+     "D": 0,
+     "E": 1
+    }
+   }
+  },
+  {
+   "call": "schedule(), step 3",
+   "say": "C needs a new block, and none is free. C and E are equally important, but E came later. So E loses its memory, and C gets the block.",
+   "fn": "schedule, running requests",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "C": 1,
+     "D": 1
+    },
+    "running": [
+     "C",
+     "D"
+    ],
+    "waiting": [
+     "E"
+    ],
+    "preempted": [
+     "E"
+    ],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "C": [
+      9,
+      9
+     ],
+     "D": [
+      8,
+      8
+     ],
+     "E": [
+      0,
+      4
+     ]
+    },
+    "times_preempted": {
+     "E": 1
+    }
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 5,
+    "history": [
+     {
+      "tokens": {
+       "C": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "C": 1,
+       "D": 7,
+       "E": 3
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "C": 1,
+       "D": 1
+      },
+      "preempted": [
+       "E"
+      ]
+     }
+    ],
+    "title": "A new example: requests with priorities",
+    "priorities": {
+     "C": 1,
+     "D": 0,
+     "E": 1
+    }
+   }
+  },
+  {
+   "call": "schedule(), step 4",
+   "say": "Now D needs a block, and again none is free. D came later than C, but C is less important. So C loses its memory, and D goes on.",
+   "fn": "schedule, running requests",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "C (priority 1) came first. D (priority 0) came later. D needs a block, and none is free. Who loses its memory?",
+    "options": [
+     "D, the last one that came in",
+     "C, the less important one",
+     "Both"
+    ],
+    "answer": 1,
+    "no": "This scheduler goes by priority, not by who came first."
+   },
+   "state": {
+    "tokens": {
+     "D": 1
+    },
+    "running": [
+     "D"
+    ],
+    "waiting": [
+     "C",
+     "E"
+    ],
+    "preempted": [
+     "C"
+    ],
+    "free": 2,
+    "done": [],
+    "progress": {
+     "C": [
+      0,
+      10
+     ],
+     "D": [
+      9,
+      9
+     ],
+     "E": [
+      0,
+      4
+     ]
+    },
+    "times_preempted": {
+     "C": 1,
+     "E": 1
+    }
+   },
+   "show": {
+    "budget": 12,
+    "blocks": 5,
+    "history": [
+     {
+      "tokens": {
+       "C": 7
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "C": 1,
+       "D": 7,
+       "E": 3
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "C": 1,
+       "D": 1
+      },
+      "preempted": [
+       "E"
+      ]
+     },
+     {
+      "tokens": {
+       "D": 1
+      },
+      "preempted": [
+       "C"
+      ]
+     }
+    ],
+    "title": "A new example: requests with priorities",
+    "priorities": {
+     "C": 1,
+     "D": 0,
+     "E": 1
+    }
+   }
+  }
+ ]
+}

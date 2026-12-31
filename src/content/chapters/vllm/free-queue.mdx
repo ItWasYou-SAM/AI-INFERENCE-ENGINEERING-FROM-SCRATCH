@@ -1,0 +1,95 @@
+---
+summary: "vLLM keeps its free memory blocks in a queue. Blocks leave from the front and come back at either end, and sometimes one must leave from the middle, quickly, however long the queue is. A normal Python queue cannot do that. You write the one that can."
+duration: 45 min
+objectives:
+  - Explain why vLLM does not use Python's deque here
+  - Write five operations on a doubly linked list without breaking a link
+  - Use a fake head and tail to avoid special cases
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+The KV cache is cut into blocks ([9.3](/learn/m09/paged-attention)). Some are in use, and the rest wait in the **free queue**. The order
+matters: the block at the front is given away next, and the block at the back is kept longest.
+
+## Why not a normal queue?
+
+Python has a fast queue, `collections.deque`. It is quick at both ends. But vLLM also needs to take a block out of the **middle**: a free
+block may still hold a prompt that a new request wants to reuse ([stage 4](/learn/vllm/block-pool)). To remove from the middle, a
+`deque` has to search through its items, and a large server has many thousands of blocks.
+
+In a **doubly linked list**, every block knows two others: the one before it and the one after it. To take a block out, you connect its two
+neighbours to each other. The rest of the queue does not notice, so it takes the same time for 10 blocks or 100,000.
+
+vLLM stores the links on the blocks themselves, as `prev_free_block` and `next_free_block`. It adds a **fake head** and a **fake tail** that
+never leave. So every real block always has a neighbour on both sides, and you need no special case for the first or last one.
+
+## Watch it work
+
+The figure draws the links twice, forward and backward. In a healthy queue both rows show the same blocks.
+
+<StageFigure stage={3} caption="The operations of the free queue, on six blocks." />
+
+Look at the step where block 5 leaves from the middle. Its two neighbours change one link each, and block 5 drops its own links. No other block is touched.
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 3
+python lab.py watch 3     # keep this open next to your editor
+```
+
+You write five methods of `FreeKVCacheBlockQueue` in `vllm/v1/core/kv_cache_utils.py`: `popleft`, `popleft_n`, `remove`, `append_n` and
+`prepend_n`. We left `append` in place. Read it first, because it shows the pattern.
+
+When the queue is empty, `popleft` must raise `ValueError("No free blocks available")`. The tests check for exactly that.
+
+Three things go wrong most often:
+
+- **A link in one direction only.** Forward looks fine, but going backward leads somewhere else. The live view checks both.
+- **Old links on a block that has left.** Clear both, or a later `remove` will believe the block is still in the queue.
+- **The count.** `num_free_blocks` must change with every operation.
+
+<Callout type="note" title="What you can ignore">
+  vLLM's version also keeps `_cached_head`, a shortcut into the middle of the queue for a feature this track does not use. The tests of this
+  stage do not need it.
+</Callout>
+
+```bash
+python lab.py hint 3      # one hint at a time
+python lab.py check 3
+python lab.py diff 3
+```
+
+<Callout type="try" title="Explain it in your own words">
+  vLLM's `popleft_n` does not call `popleft` n times, although that would work. Read its version in the diff. What does it save? Think of a
+  request that needs 2,000 blocks.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" note="FreeKVCacheBlockQueue, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Why is a doubly linked list a good fit here?',
+      options: ['It uses less memory than a deque', 'It can remove a block from the middle without searching', 'It sorts the blocks', 'It runs on the GPU'],
+      answer: 1,
+      explain: 'The block already knows its two neighbours. Connect them to each other, and the block is out.',
+    },
+    {
+      q: 'What are the fake head and tail for?',
+      options: ['They hold spare memory', 'They count the blocks', 'Every real block always has two neighbours, so there are no special cases', 'They mark the cached blocks'],
+      answer: 2,
+      explain: 'Without them, removing the first or last block would need its own code.',
+    },
+  ]}
+/>

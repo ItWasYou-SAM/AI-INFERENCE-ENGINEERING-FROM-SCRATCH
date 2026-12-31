@@ -1,0 +1,568 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "sched",
+ "plan": {},
+ "steps": [
+  {
+   "call": "Before the first step",
+   "say": "Everything at once: a budget of 16 tokens, 6 blocks of memory, and a cache for prompts. A and B wait. In this example, all prompts begin with the same tokens.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {},
+    "running": [],
+    "waiting": [
+     "A",
+     "B"
+    ],
+    "preempted": [],
+    "free": 6,
+    "done": [],
+    "progress": {
+     "A": [
+      0,
+      9
+     ],
+     "B": [
+      0,
+      6
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 1",
+   "say": "A computes its 9 tokens. B has 6, but its first block is the same as A's. So it shares that block, and computes only 2. The hashes, the cache search, the block pool and the scheduler all did their part.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 9,
+     "B": 2
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 2,
+    "done": [],
+    "progress": {
+     "A": [
+      9,
+      9
+     ],
+     "B": [
+      6,
+      6
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 2",
+   "say": "Both write, one token each.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 1
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 2,
+    "done": [],
+    "progress": {
+     "A": [
+      10,
+      10
+     ],
+     "B": [
+      7,
+      7
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 3",
+   "say": "And one more.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 1
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 2,
+    "done": [],
+    "progress": {
+     "A": [
+      11,
+      11
+     ],
+     "B": [
+      8,
+      8
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 4",
+   "say": "C arrives with 11 tokens. Two of its blocks are already in the cache, so it computes only 3. Now all the memory is in use.",
+   "fn": "",
+   "ran": [],
+   "ask": {
+    "q": "C has a prompt of 11 tokens, and the same beginning as A. Blocks hold 4 tokens. How many tokens must C compute?",
+    "options": [
+     "11",
+     "7",
+     "3"
+    ],
+    "answer": 2,
+    "no": "Whole blocks of the prompt that A has already computed can be shared."
+   },
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 1,
+     "C": 3
+    },
+    "running": [
+     "A",
+     "B",
+     "C"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "A": [
+      12,
+      12
+     ],
+     "B": [
+      9,
+      9
+     ],
+     "C": [
+      11,
+      11
+     ]
+    },
+    "times_preempted": {}
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1,
+       "C": 3
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 5",
+   "say": "A needs one more block, and nothing is free. C came in last, so it loses its memory, and goes back to the queue.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 1
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [
+     "C"
+    ],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "A": [
+      13,
+      13
+     ],
+     "B": [
+      10,
+      10
+     ],
+     "C": [
+      0,
+      12
+     ]
+    },
+    "times_preempted": {
+     "C": 1
+    }
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1,
+       "C": 3
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": [
+       "C"
+      ]
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 6",
+   "say": "A and B write their last tokens. C waits.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "A": 1,
+     "B": 1
+    },
+    "running": [
+     "A",
+     "B"
+    ],
+    "waiting": [
+     "C"
+    ],
+    "preempted": [],
+    "free": 0,
+    "done": [],
+    "progress": {
+     "A": [
+      14,
+      14
+     ],
+     "B": [
+      11,
+      11
+     ],
+     "C": [
+      0,
+      12
+     ]
+    },
+    "times_preempted": {
+     "C": 1
+    }
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1,
+       "C": 3
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": [
+       "C"
+      ]
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  },
+  {
+   "call": "schedule(), step 7",
+   "say": "A and B are done. C comes back with 12 tokens to compute. But the first 8 are still in the cache, so it needs only 4. Being preempted cost it very little.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "tokens": {
+     "C": 4
+    },
+    "running": [
+     "C"
+    ],
+    "waiting": [],
+    "preempted": [],
+    "free": 3,
+    "done": [
+     "A",
+     "B"
+    ],
+    "progress": {
+     "A": [
+      14,
+      15
+     ],
+     "B": [
+      11,
+      12
+     ],
+     "C": [
+      12,
+      12
+     ]
+    },
+    "times_preempted": {
+     "C": 1
+    }
+   },
+   "show": {
+    "budget": 16,
+    "blocks": 6,
+    "history": [
+     {
+      "tokens": {
+       "A": 9,
+       "B": 2
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1,
+       "C": 3
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": [
+       "C"
+      ]
+     },
+     {
+      "tokens": {
+       "A": 1,
+       "B": 1
+      },
+      "preempted": []
+     },
+     {
+      "tokens": {
+       "C": 4
+      },
+      "preempted": []
+     }
+    ],
+    "title": "",
+    "priorities": {}
+   }
+  }
+ ]
+}

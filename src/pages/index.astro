@@ -1,220 +1,79 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
-import GPUHero from '../components/three/GPUHero.tsx';
-import PaperHorizon from '../components/home/PaperHorizon.tsx';
-import Worlds from '../components/home/Worlds.tsx';
-import StatsStrip from '../components/home/StatsStrip.tsx';
-import SpeedOfLight from '../components/home/SpeedOfLight.tsx';
-import MythCards from '../components/home/MythCards.tsx';
-import LevelCards from '../components/home/LevelCards.tsx';
-import ScrollProgress from '../components/home/ScrollProgress.tsx';
+import Entrance from '../components/home/Entrance.astro';
+import Rebuild from '../components/home/Rebuild.astro';
+import Watch from '../components/home/Watch.astro';
+import VllmLogo from '../components/ui/VllmLogo.astro';
 import { levels, allChapters } from '../data/roadmap';
-import { sources } from '../data/sources';
 
-const steps = [
-  { t: 'Concept', d: 'First principles in plain language, with the maths written out.', g: '✎' },
-  { t: 'Animation', d: 'Simulators you can break: sliders, drags, step-throughs.', g: '◐' },
-  { t: 'Code lab', d: 'NumPy on a CPU first, then CUDA, Triton or vLLM where marked.', g: '⌘' },
-  { t: 'Sources', d: 'The repo, paper or book section each idea comes from.', g: '§' },
-  { t: 'Quiz', d: 'Sharp questions, each with an explanation.', g: '?' },
-];
-
-const firstOf = (n: number) => {
-  const m = levels[n - 1].modules[0];
-  return `/learn/${m.id}/${m.chapters[0].slug}`;
-};
-const levelCards = levels.map((l) => ({
-  num: l.num,
-  name: l.name,
-  question: l.question,
-  href: firstOf(l.num),
+const cards = levels.map((l) => ({
+  ...l,
+  href: `/learn/${l.modules[0].id}/${l.modules[0].chapters[0].slug}`,
   chapters: l.modules.reduce((n, m) => n + m.chapters.length, 0),
-  modules: l.modules.map((m) => ({ label: m.id === 'capstone' ? 'C' : `M${m.num}`, title: m.title })),
 }));
+const needGpu = allChapters.filter((c) => c.lab === 'gpu-required').length, labs = allChapters.filter((c) => c.lab).length;
+const start = '/learn/m00/what-is-inference-engineering';
+const questions = [
+  ['What is inference engineering?', 'It is the work of running a trained model for real people: fast enough, for many at once, and at a price that makes sense.'],
+  ['Do I need a GPU?', `Not to start. Of the ${labs} chapters with a lab, ${labs - needGpu} also work without one. The other ${needGpu} need an NVIDIA GPU, and every chapter says so at the top.`],
+  ['What should I know already?', 'Some Python. The course explains the hardware, the maths and CUDA from the beginning.'],
+  ['Where do the numbers come from?', 'Most were measured in the labs, on a laptop with an RTX 3050. If a number is calculated or only an example, the page says so.'],
+  ['Is it free?', 'Yes. The course and all its code are open source, under the MIT license. There is no account.'],
+];
 ---
 
 <BaseLayout title="Home">
-  <ScrollProgress client:load />
+  <Entrance chapters={allChapters.length} />
 
-  <!-- ─── Hero: ink on paper ───────────────────────────── -->
-  <div class="relative overflow-hidden">
-    <div aria-hidden="true">
-      <span class="blob top-[-14rem] right-[-10rem] h-[38rem] w-[38rem]" style="background:var(--blue)"></span>
-    </div>
-    <section class="relative flex min-h-[calc(100svh-3.5rem)] flex-col">
-      <div class="mx-auto w-full max-w-5xl px-5 pt-[clamp(2.5rem,8.5svh,6rem)] text-center">
-        <h1 class="text-[clamp(2.6rem,7vw,5.6rem)] leading-[1.02] font-normal">
-          <span class="rise block">Inference engineering,</span>
-          <span class="rise block text-blue italic sm:translate-x-[18%]" style="animation-delay:220ms">from scratch.</span>
-        </h1>
-        <p class="rise mx-auto mt-6 max-w-xl text-lg leading-relaxed text-ink-soft" style="animation-delay:360ms">
-          Learn why GPUs look the way they do, write the kernels an LLM runs, and understand the KV cache down to the byte. Then build a
-          serving engine and run it at scale.
-        </p>
-        <div class="rise mt-7 flex flex-wrap justify-center gap-3" style="animation-delay:460ms">
-          <a href="/learn/m00/what-is-inference-engineering" class="rounded-full bg-ink px-6 py-3 font-mono text-xs text-paper transition-colors hover:bg-blue">Start chapter 0.1</a>
-          <a href="/roadmap" class="rounded-full border border-ink px-6 py-3 font-mono text-xs transition-colors hover:bg-ink hover:text-paper">See all {allChapters.length} chapters</a>
-        </div>
-      </div>
-      <div class="relative mt-6 min-h-[15rem] flex-1">
-        <div class="absolute inset-0"><PaperHorizon client:load /></div>
-      </div>
-    </section>
-  </div>
-
-  <!-- ─── One horizon, seven ideas ─────────────────────── -->
-  <Worlds client:visible />
-
-  <!-- ─── Watch: chapter 6.1 in 22 seconds ────────────── -->
-  <section class="mx-auto mt-20 max-w-6xl px-5" aria-labelledby="watch-title">
-    <div class="reveal mb-8 grid gap-4 lg:grid-cols-[1fr_1fr] lg:items-end">
-      <div>
-        <p class="eyebrow">Watch · 22 seconds, sound on</p>
-        <h2 id="watch-title" class="mt-2 text-3xl sm:text-4xl">A chapter, <span class="italic text-blue">in 22 seconds</span></h2>
-      </div>
-      <p class="text-ink-soft">
-        Chapter 6.1, recorded on this site: the naive matmul kernel, the interactive tiling figure clicked live, and the{' '}
-        <b class="text-ink">measured</b> output from an RTX 3050 Laptop GPU. A naive kernel is 60× slower than cuBLAS; the chapter shows why,
-        and how to close the gap.
-      </p>
-    </div>
-    <figure class="reveal" style="--d:100ms">
-      <div class="overflow-hidden rounded-2xl border border-rule bg-[#0d1118] shadow-[0_24px_60px_-20px_rgba(0,0,0,0.45)]">
-        <video
-          class="block aspect-video w-full"
-          src="/video/chapter-6-1.mp4"
-          poster="/video/chapter-6-1-poster.jpg"
-          controls
-          playsinline
-          preload="none"
-          width="1920"
-          height="1080"
-          aria-describedby="watch-caption"
-        ></video>
-      </div>
-      <figcaption id="watch-caption" class="mt-3 flex flex-wrap items-center justify-between gap-3 font-mono text-[0.7rem] tracking-wide text-ink-faint uppercase">
-        <span>6.1 · naive → coalesced → shared-memory tiled matmul</span>
-        <a href="/learn/m06/tiled-matmul" class="ink-link text-ink">Open chapter 6.1 →</a>
-      </figcaption>
-    </figure>
+  <section class="mx-auto mt-24 max-w-6xl px-5" aria-labelledby="watch">
+    <h2 id="watch" class="reveal mb-8 text-4xl sm:text-5xl">Watch it work.</h2>
+    <Watch />
   </section>
 
-  <!-- ─── fig. 0: the 3D model ─────────────────────────── -->
-  <section class="mx-auto mt-24 grid max-w-6xl items-center gap-x-10 gap-y-6 px-5 lg:grid-cols-[21rem_1fr]" aria-labelledby="gpu-title">
-    <div class="reveal">
-      <h2 id="gpu-title" class="text-3xl sm:text-4xl">To write one word, a GPU reads <span class="text-blue italic">every weight</span></h2>
-      <p class="mt-4 text-ink-soft">Weights stream in from memory, the cores do the math, and one token comes out. Then all of it happens again. For most of each step, the cores just wait.</p>
-      <a href="/learn/m00/life-of-a-request" class="ink-link mt-5 inline-block font-mono text-xs">Follow a request, chapter 0.2</a>
-    </div>
-    <div class="relative h-[24rem] sm:h-[29rem]"><GPUHero client:only="react" /></div>
+  <section class="mx-auto mt-28 max-w-6xl px-5" aria-labelledby="vllm">
+    <h2 id="vllm" class="reveal mb-10 text-4xl sm:text-5xl">Don't just read about <span class="whitespace-nowrap"><VllmLogo class="word-logo" />.</span> <span class="text-ink-soft">Rebuild it.</span></h2>
+    <Rebuild />
   </section>
 
-  <!-- ─── Levels ───────────────────────────────────────── -->
-  <section class="mx-auto mt-20 max-w-6xl px-5">
-    <div class="reveal mb-8 flex items-end justify-between gap-6">
-      <div>
-        <p class="eyebrow">Where to start</p>
-        <h2 class="mt-2 text-3xl sm:text-4xl">Four levels, one path</h2>
-        <p class="mt-2 max-w-xl text-ink-soft">New to all of this? Start at level 1. Already know some of it? Pick the level whose question you can't answer yet.</p>
-      </div>
-      <a href="/roadmap" class="ink-link hidden font-mono text-xs tracking-wide uppercase sm:inline">Full roadmap →</a>
+  <section class="mx-auto mt-28 max-w-6xl px-5" aria-labelledby="levels">
+    <div class="reveal mb-8 flex flex-wrap items-end justify-between gap-4">
+      <h2 id="levels" class="text-4xl sm:text-5xl">Four levels. <span class="text-ink-soft">One path.</span></h2>
+      <a href="/roadmap" class="ink-link font-mono text-xs">Full roadmap →</a>
     </div>
-    <LevelCards client:visible levels={levelCards} />
-  </section>
-
-  <!-- ─── Speed of light ───────────────────────────────── -->
-  <section class="mx-auto mt-24 max-w-6xl px-5">
-    <div class="reveal mb-8 grid gap-4 lg:grid-cols-[1fr_1fr] lg:items-end">
-      <div>
-        <p class="eyebrow">Try it</p>
-        <h2 class="mt-2 text-3xl sm:text-4xl">How fast can a GPU <span class="italic text-blue">possibly</span> talk?</h2>
-      </div>
-      <p class="text-ink-soft">
-        To write each token, the GPU has to read <b class="text-ink">every weight</b> of the model from memory. Pick a model and a GPU to see
-        the theoretical limit, then add users and watch the bottleneck move.
-      </p>
-    </div>
-    <div class="reveal" style="--d:100ms">
-      <SpeedOfLight client:visible />
-    </div>
-  </section>
-
-  <!-- ─── Numbers that matter ──────────────────────────── -->
-  <section class="mx-auto mt-20 max-w-6xl px-5">
-    <div class="reveal mb-8 max-w-2xl">
-      <p class="eyebrow">Four numbers to know</p>
-      <h2 class="mt-2 text-3xl sm:text-4xl">The facts the rest of the course explains</h2>
-    </div>
-    <StatsStrip client:visible />
-  </section>
-
-  <!-- ─── Myths ────────────────────────────────────────── -->
-  <section class="mx-auto mt-24 max-w-6xl px-5">
-    <div class="reveal mb-8 max-w-2xl">
-      <p class="eyebrow">Myth vs fact</p>
-      <h2 class="mt-2 text-3xl sm:text-4xl">Six things most people get wrong about LLM speed</h2>
-      <p class="mt-3 text-ink-soft">Tap a card to flip it. Each fact links to the chapter that proves it.</p>
-    </div>
-    <MythCards client:visible />
-  </section>
-
-  <!-- ─── Chapter anatomy ──────────────────────────────── -->
-  <section class="mx-auto mt-24 max-w-6xl px-5">
-    <div class="reveal mb-8">
-      <p class="eyebrow">How you learn</p>
-      <h2 class="mt-2 text-3xl sm:text-4xl">The anatomy of a chapter</h2>
-    </div>
-    <ol class="relative grid gap-4 md:grid-cols-5">
-      <span class="absolute top-[2.3rem] right-[10%] left-[10%] hidden border-t border-dashed border-rule md:block" aria-hidden="true"></span>
-      {
-        steps.map((s, i) => (
-          <li class="reveal relative" style={`--d:${i * 110}ms`}>
-            <div class="sheet group h-full p-4 transition duration-300 hover:-translate-y-1">
-              <span class="relative grid h-10 w-10 place-items-center rounded-full border border-ink bg-paper font-display text-lg transition-colors duration-300 group-hover:border-blue group-hover:text-blue">
-                {s.g}
-              </span>
-              <p class="mt-3 font-display text-lg">
-                <span class="mr-1 font-mono text-xs text-ink-faint">0{i + 1}</span>
-                {s.t}
-              </p>
-              <p class="mt-1 text-sm text-ink-soft">{s.d}</p>
-            </div>
-          </li>
-        ))
-      }
+    <ol class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      {cards.map((l, i) => (
+        <li class="reveal" style={`--d:${i * 80}ms`}>
+          <a href={l.href} class="sheet group flex h-full flex-col p-5 transition-[translate,border-color] duration-300 hover:-translate-y-1 hover:border-blue">
+            <span class="flex items-baseline justify-between"><span class="font-display text-5xl leading-none">{l.num}</span><span class="font-mono text-xs text-ink-soft">{l.chapters} chapters</span></span>
+            <span class="mt-4 font-display text-xl">{l.name}</span>
+            <span class="mt-1 text-[0.98rem] leading-snug text-ink-soft">{l.question}</span>
+            <span class="mt-auto pt-6 font-mono text-xs">Start <span class="inline-block transition-transform group-hover:translate-x-1" aria-hidden="true">→</span></span>
+          </a>
+        </li>
+      ))}
     </ol>
   </section>
 
-  <!-- ─── Sources + CTA ────────────────────────────────── -->
-  <section class="mx-auto mt-24 max-w-6xl px-5">
-    <div class="reveal relative overflow-hidden rounded-2xl bg-ink p-8 text-paper sm:p-12">
-      <div class="relative grid gap-8 lg:grid-cols-[1.2fr_1fr] lg:items-center">
-        <div>
-          <p class="font-mono text-[0.7rem] tracking-[0.14em] uppercase opacity-80">Built from open repos, papers and books</p>
-          <h2 class="mt-2 text-3xl sm:text-4xl">Start with one question: why is the GPU idle?</h2>
-          <p class="mt-3 max-w-lg opacity-90">
-            The answer leads through memory bandwidth, KV caches, batching and routing. That's the whole course.
-          </p>
-          <div class="mt-6 flex flex-wrap gap-3">
-            <a href="/learn/m00/what-is-inference-engineering" class="rounded-full bg-paper px-6 py-3 font-mono text-xs tracking-wide text-ink uppercase transition hover:-translate-y-0.5">
-              Begin at 0.1 →
-            </a>
-            <a href="/sources" class="rounded-full border border-paper/60 px-6 py-3 font-mono text-xs tracking-wide uppercase transition hover:-translate-y-0.5 hover:bg-paper/10">
-              The sources
-            </a>
-          </div>
-        </div>
-        <ul class="grid grid-cols-2 gap-2">
-          {
-            Object.values(sources).map((s) => (
-              <li class="rounded-lg border border-paper/15 px-3 py-2">
-                <span class="block font-mono text-[0.6rem] tracking-wide uppercase opacity-60">{s.kind}</span>
-                <span class="block font-display text-[0.95rem] leading-snug">{s.title}</span>
-              </li>
-            ))
-          }
-        </ul>
-      </div>
+  <section class="mx-auto mt-28 grid max-w-6xl gap-x-12 gap-y-6 px-5 lg:grid-cols-[1fr_1.7fr]" aria-labelledby="questions">
+    <h2 id="questions" class="reveal text-4xl sm:text-5xl">Questions, <span class="block text-ink-soft">answered.</span></h2>
+    <div class="border-t border-rule">
+      {questions.map(([q, a], i) => (
+        <details class="group border-b border-rule" name="questions" open={i === 0}>
+          <summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-4 font-display text-xl">{q}<span class="font-mono text-lg text-ink-soft transition-transform duration-300 group-open:rotate-45" aria-hidden="true">+</span></summary>
+          <p class="max-w-2xl pb-5 leading-relaxed text-ink-soft">{a}</p>
+        </details>
+      ))}
     </div>
   </section>
+
+  <section class="mx-auto mt-28 max-w-4xl px-5 text-center">
+    <h2 class="reveal text-4xl sm:text-6xl">Start with one question: <span class="text-ink-soft">why is the GPU waiting?</span></h2>
+    <a href={start} class="mt-8 inline-block rounded-full bg-ink px-8 py-4 font-mono text-sm text-paper transition-colors hover:bg-blue">Start chapter 0.1</a>
+    <p class="mt-4 text-sm text-ink-soft">Free, open source, no account.</p>
+  </section>
 </BaseLayout>
+
+<style>
+  h2 :global(.word-logo) { display: inline-block; height: 1.42em; width: auto; max-width: none; margin: -0.5em -0.3em -0.4em -0.24em; vertical-align: baseline; }
+  :global([data-theme='dark']) h2 :global(.word-logo[src$='logo.svg']), :global([data-theme='light']) h2 :global(.word-logo[src$='dark.svg']) { display: none; }
+</style>

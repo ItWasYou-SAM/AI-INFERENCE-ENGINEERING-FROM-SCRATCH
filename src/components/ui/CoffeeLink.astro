@@ -1,0 +1,18 @@
+---
+// Buy Me a Coffee, only the logo, in its own yellow.
+import CoffeeCup from './CoffeeCup.astro';
+import { COFFEE_URL } from '../../data/roadmap';
+
+interface Props { class?: string }
+---
+
+<a
+  href={COFFEE_URL}
+  target="_blank"
+  rel="noopener"
+  class:list={['h-8 w-8 shrink-0 place-items-center rounded-full border border-black/15 bg-[#ffdd00] text-[#0d0c22] transition hover:-rotate-6 hover:brightness-105', Astro.props.class]}
+  aria-label="Buy me a coffee"
+  title="Buy me a coffee"
+>
+  <CoffeeCup class="h-[62%] w-[62%]" />
+</a>

@@ -1,0 +1,47 @@
+---
+// Three real mistakes, and what the learner's live view says about each. Recorded by labs/vllm/verify.py --record.
+import '../../../labs/vllm/viewer/pictures.css';
+import mistakes from '../../data/vllm/mistakes.json';
+---
+
+<vllm-mistakes class="v-fig not-prose block" data-mistakes={JSON.stringify(mistakes)}>
+  <div class="mb-4 flex flex-wrap gap-2" role="group" aria-label="Choose a mistake">
+    {mistakes.map((m, i) => (
+      <button type="button" class="v-choice" aria-pressed={i === 0 ? 'true' : 'false'} data-i={i}>{m.name}</button>
+    ))}
+  </div>
+  <div class="v-sheet">
+    <div class="v-canvas" data-out aria-live="polite">
+      <noscript>Turn on JavaScript to see the pictures.</noscript>
+    </div>
+  </div>
+</vllm-mistakes>
+
+<style>
+  .v-choice[aria-pressed='true'] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .v-choice[aria-pressed='true']:hover { background: var(--ink) !important; }
+</style>
+
+<script>
+  import { draw, el, why } from '../../../labs/vllm/viewer/pictures.js';
+
+  class Mistakes extends HTMLElement {
+    connectedCallback() {
+      const all = JSON.parse(this.dataset.mistakes!);
+      const out = this.querySelector('[data-out]')!;
+      const buttons = [...this.querySelectorAll('button')];
+      const show = (i: number) => {
+        const m = all[i];
+        buttons.forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
+        const say = el('div', 'v-say v-bad', el('p', 'v-call', `✕ ${m.want.call}`),
+          el('p', '', el('strong', '', 'Your code differs from vLLM here. '), why(m.kind, m.mine, m.want)),
+          el('p', 'v-extra', `The mistake: ${m.about}`));
+        out.replaceChildren(say, ...draw(m.kind, m.mine, { prev: m.prev, want: m.want, own: true }),
+          el('p', 'v-count', `${m.at} of ${m.steps} steps match · stage ${m.stage}`));
+      };
+      buttons.forEach((b, i) => (b.onclick = () => show(i)));
+      show(0);
+    }
+  }
+  if (!customElements.get('vllm-mistakes')) customElements.define('vllm-mistakes', Mistakes);
+</script>

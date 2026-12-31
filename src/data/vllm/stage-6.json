@@ -1,0 +1,259 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "queues",
+ "plan": {
+  "add_request": [
+   "First come, first served: put it at the end",
+   "Priority: put it in the heap, which keeps the smallest first"
+  ],
+  "peek_request": [
+   "Is the queue empty? Raise an error",
+   "Return the next request, and leave it in the queue"
+  ],
+  "pop_request": [
+   "Take out the next request, and return it"
+  ],
+  "prepend_request": [
+   "First come, first served: put it at the front",
+   "Priority: just add it. Its priority decides its place"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before any request",
+   "say": "Two empty queues. The top one is first come, first served. The bottom one is by priority, and a smaller number is more important.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "fcfs": [],
+    "priority": [],
+    "taken": {
+     "fcfs": [],
+     "priority": []
+    },
+    "answer": null
+   },
+   "show": {
+    "priorities": {
+     "A": 2,
+     "B": 0,
+     "C": 1,
+     "D": 0
+    },
+    "hot": []
+   }
+  },
+  {
+   "call": "add_request(A)",
+   "say": "Request A arrives first, with priority 2.",
+   "fn": "add_request",
+   "ran": [
+    0,
+    1
+   ],
+   "ask": null,
+   "state": {
+    "fcfs": [
+     "A"
+    ],
+    "priority": [
+     "A"
+    ],
+    "taken": {
+     "fcfs": [],
+     "priority": []
+    },
+    "answer": null
+   },
+   "show": {
+    "priorities": {
+     "A": 2,
+     "B": 0,
+     "C": 1,
+     "D": 0
+    },
+    "hot": [
+     "A"
+    ]
+   }
+  },
+  {
+   "call": "add_request(B), then C, then D",
+   "say": "Three more arrive: B and D with priority 0, and C with priority 1. One queue keeps the order of arrival. In the other, B is now first. D has the same priority, but came later.",
+   "fn": "add_request",
+   "ran": [
+    0,
+    1
+   ],
+   "ask": {
+    "q": "B (priority 0), C (priority 1) and D (priority 0) arrive after A (priority 2). Who is first in the priority queue?",
+    "options": [
+     "A, it came first",
+     "B",
+     "D"
+    ],
+    "answer": 1,
+    "no": "The smallest number wins. If two are equal, the earlier one wins."
+   },
+   "state": {
+    "fcfs": [
+     "A",
+     "B",
+     "C",
+     "D"
+    ],
+    "priority": [
+     "B",
+     "D",
+     "C",
+     "A"
+    ],
+    "taken": {
+     "fcfs": [],
+     "priority": []
+    },
+    "answer": null
+   },
+   "show": {
+    "priorities": {
+     "A": 2,
+     "B": 0,
+     "C": 1,
+     "D": 0
+    },
+    "hot": [
+     "B",
+     "C",
+     "D"
+    ]
+   }
+  },
+  {
+   "call": "peek_request()",
+   "say": "Look at who is next, without taking them out. The scheduler does this to see if the next request fits.",
+   "fn": "peek_request",
+   "ran": [
+    1
+   ],
+   "ask": null,
+   "state": {
+    "fcfs": [
+     "A",
+     "B",
+     "C",
+     "D"
+    ],
+    "priority": [
+     "B",
+     "D",
+     "C",
+     "A"
+    ],
+    "taken": {
+     "fcfs": [],
+     "priority": []
+    },
+    "answer": [
+     "A",
+     "B"
+    ]
+   },
+   "show": {
+    "priorities": {
+     "A": 2,
+     "B": 0,
+     "C": 1,
+     "D": 0
+    },
+    "hot": [
+     "A",
+     "B"
+    ]
+   }
+  },
+  {
+   "call": "pop_request()",
+   "say": "Take the next one out. The first queue gives A, the other one B.",
+   "fn": "pop_request",
+   "ran": [
+    0
+   ],
+   "ask": null,
+   "state": {
+    "fcfs": [
+     "B",
+     "C",
+     "D"
+    ],
+    "priority": [
+     "D",
+     "C",
+     "A"
+    ],
+    "taken": {
+     "fcfs": [
+      "A"
+     ],
+     "priority": [
+      "B"
+     ]
+    },
+    "answer": null
+   },
+   "show": {
+    "priorities": {
+     "A": 2,
+     "B": 0,
+     "C": 1,
+     "D": 0
+    },
+    "hot": [
+     "A",
+     "B"
+    ]
+   }
+  },
+  {
+   "call": "prepend_request()",
+   "say": "The requests that were taken out could not run after all, and come back. In the first queue, A goes to the front. In the other, B's priority puts it first again.",
+   "fn": "prepend_request",
+   "ran": [
+    0,
+    1
+   ],
+   "ask": null,
+   "state": {
+    "fcfs": [
+     "A",
+     "B",
+     "C",
+     "D"
+    ],
+    "priority": [
+     "B",
+     "D",
+     "C",
+     "A"
+    ],
+    "taken": {
+     "fcfs": [],
+     "priority": []
+    },
+    "answer": null
+   },
+   "show": {
+    "priorities": {
+     "A": 2,
+     "B": 0,
+     "C": 1,
+     "D": 0
+    },
+    "hot": [
+     "A",
+     "B"
+    ]
+   }
+  }
+ ]
+}

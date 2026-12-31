@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your vLLM stage</title><link rel="stylesheet" href="/theme.css"><link rel="stylesheet" href="/pictures.css">
+<style>
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.6 'Source Serif 4 Variable','Source Serif 4',Georgia,serif}
+main{max-width:780px;margin:auto;padding:20px 16px 48px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}
+h1{font:600 1.7rem/1.15 'Fraunces Variable',Fraunces,Georgia,serif;margin:0}
+.files{font:12.5px var(--v-mono);color:var(--ink-soft);overflow-wrap:anywhere;margin:14px 0 0;white-space:pre-line}
+</style></head><body><main class="v-fig">
+<div class="top"><h1 id="title">Loading</h1><button id="theme">Dark mode</button></div>
+<div class="v-sheet"><div class="v-canvas"><div class="v-say" id="say" aria-live="polite"></div><div id="picture"></div></div>
+<div class="v-controls"><ol class="v-steps" id="steps" aria-label="Steps compared with vLLM"></ol>
+<div class="v-buttons"><button id="back">Back</button><button id="next">Next step</button></div><span class="v-total" id="total"></span></div></div>
+<p class="files" id="files"></p></main>
+<script type="module">
+import { draw, el, mark, why } from '/pictures.js';
+const $ = (i) => document.getElementById(i);
+let T = null, at = 0;
+
+function show() {
+  const ref = T.reference.steps, mine = T.mine.steps, d = T.first_difference;
+  const end = d ?? ref.length - 1, wrong = at === d, stopped = wrong && !mine[at], done = d === null && at === end;
+  const step = stopped ? mine[at - 1] : mine[at];
+  const say = $('say');
+  say.className = `v-say ${wrong ? 'v-bad' : done ? 'v-good' : ''}`;
+  say.replaceChildren(el('p', 'v-call', `${wrong ? '✕' : '✓'} ${ref[at].call}`));
+  if (stopped) say.append(el('p', '', el('strong', '', 'Your code stopped here. '), step ? 'The picture shows the step before.' : ''), el('pre', '', T.mine.error ?? 'There is no error message.'));
+  else if (wrong) say.append(el('p', '', el('strong', '', 'Your code differs from vLLM here. '), why(T.kind, mine[at], ref[at])));
+  else if (done) say.append(el('p', '', el('strong', '', `All ${ref.length} steps match vLLM. `), `Now run 'python lab.py check ${T.stage}'. vLLM's own tests decide whether you pass.`));
+  else say.append(el('p', '', ref[at].say));
+  if (wrong) {
+    const more = el('button', 'v-link', 'What should happen here?');
+    more.onclick = () => { const p = el('p', 'v-extra', ref[at].say); p.tabIndex = -1; more.replaceWith(p); p.focus(); };
+    say.append(more);
+  }
+  $('picture').replaceChildren(...(step ? draw(T.kind, step, { prev: stopped ? null : mine[at - 1], want: wrong && !stopped ? ref[at] : null, own: true }) : []));
+  $('back').disabled = !at;
+  $('next').disabled = at >= end;
+  $('total').textContent = `${d ?? ref.length} of ${ref.length} steps match`;
+  const focused = $('steps').contains(document.activeElement);
+  $('steps').replaceChildren(...ref.map((r, i) => {
+    const b = el('button', i === d ? 'v-wrong' : i <= end ? 'v-done' : '', i === d ? '✕' : mark(r, i));
+    b.disabled = i > end;
+    if (i === at) b.setAttribute('aria-current', 'step');
+    b.setAttribute('aria-label', `Step ${i}: ${r.call}${i > end ? ', opens when the earlier steps match' : i === d ? ', differs from vLLM' : ', matches vLLM'}`);
+    b.onclick = () => { at = i; show(); };
+    return el('li', '', b);
+  }));
+  if (focused) $('steps').querySelector('[aria-current]').focus();
+}
+$('back').onclick = () => { at--; show(); if ($('back').disabled) $('next').focus(); };
+$('next').onclick = () => { at++; show(); if ($('next').disabled) $('back').focus(); };
+
+$('theme').onclick = () => {
+  const e = document.documentElement, dark = e.dataset.theme !== 'dark';
+  e.dataset.theme = dark ? 'dark' : 'light';
+  $('theme').textContent = dark ? 'Light mode' : 'Dark mode';
+};
+async function poll() {
+  let n = null;
+  try { n = await (await fetch('/trace.json')).json(); }
+  catch { $('files').textContent = "The live view has stopped. Run 'python lab.py watch' again in your terminal."; }
+  if (n && n.version !== T?.version) {
+    const end = n.first_difference ?? n.reference.steps.length - 1;
+    // follow the learner's progress, unless they went back to look at an earlier step
+    if (!T || at === (T.first_difference ?? T.reference.steps.length - 1) || at > end) at = end;
+    T = n;
+    $('title').textContent = document.title = n.title;
+    $('files').textContent = `Updates when you save:\n${n.files.join('\n')}`;
+    show();
+  }
+  setTimeout(poll, 500);
+}
+poll();
+</script></body></html>

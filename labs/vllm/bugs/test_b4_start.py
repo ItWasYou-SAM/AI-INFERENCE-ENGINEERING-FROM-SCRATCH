@@ -1,0 +1,43 @@
+"""Your test for bug 4. It should fail now, and pass when the bug is fixed.
+
+make_scheduler() gives you vLLM's scheduler with priorities and the prompt cache, and 8 blocks with room for 4 tokens each.
+One step may compute 12 tokens, and if several requests run, at most 6 for each.
+request("A", tokens=[...], priority=9) makes a request, and step(scheduler) runs one step and returns what was scheduled.
+cached_tokens(scheduler, r) says how many tokens of a new request r would come from the cache.
+"""
+import pytest
+
+from tests.v1.core.utils import create_scheduler
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request
+
+pytestmark = pytest.mark.cpu_test
+
+
+def make_scheduler():
+    return create_scheduler(max_num_seqs=4, max_num_batched_tokens=12, max_model_len=64, long_prefill_token_threshold=6, num_blocks=9, block_size=4,
+                            enable_prefix_caching=True, scheduling_policy="priority")
+
+
+def request(name, tokens, priority):
+    init_none_hash(sha256)
+    params = SamplingParams(max_tokens=9, ignore_eos=True)
+    params.update_from_generation_config({}, eos_token_id=2)
+    request.count = getattr(request, "count", 0) + 1
+    return Request(request_id=name, prompt_token_ids=tokens, sampling_params=params, pooling_params=None, priority=priority,
+                   arrival_time=float(request.count), block_hasher=get_request_block_hasher(4, sha256))
+
+
+def step(scheduler):
+    output = scheduler.schedule()
+    names = list(output.num_scheduled_tokens)
+    wrote = [[7] if scheduler.requests[n].num_computed_tokens >= scheduler.requests[n].num_tokens else [] for n in names]
+    scheduler.update_from_output(output, ModelRunnerOutput(req_ids=names, sampled_token_ids=wrote))
+    return output.num_scheduled_tokens
+
+
+def cached_tokens(scheduler, r):
+    return scheduler.kv_cache_manager.get_computed_blocks(r)[1]

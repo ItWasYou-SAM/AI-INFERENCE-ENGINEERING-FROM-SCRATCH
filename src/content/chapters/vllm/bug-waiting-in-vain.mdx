@@ -1,0 +1,80 @@
+---
+summary: "An important request has memory and budget, and still does not get its turn. The bug hides in the longest function you have worked in."
+duration: 60 min
+objectives:
+  - Build the exact situation of a report, step by step
+  - Find a bug in a long loop, by following one request at a time
+  - Fix a bug in schedule() without breaking the rest
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+A company writes:
+
+> We run vLLM with priorities. Requests from waiting users have priority 0, and long reports have priority 5. When memory gets tight, a report
+> has to give its memory back, and that is fine. But in the same moment, some of the important requests stop too, for one step. There is
+> enough memory for them, and enough budget. They just do not get their turn. Without priorities, this never happens.
+
+One step is a very short time. But on a busy server it happens again and again, and always to the requests that matter most. This is called
+**priority inversion**: the important one waits because of the unimportant one.
+
+## What should happen
+
+<StageFigure stage="b2" caption="B gives its memory back, and C goes on in the same step." />
+
+Look at the third step again. Three things must come together for this bug:
+
+- The request that loses its memory is the one that the scheduler is looking at **right now**.
+- There are more requests **after** it in the list of running requests.
+- The scheduler goes by priority.
+
+A good test needs all three. That is typical. Many bugs survive because nobody tested two or three normal things at the same time.
+
+## Your turn 🟡
+
+```bash
+python lab.py start b2
+python lab.py watch b2
+```
+
+In your test file, `make_scheduler()`, `request()` and `run_model()` are ready for you. Plan your test on paper first: how many tokens does each
+request need, so that the memory runs out at the right moment? You may use the example in the figure, but try to find your own numbers.
+
+Then find the bug. It is in the part of `schedule()` that you worked on in [stage 8](/learn/vllm/running-requests).
+
+```bash
+python lab.py check b2
+python lab.py hint b2
+python lab.py diff b2
+```
+
+<Callout type="try" title="Explain it in your own words">
+  Why does this bug never show up with first come, first served? Think about where in the list the losing request is.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" note="scheduler.py, without the bug. Open it after you have found it." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'In a loop over requests, one of them cannot run. When is it right to leave the whole loop?',
+      options: ['Always', 'When the reason also stops everybody who comes later', 'When the request is unimportant', 'Never'],
+      answer: 1,
+      explain: 'break also decides for all the others. If only this one request has a problem, the loop should go on with the next.',
+    },
+    {
+      q: 'What is priority inversion?',
+      options: ['Sorting the queue in the wrong order', 'An important request waits because of a less important one', 'Two requests with the same priority', 'A request that changes its priority'],
+      answer: 1,
+      explain: 'The sorting can be perfect. The problem is what happens to the important request because of the other one.',
+    },
+  ]}
+/>

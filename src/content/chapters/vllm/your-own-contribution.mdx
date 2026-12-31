@@ -1,0 +1,156 @@
+---
+summary: "You have rebuilt a part of vLLM and fixed real bugs in it. Now find something of your own. How to look, how to check that nobody else is on it, what vLLM asks of you, and how to be somebody whose work is welcome."
+duration: 30 min to read
+objectives:
+  - Find a problem worth fixing, in code that you understand
+  - Check that it is real, still there, and that nobody else works on it
+  - Prepare a pull request that is easy to say yes to
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+
+This page has no test. When you are done with it, you have a plan for a first contribution.
+
+**Rules change.** What we say about vLLM's rules is from December 2026. Before you start, read the current
+[contributing guide](https://docs.vllm.ai/en/latest/contributing/). It wins over this page.
+
+## 1. Get the newest vLLM
+
+This course uses one fixed release. Bugs you find there may be fixed already. Work in a new copy, not in `.work`:
+
+```bash
+git clone https://github.com/vllm-project/vllm.git
+```
+
+vLLM's [agent guide](https://github.com/vllm-project/vllm/blob/main/docs/contributing/agent-workflow.md) has short steps for setting up a copy to
+work in. They are good for humans too.
+
+## 2. Find something
+
+There is a label ["good first issue"](https://github.com/vllm-project/vllm/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). Have a look, but do not count on it. In December 2026 only 14 of them were open, and
+11 already belonged to somebody.
+
+You have something better: a part of the code that you know. Some places to look:
+
+- **Combine two things.** Bugs 2 and 4 needed priorities and little memory, at the same time. Which other pairs has nobody tested? Read the names
+  of the tests for a function, and look for the pair that is missing.
+- **Read recent fixes** in the files you know. A new fix often has a brother: the same mistake, a few lines further down.
+- **Look for fixes without a test.** Bugs 1 and 2 of this track were fixed without one. If the bug came back tomorrow, would anybody notice? Your
+  tests for them may be useful to vLLM. Check first that nobody has added one since.
+- **Read open bug reports** about the scheduler or the prefix cache, and try to reproduce one. A report that nobody can reproduce is stuck. A
+  small test that shows the problem helps a lot, even if you do not know the fix.
+- **Write down what confused you.** If the documentation said something else than the code did, others will trip over it too.
+
+Leave out single typos and small cleanups. Every pull request costs a reviewer time. For work done with AI, vLLM
+[forbids this "busywork"](https://docs.vllm.ai/en/latest/contributing/).
+
+## 3. Make sure it is real, and free
+
+- **Is it still there?** Write the test, and run it on the newest `main`.
+- **Is it a bug?** Maybe somebody did it on purpose. `git log -S "some code"` finds the change that brought a line in, and usually the reason.
+- **Is somebody on it?** Search open and closed issues and pull requests, for the error message and for the name of the function.
+
+```bash
+gh issue list --repo vllm-project/vllm --state all --search "preemption priority"
+gh pr list --repo vllm-project/vllm --state all --search "preemption priority"
+```
+
+If somebody is on it, help there. Try out their change, and write what you saw.
+
+For something bigger than a bug fix, ask first. Before a big change to how vLLM is built, of more than about 500 lines, vLLM expects an issue that
+discusses the design.
+
+<Callout type="warning" title="Security problems are different">
+  Can one user see the data of another, or stop the server from outside? Then do not open an issue. Use the private way in vLLM's
+  [security policy](https://github.com/vllm-project/vllm/blob/main/SECURITY.md).
+</Callout>
+
+## 4. Make the change
+
+You know this part. A test that fails, the smallest fix that makes it pass, and then the tests around it. One problem for each pull request.
+
+Two things that are new:
+
+- **Style.** vLLM checks it with `pre-commit`. Install it once, and it runs at every commit.
+- **Sign-off.** Every commit needs a line `Signed-off-by` with your name and email, and a check on the pull request looks for it.
+  `git commit -s` adds it. With it you say that you may give this code away, under the [Developer Certificate of Origin](https://developercertificate.org/).
+
+## 5. If you used AI
+
+vLLM has [clear rules](https://docs.vllm.ai/en/latest/contributing/) for this:
+
+- **No "pure agent" pull requests.** You have to read every changed line yourself, and run the tests yourself.
+- **Say it.** If AI made or changed a real part of the code, write that in the pull request, and add a line like `Co-authored-by:` to the commit.
+- **Show your homework.** Write why your pull request does not repeat somebody else's, which test command you ran, and its last line.
+
+Take this seriously. The [rules for AI agents](https://github.com/vllm-project/vllm/blob/main/AGENTS.md) say that breaking them can get you banned
+automatically.
+
+There is a simple check that is stricter than the rule. Close everything, and explain to a friend what was wrong and why your change is right. If
+you cannot, you are not ready to send it. A reviewer will ask the same questions.
+
+## 6. Open the pull request
+
+The title starts with tags, like `[Bugfix][Core]`. The template has three main parts. Keep them short:
+
+| Part | What to write |
+|:--|:--|
+| **Motivation** | What goes wrong, for whom, and why it happens |
+| **Modifications** | What you changed, and where |
+| **Result** | How you know that it works: the test, the command you ran, its last line, and the commit you ran it on |
+
+Below them is a checklist. One of its boxes says that AI was used. Tick only what is true.
+
+Write everything in your own words. If you did not test something, say so. "I have no GPU, so I ran only the CPU tests" is a good sentence.
+
+## 7. After that
+
+Not all tests run by themselves, because they cost a lot of GPU time. A maintainer may have to start them.
+
+A reviewer is assigned to your pull request. If you hear nothing for 7 days, the guide says that you may ask, politely. Answer every comment, with
+a change or with a reason. If you do not understand one, say so. That is normal.
+
+It may be turned down. Then you still have found a real problem in a big system, and understood it. That was the hard part.
+
+## Your turn 🔴
+
+Write these five lines, for yourself. If one of them is hard, you know what to do next.
+
+1. The problem, in one sentence.
+2. Who has it, and what goes wrong for them.
+3. The test that shows it, on today's `main`.
+4. What you searched for, to see that nobody is working on it.
+5. Why your fix belongs in this place, and not somewhere else.
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://docs.vllm.ai/en/latest/contributing/" note="Contributing to vLLM. The current rules, which win over this page." />
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/main/AGENTS.md" note="AGENTS.md. The rules for work with AI agents, in short form." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'You found a bug in the release that this course uses. What do you do first?',
+      options: ['Open a pull request', 'Check if it is still in the newest main', 'Ask for a reviewer', 'Write a blog post'],
+      answer: 1,
+      explain: 'The release is getting older every day. Run your test on main first.',
+    },
+    {
+      q: 'You find a way to read the cached prompts of other users. Where do you report it?',
+      options: ['In a public issue', 'In a pull request with the fix', 'In the private way that the security policy describes', 'On social media'],
+      answer: 2,
+      explain: 'A public issue tells everybody how to do it, before anybody has the fix.',
+    },
+    {
+      q: 'An AI tool wrote most of your fix, and the tests pass. May you send it to vLLM?',
+      options: ['Yes, nobody has to know', 'Yes, if you read and understood every line, tested it yourself, and say that AI was used', 'No, never', 'Yes, if the change is small'],
+      answer: 1,
+      explain: 'That is what the contributing guide asks for. And you will have to answer the questions about it.',
+    },
+  ]}
+/>

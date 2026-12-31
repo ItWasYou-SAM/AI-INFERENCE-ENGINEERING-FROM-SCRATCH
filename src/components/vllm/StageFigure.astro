@@ -1,0 +1,44 @@
+---
+// A step-through of real vLLM, recorded by labs/vllm/verify.py --record. The pictures are shared with the live view
+// that learners open next to their editor, so what they see here is what they look for in their own code.
+import '../../../labs/vllm/viewer/pictures.css';
+
+interface Step { call: string; say: string }
+interface Props { stage: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 'b1' | 'b2' | 'b3' | 'b4'; caption: string }
+const { stage, caption } = Astro.props;
+const recordings = import.meta.glob<{ default: { vllm: string; steps: Step[] } }>('../../data/vllm/stage-*.json', { eager: true });
+const recording = recordings[`../../data/vllm/stage-${stage}.json`].default;
+---
+
+<figure class="wide not-prose my-10">
+  <stage-figure class="v-fig block" data-recording={JSON.stringify(recording)}></stage-figure>
+  <figcaption class="mt-3 text-sm text-ink-soft">{caption} Recorded from vLLM {recording.vllm}.</figcaption>
+  <details class="mt-3 text-sm text-ink-soft">
+    <summary class="cursor-pointer font-mono text-xs">All steps as text</summary>
+    <ol class="mt-2 space-y-2">
+      {recording.steps.map((s) => (
+        <li>
+          <code class="font-mono text-xs text-ink">{s.call}</code>
+          <br />
+          {s.say}
+        </li>
+      ))}
+    </ol>
+  </details>
+</figure>
+
+<script>
+  import { mount } from '../../../labs/vllm/viewer/figure.js';
+
+  // a custom element starts again by itself when the site swaps pages without a full reload
+  class StageFigure extends HTMLElement {
+    #stop?: () => void;
+    connectedCallback() {
+      this.#stop = mount(this, JSON.parse(this.dataset.recording!));
+    }
+    disconnectedCallback() {
+      this.#stop?.();
+    }
+  }
+  if (!customElements.get('stage-figure')) customElements.define('stage-figure', StageFigure);
+</script>

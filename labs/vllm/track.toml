@@ -1,0 +1,243 @@
+[vllm]
+# Fixed by hand on purpose: blanked code and tests must match one exact release.
+tag = "v0.36.0"
+repo = "vllm-project/vllm"
+python = "3.12"
+test_deps = ["pytest", "pytest-asyncio", "tblib"]
+
+# Each stage lists the functions to blank, per file. "Class.method" for methods.
+
+[stages.2]
+title = "Block hashing"
+chapter = "V.2"
+test_file = "tests/v1/core/test_kv_cache_utils.py"
+tests = ["test_hash_block_tokens", "test_request_block_hasher", "test_request_continues_from_frontend_block_hashes"]
+hints = [
+  "Start with hash_block_tokens. It makes one tuple of three things and hashes it: the parent's hash, the block's tokens as a tuple, and the extra keys. What should the parent be for the very first block? Look for NONE_HASH.",
+  "The hasher returns only new hashes. request.block_hashes already holds the old ones, so the first new block starts at token len(request.block_hashes) * hash_block_size.",
+  "Loop while a whole block still fits in request.num_tokens. Get extra_keys from generate_block_hash_extra_keys(request, start, end, mm_idx), which also returns the next mm_idx. Then hash, and let the result be the next block's parent.",
+]
+[stages.2.files]
+"vllm/v1/core/kv_cache_utils.py" = ["hash_block_tokens", "get_request_block_hasher"]
+
+[stages.3]
+title = "The free queue"
+chapter = "V.3"
+test_file = "tests/v1/core/test_kv_cache_utils.py"
+tests = [
+  "test_free_kv_cache_block_queue_initialization",
+  "test_free_kv_cache_block_queue_operations",
+  "test_free_kv_cache_block_queue_prepend_n",
+  "test_free_kv_cache_block_queue_popleft_n",
+  "test_free_kv_cache_block_queue_popleft_n_drain_and_refill",
+  "test_free_kv_cache_block_queue_get_all_free_blocks",
+  # not test_..._append_n: it breaks the queue on purpose, and wants one exact kind of error for that
+  "tests/v1/core/test_prefix_caching.py::test_evict",
+]
+hints = [
+  "Read append() first. vLLM left it there for you, and it shows the pattern: find the two neighbours, point them at the new block, point the new block at them, then change num_free_blocks.",
+  "To take a block out, its two neighbours must point at each other. Then clear the block's own two links. popleft() is the same thing for the block right after fake_free_list_head. If the queue is empty, raise ValueError(\"No free blocks available\").",
+  "popleft_n and the two *_n functions can walk the blocks one by one. Save next_free_block before you clear it. Taking 0 blocks should give an empty list.",
+]
+[stages.3.files]
+"vllm/v1/core/kv_cache_utils.py" = [
+  "FreeKVCacheBlockQueue.popleft",
+  "FreeKVCacheBlockQueue.popleft_n",
+  "FreeKVCacheBlockQueue.remove",
+  "FreeKVCacheBlockQueue.append_n",
+  "FreeKVCacheBlockQueue.prepend_n",
+]
+
+[stages.4]
+title = "The block pool"
+chapter = "V.4"
+test_file = "tests/v1/core/test_prefix_caching.py"
+tests = [
+  "test_prefill",
+  "test_decode",
+  "test_evict",
+  "test_hash_block_correct_reuse",
+  "test_computed_blocks_not_evicted",
+  "test_prefill_not_enough_free_blocks_with_computed_blocks",
+  "test_basic_prefix_caching_disabled",
+  "test_reset_prefix_cache",
+  "test_maybe_evict_cached_block",
+]
+hints = [
+  "Every block has ref_cnt, the number of requests using it. get_new_blocks sets it to 1, touch adds 1, free_blocks takes 1 away. A block belongs in free_block_queue only while its count is 0.",
+  "A block that comes off the queue may still hold a cached prefix. If block.block_hash is not None, call _maybe_evict_cached_block before you hand it out. That function uses _remove_cached_block_hashes, and returns whether anything was removed.",
+  "In free_blocks, sort the blocks that reach 0 into two lists. Those without a hash go to the front with prepend_n. Those with one go to the back with append_n. Skip blocks where block.is_null is true.",
+]
+[stages.4.files]
+"vllm/v1/core/block_pool.py" = [
+  "BlockPool.get_new_blocks",
+  "BlockPool.touch",
+  "BlockPool.free_blocks",
+  "BlockPool._maybe_evict_cached_block",
+]
+
+[stages.5]
+title = "Finding a cached prefix"
+chapter = "V.5"
+test_file = "tests/v1/core/test_prefix_caching.py"
+tests = [
+  "test_prefill",
+  "test_evict",
+  "test_hash_block_correct_reuse",
+  "test_computed_blocks_not_evicted",
+  "test_basic_prefix_caching_disabled",
+  "test_prefill_plp",
+  "test_fixed_token_scores_reuse_only_unscored_prefix",
+  "test_mm_prefix_caching",
+  "test_cache_key_salting",
+  "test_reset_prefix_cache",
+]
+hints = [
+  "Start with find_longest_cache_hit. Look at the hashes in order, and ask block_pool.get_cached_block(block_hash, kv_cache_group_ids) for each. Stop at the first one that gives nothing.",
+  "Return two things: a tuple with one list of blocks per group id, and the number of tokens found (blocks times block_size). Never look at more than max_length // block_size hashes. You can ignore dcp_world_size and alignment_tokens.",
+  "In get_computed_blocks, first return (self.empty_kv_cache_blocks, 0, 0) if self.prefix_cache_lookup_enabled(request) is false. Then get the limit from request.get_max_cache_hit_length, ask self.coordinator, and wrap the blocks with self.create_kv_cache_blocks. The third value is found + uncached, or 0 when nothing is uncached.",
+]
+[stages.5.files]
+"vllm/v1/core/single_type_kv_cache_manager.py" = ["FullAttentionManager.find_longest_cache_hit"]
+"vllm/v1/core/kv_cache_manager.py" = ["KVCacheManager.get_computed_blocks"]
+
+[stages.6]
+title = "The request queues"
+chapter = "V.6"
+test_file = "tests/v1/core/test_scheduler.py"
+tests = [
+  "test_add_requests",
+  "test_finish_request",
+  "test_schedule_order",
+  "test_priority_scheduling_basic_ordering",
+  "test_priority_scheduling_arrival_time_tiebreaker",
+  "test_priority_scheduling_mixed_priority_and_arrival",
+  "test_priority_scheduling_waiting_queue_order",
+  "test_priority_scheduling_fcfs_fallback",
+  "test_priority_scheduling_heap_property",
+  "test_preempt_during_execution",
+]
+hints = [
+  "FCFSRequestQueue is a deque, so self already has append, popleft and appendleft. Each of its four methods is one line, except peek_request: it must raise IndexError when the queue is empty.",
+  "For PriorityRequestQueue, use heapq on the list self._heap. Requests can already be compared with <, by priority first and then by arrival time, so heapq needs no key. The smallest one is always self._heap[0].",
+  "For __iter__, go through the requests in the order they would come out. A heap is only sorted at the top, so sort a copy, or pop from a copy. Do not take anything out of self._heap itself: looking at the queue must not empty it.",
+]
+[stages.6.files]
+"vllm/v1/core/sched/request_queue.py" = [
+  "FCFSRequestQueue.add_request",
+  "FCFSRequestQueue.pop_request",
+  "FCFSRequestQueue.peek_request",
+  "FCFSRequestQueue.prepend_request",
+  "PriorityRequestQueue.add_request",
+  "PriorityRequestQueue.pop_request",
+  "PriorityRequestQueue.peek_request",
+  "PriorityRequestQueue.__iter__",
+]
+
+[stages.7]
+title = "Preemption"
+chapter = "V.7"
+test_file = "tests/v1/core/test_scheduler.py"
+tests = [
+  "test_schedule_concurrent_partial_requests",
+  "test_preempt_during_execution",
+  "test_preemption_re_records_prefix_cache_query",
+  "test_priority_scheduling_preemption",
+  "test_priority_scheduling_preemption_victim_selection",
+  "test_priority_scheduling_equal_priority_preemption",
+]
+hints = [
+  "Four things must happen: give the memory back, mark the request as preempted, forget its progress, and put it back in the waiting queue. The scheduler already has a method for the first one: self._free_request_blocks(request).",
+  "Forgetting the progress means request.num_computed_tokens = 0. The tokens it has already written stay in the request, so they are computed again later, together with the prompt. The status is RequestStatus.PREEMPTED.",
+  "It goes to the front of the queue: self.waiting.prepend_request(request). Then the bookkeeping: request.num_preemptions += 1, self._num_preempted_reqs += 1, and self.reset_preempted_req_ids.add(request.request_id).",
+]
+[stages.7.files]
+"vllm/v1/core/sched/scheduler.py" = ["Scheduler._preempt_request"]
+
+[stages.8]
+title = "Scheduling running requests"
+chapter = "V.8"
+test_file = "tests/v1/core/test_scheduler.py"
+tests = [
+  "test_schedule_concurrent_partial_requests",
+  "test_schedule_concurrent_batches",
+  "test_preempt_during_execution",
+  "test_priority_scheduling_preemption",
+  "test_priority_scheduling_preemption_victim_selection",
+  "test_priority_scheduling_equal_priority_preemption",
+]
+hints = [
+  "How many tokens: start with what the request still needs, request.num_tokens_with_spec - request.num_computed_tokens. For a request that is writing, that is 1. For one that is still reading its prompt, it can be thousands.",
+  "Then make it smaller where needed. If long_prefill_token_threshold is above 0, it is the most one request may get. And it can never be more than token_budget or input_budget. Use min.",
+  "Who loses: with SchedulingPolicy.PRIORITY it is the running request with the largest (r.priority, r.arrival_time), so use max with a key. Otherwise it is the last one in self.running. The bookkeeping: write down the tokens in num_scheduled_tokens[request_id], take them off both budgets, and move req_index on by 1.",
+]
+[stages.8.files]
+"vllm/v1/core/sched/scheduler.py" = []
+[[stages.8.blocks]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+name = "how many tokens"
+task = "Set num_new_tokens: how many tokens this request may compute in this step. You have request, long_prefill_token_threshold, token_budget and input_budget."
+first = "            num_new_tokens = ("
+last = """
+                num_new_tokens, token_budget, input_budget - draft_slots
+            )"""
+[[stages.8.blocks]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+name = "who loses"
+task = "There is no memory left. Set preempted_req: the request in self.running that must give its memory back. It depends on self.policy: is it SchedulingPolicy.PRIORITY or not?"
+first = """
+                    if self.policy == SchedulingPolicy.PRIORITY:
+                        preempted_req = max("""
+last = "                        preempted_req = self.running[-1]"
+[[stages.8.blocks]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+name = "write it down"
+task = "The request runs. Remember its tokens in num_scheduled_tokens, take them off token_budget and input_budget, and move req_index to the next request. You have request_id and num_new_tokens."
+first = "            num_scheduled_tokens[request_id] = num_new_tokens"
+last = "            req_index += 1"
+
+[stages.9]
+title = "Letting waiting requests in"
+chapter = "V.9"
+test_file = "tests/v1/core/test_scheduler.py"
+tests = [
+  "test_schedule_order",
+  "test_schedule_concurrent_partial_requests",
+  "test_schedule_concurrent_batches",
+  "test_preempt_during_execution",
+  "test_preemption_re_records_prefix_cache_query",
+]
+hints = [
+  "The size of the chunk: num_new_tokens is already set to everything the request still needs. Make it smaller, as in stage 8: first by long_prefill_token_threshold (only if that is above 0), then by request_token_budget.",
+  "Before the last step, check self.scheduler_config.enable_chunked_prefill. If it is off, a prompt must run in one piece. If it does not fit in request_token_budget, use break: nothing more is let in during this step.",
+  "Letting it in: write down num_scheduled_tokens[request_id], take the tokens off token_budget and input_budget, set request.status to RequestStatus.RUNNING, and set request.num_computed_tokens to num_computed_tokens (what the cache already had).",
+]
+[stages.9.files]
+"vllm/v1/core/sched/scheduler.py" = []
+[[stages.9.blocks]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+name = "the size of the chunk"
+task = "num_new_tokens is everything this request still needs. Make it fit this step. You have long_prefill_token_threshold and request_token_budget. If chunked prefill is off and it does not fit, stop letting requests in with break."
+first = "                    if 0 < long_prefill_token_threshold < num_new_tokens:"
+last = "                    num_new_tokens = min(num_new_tokens, request_token_budget)"
+[[stages.9.blocks]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+name = "let it in"
+task = "The request has its memory and joins the running ones. Write down its tokens in num_scheduled_tokens, take them off token_budget and input_budget, and set its status and its num_computed_tokens. You have request_id, num_new_tokens and num_computed_tokens."
+first = "                num_scheduled_tokens[request_id] = num_new_tokens"
+last = "                request.num_computed_tokens = num_computed_tokens"
+
+[stages.10]
+title = "All your code together"
+chapter = "V.10"
+combine = true
+files = {}
+hints = [
+  "Every stage you passed must be committed on its own branch. 'python lab.py status' shows which ones you have passed.",
+  "If two stages changed the same lines, git cannot merge them. Usually that is an import or a helper function at the top of a file. Go back to one of the two with 'python lab.py start N', move it into the function that uses it, commit, and start stage 10 again.",
+]

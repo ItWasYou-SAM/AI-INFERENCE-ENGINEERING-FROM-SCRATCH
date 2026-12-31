@@ -1,0 +1,193 @@
+---
+// All pages of the vLLM track as a board of memory blocks. A request travels from block to block and fills each one,
+// and the line above says what the block is about. Starts by itself in view; the reader can pause, point at a block or open it.
+import type { FlatChapter } from '../../data/roadmap';
+
+interface Props { parts: { name: string; text: string; chapters: FlatChapter[] }[]; about: Record<string, string> }
+const { parts, about } = Astro.props;
+// "Stage 2: block hashing" is just "Block hashing" here, because the number is on the block
+const short = (t: string) => t.replace(/^(Stage|Bug) \d+: /, '').replace(/^./, (c) => c.toUpperCase());
+const first = parts[0].chapters[0];
+---
+
+<stage-board class="mt-6 block">
+  <div class="sheet graph-paper p-4 sm:p-6">
+    <div class="mb-5 flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+      <div class="min-h-[7.4rem] max-w-2xl min-w-0 flex-1 basis-60 sm:min-h-[4.6rem]" data-now>
+        <p class="font-display text-xl leading-snug" data-title>{first.id} · {short(first.title)}</p>
+        <p class="mt-1 text-[0.95rem] leading-relaxed text-ink-soft" data-about>{about[first.id]}</p>
+      </div>
+      <button type="button" data-toggle class="min-w-[5.6rem] rounded-md border border-ink-soft bg-paper px-3 py-1.5 font-mono text-xs text-ink transition-colors hover:bg-paper-3">
+        <span data-sign aria-hidden="true">❚❚</span> <span data-word>Pause</span>
+      </button>
+    </div>
+
+    <div class="board relative" data-board>
+      <svg class="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
+        <path data-track fill="none" stroke="var(--rule)" stroke-width="2" stroke-dasharray="3 4"></path>
+        <g data-trail fill="none" stroke="var(--blue)" stroke-width="2.5"></g>
+      </svg>
+      {parts.map((part) => (
+        <section class="group-of" style={`--n:${part.chapters.length}`} aria-label={part.name}>
+          <h3 class="eyebrow relative mb-2 text-ink-soft">{part.name}</h3>
+          <ol class="cells">
+            {part.chapters.map((c) => (
+              <li>
+                <a href={c.path} data-chapter-row={c.key} data-cell data-title={`${c.id} · ${short(c.title)}`} data-about={about[c.id]} class="cell">
+                  <span class="flex items-center justify-between font-mono text-xs text-ink-soft">{c.id}<span data-done hidden class="text-green">✓ done</span></span>
+                  <span class="mt-1 block font-display text-[1.02rem] leading-tight">{short(c.title)}</span>
+                  <span class="slots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                  <span class="sr-only">{about[c.id]}</span>
+                </a>
+              </li>
+            ))}
+          </ol>
+        </section>
+      ))}
+      <span class="dot" data-dot aria-hidden="true"></span>
+    </div>
+  </div>
+  <p class="mt-3 text-sm text-ink-soft">Going in order is easiest, but you can start anywhere. Each stage and each bug begins with a clean vLLM.</p>
+</stage-board>
+
+<style>
+  /* 15 blocks in 5 columns: two rows of stages, then the bugs and your own contribution side by side */
+  .board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1.4rem 1rem; }
+  .group-of { grid-column: span min(var(--n), 5); min-width: 0; display: flex; flex-direction: column; }
+  .cells { flex: 1; display: grid; grid-template-columns: repeat(min(var(--n), 5), minmax(0, 1fr)); gap: 1.1rem 1rem; }
+  .cells li { min-width: 0; }
+  .cell {
+    position: relative; display: flex; flex-direction: column; height: 100%; min-height: 6.6rem; padding: 0.6rem 0.7rem 0.7rem;
+    border: 1.5px solid var(--rule); border-radius: 8px; background: var(--paper);
+    transition: border-color 0.3s, transform 0.3s cubic-bezier(0.2, 0.7, 0.2, 1), box-shadow 0.3s;
+  }
+  .cell.now, .cell:hover { border-color: var(--blue); transform: translateY(-3px); box-shadow: 0 10px 22px -12px color-mix(in srgb, var(--blue) 70%, transparent); }
+  .slots { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; margin-top: auto; padding-top: 0.6rem; }
+  .slots i { height: 7px; border: 1px solid var(--rule); border-radius: 2px; background: linear-gradient(var(--blue), var(--blue)) 0 / 0% 100% no-repeat; transition: background-size 0.35s ease-out, border-color 0.35s; }
+  .cell.full .slots i { background-size: 100% 100%; border-color: var(--blue); }
+  .cell.now .slots i:nth-child(2) { transition-delay: 0.28s; }
+  .cell.now .slots i:nth-child(3) { transition-delay: 0.56s; }
+  .cell.now .slots i:nth-child(4) { transition-delay: 0.84s; }
+  .dot { position: absolute; top: 0; left: 0; width: 13px; height: 13px; margin: -6.5px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 30%, transparent); opacity: 0; pointer-events: none; }
+  [data-now].swap > * { animation: swap 0.4s ease-out both; }
+  [data-now].swap > :nth-child(2) { animation-delay: 0.05s; }
+  @keyframes swap { from { opacity: 0; transform: translateY(6px); } }
+  /* the blocks come in one after the other */
+  .ready .cells li { opacity: 0; }
+  .ready.in .cells li { opacity: 1; animation: land 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) both; animation-delay: calc(var(--i) * 40ms); }
+  @keyframes land { from { opacity: 0; transform: translateY(16px) scale(0.96); } }
+  @media (max-width: 760px) {
+    .board { display: block; }
+    .board > svg, .dot { display: none; }
+    .group-of + .group-of { margin-top: 1.1rem; }
+    .cells { grid-template-columns: none; grid-template-rows: repeat(min(var(--n), 2), 1fr); grid-auto-flow: column; grid-auto-columns: calc(50% - 0.4rem); gap: 0.8rem; overflow-x: auto; scroll-snap-type: x proximity; padding: 4px 1px 10px; }
+    .cells li { scroll-snap-align: start; }
+    .cell { min-height: 5.6rem; }
+    .cell :global(.font-display) { font-size: 0.9rem; }
+  }
+</style>
+
+<script>
+  const STAY = 2600, MOVE = 550;
+
+  class StageBoard extends HTMLElement {
+    #off = new AbortController();
+    #timer = 0;
+    connectedCallback() {
+      const { signal } = (this.#off = new AbortController());
+      const $ = <T extends Element>(q: string) => this.querySelector<T>(q)!;
+      const board = $<HTMLElement>('[data-board]'), dot = $<HTMLElement>('[data-dot]'), now = $<HTMLElement>('[data-now]'), toggle = $<HTMLElement>('[data-toggle]');
+      const track = $<SVGPathElement>('[data-track]'), trail = $<SVGGElement>('[data-trail]');
+      const cells = [...this.querySelectorAll<HTMLElement>('[data-cell]')];
+      const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let at = -1, wanted = !calm, seen = false, held = false, hops: string[] = [];
+
+      cells.forEach((c, i) => c.parentElement!.style.setProperty('--i', String(i)));
+      if (!calm) this.classList.add('ready');
+
+      /** The way from block to block: straight to the right, or through the gap between two rows. */
+      const measure = () => {
+        const o = board.getBoundingClientRect();
+        // offset sizes, because a block that is lifted or still landing has moved a little
+        const box = cells.map((c) => { const r = c.parentElement!.getBoundingClientRect(); return { l: r.left - o.left, r: r.right - o.left, t: r.top - o.top, b: r.bottom - o.top, y: (r.top + r.bottom) / 2 - o.top }; });
+        hops = box.slice(1).map((b, i) => {
+          const a = box[i];
+          if (Math.abs(a.t - b.t) < 30) return `M${a.r} ${a.y}L${b.l} ${b.y}`;
+          const x = (a.l + a.r) / 2, x2 = b.l + (b.r - b.l) * 0.88, y = a.b + 8;    // to the right of the headings
+          return `M${x} ${a.b}L${x} ${y}L${x2} ${y}L${x2} ${b.t}`;
+        });
+        track.setAttribute('d', hops.join(''));
+        trail.replaceChildren(...hops.map((h) => {
+          const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          p.setAttribute('d', h);
+          p.setAttribute('pathLength', '1');
+          p.style.strokeDasharray = '1 1';
+          return p;
+        }));
+        draw(false);
+      };
+      const draw = (smooth: boolean) => [...trail.children].forEach((p, i) => {
+        const { style } = p as SVGPathElement;
+        style.transition = smooth && !calm ? `stroke-dashoffset ${MOVE}ms ease-in-out` : 'none';
+        style.strokeDashoffset = i < at ? '0' : '1';
+      });
+      const say = (c: HTMLElement) => {
+        for (const k of ['title', 'about']) now.querySelector(`[data-${k}]`)!.textContent = c.dataset[k]!;
+        now.classList.remove('swap');
+        void now.offsetWidth;                            // start the fade again
+        if (!calm) now.classList.add('swap');
+      };
+      const land = (i: number) => {
+        at = i;
+        cells.forEach((c, k) => { c.classList.toggle('now', k === i); c.classList.toggle('full', k <= i); });
+        say(cells[i]);
+        // on a phone the stages are a strip that slides along
+        const li = cells[i].parentElement!, strip = li.parentElement!;
+        if (strip.scrollWidth > strip.clientWidth + 4) strip.scrollTo({ left: li.offsetLeft - strip.offsetLeft - 8, behavior: calm ? 'auto' : 'smooth' });
+      };
+      const playing = () => wanted && seen && !held && !document.hidden;
+      const plan = (ms: number) => { clearTimeout(this.#timer); if (playing()) this.#timer = window.setTimeout(step, ms); };
+      const step = () => {
+        const next = (at + 1) % cells.length;
+        if (next === 0) { land(0); draw(false); return plan(STAY); }
+        cells[at].classList.remove('now');
+        dot.style.offsetPath = `path('${hops[next - 1]}')`;
+        dot.style.offsetRotate = '0deg';
+        dot.animate([{ offsetDistance: '0%', opacity: 0 }, { opacity: 1, offset: 0.15 }, { opacity: 1, offset: 0.85 }, { offsetDistance: '100%', opacity: 0 }], { duration: MOVE, easing: 'ease-in-out' });
+        at = next;
+        draw(true);
+        this.#timer = window.setTimeout(() => { land(next); plan(STAY); }, MOVE);
+      };
+      const update = () => {
+        toggle.querySelector('[data-sign]')!.textContent = wanted ? '❚❚' : '▶';
+        toggle.querySelector('[data-word]')!.textContent = wanted ? 'Pause' : 'Play';
+        plan(at < 0 ? 700 : 900);
+      };
+
+      toggle.addEventListener('click', () => { wanted = !wanted; update(); }, { signal });
+      // pointing at a block shows it, and holds the request there
+      for (const [i, c] of cells.entries()) {
+        const hold = () => { held = true; clearTimeout(this.#timer); land(i); draw(true); };
+        const go = () => { held = false; plan(900); };
+        c.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') hold(); }, { signal });
+        c.addEventListener('pointerleave', go, { signal });
+        c.addEventListener('focus', () => { if (c.matches(':focus-visible')) hold(); }, { signal });
+        c.addEventListener('blur', go, { signal });
+      }
+      document.addEventListener('visibilitychange', () => plan(900), { signal });
+      const size = new ResizeObserver(measure);
+      size.observe(board);
+      const eye = new IntersectionObserver(([e]) => {
+        const before = seen;
+        seen = e.intersectionRatio > 0.3 || e.intersectionRect.height > innerHeight * 0.4;
+        if (e.isIntersecting) this.classList.add('in');
+        if (seen !== before) plan(at < 0 ? 900 : 700);
+      }, { threshold: [0, 0.1, 0.31, 0.5, 0.8] });
+      eye.observe(board);
+      signal.addEventListener('abort', () => { size.disconnect(); eye.disconnect(); clearTimeout(this.#timer); });
+      update();
+    }
+    disconnectedCallback() { this.#off.abort(); }
+  }
+  if (!customElements.get('stage-board')) customElements.define('stage-board', StageBoard);
+</script>

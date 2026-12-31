@@ -1,15 +1,22 @@
 ---
+import { X_HANDLE } from '../../data/roadmap';
+import CoffeeLink from './CoffeeLink.astro';
+import VllmLogo from './VllmLogo.astro';
+
 const path = Astro.url.pathname;
 const REPO = 'ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH';
 const links = [
   { href: '/roadmap', label: 'Roadmap' },
   { href: '/learn/m00/what-is-inference-engineering', label: 'Start', match: '/learn' },
+  { href: '/vllm', label: 'vLLM', logo: true, keepCase: true, notTiny: true }, // the smallest phones have no room for it,
   { href: '/sources', label: 'Sources', desktopOnly: true }, // also linked from the footer
 ];
 ---
 
+<!-- Over a dark scene at the top of a page (data-dark-top) the bar is dark too, in both themes. The script below changes it -->
 <header
-  class="sticky top-0 z-50 border-b border-dashed border-rule bg-paper/85 backdrop-blur-md"
+  data-theme={path === '/' ? 'dark' : undefined}
+  class="site-header sticky top-0 z-50 border-b border-dashed border-rule bg-paper/95 text-ink backdrop-blur-md transition-colors duration-300"
 >
   <nav class="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-3 sm:px-5">
     <a href="/" class="group flex shrink-0 items-center gap-2.5" aria-label="Home">
@@ -20,24 +27,27 @@ const links = [
         height="36"
         class="h-9 w-9 transition-transform duration-700 ease-out group-hover:rotate-180 dark:invert"
       />
-      <span class="hidden font-display text-lg leading-none md:inline">
+      <span class="hidden font-display text-lg leading-none lg:inline">
         Inference<span class="text-ink-faint">/</span><span class="italic">from scratch</span>
       </span>
     </a>
     <div class="flex min-w-0 items-center gap-0.5 sm:gap-3">
       {
         links.map((l) => {
-          const active = path.startsWith(l.match ?? l.href);
+          const inTrack = path.startsWith('/vllm') || path.startsWith('/learn/vllm');
+          const active = l.logo ? inTrack : !inTrack && path.startsWith(l.match ?? l.href);
           return (
             <a
               href={l.href}
               class:list={[
-                'rounded-md px-1.5 py-1 font-mono text-[0.68rem] tracking-wide whitespace-nowrap uppercase transition-colors sm:px-2.5 sm:text-xs',
+                'rounded-md px-1.5 py-1 font-mono text-[0.68rem] tracking-wide whitespace-nowrap transition-colors sm:px-2.5 sm:text-xs',
                 active ? 'bg-paper-3 text-ink' : 'text-ink-soft hover:text-ink',
                 l.desktopOnly && 'hidden sm:inline-block',
+                !l.keepCase && 'uppercase',
+                l.notTiny && 'max-[359px]:hidden',
               ]}
             >
-              {l.label}
+              {l.logo ? <VllmLogo class="-mx-1.5 -my-2 inline-block h-[1.45rem] w-auto sm:-mx-1 sm:h-[1.9rem] max-w-none align-middle" /> : l.label}
             </a>
           );
         })
@@ -47,22 +57,33 @@ const links = [
         target="_blank"
         rel="noopener"
         data-gh-repo={REPO}
-        class="ml-1 flex h-8 shrink-0 items-center overflow-hidden rounded-full border border-rule font-mono text-xs text-ink-soft transition-colors hover:border-ink hover:text-ink"
+        class="ml-1 flex h-8 shrink-0 items-center gap-1 rounded-full border border-rule px-1.5 font-mono min-[480px]:gap-2 min-[480px]:px-2.5 text-xs text-ink-soft transition-colors hover:border-ink hover:text-ink"
         aria-label="Star this course on GitHub"
       >
-        <span class="flex items-center gap-1.5 px-2 sm:px-2.5">
-          <svg class="h-4 w-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"></path>
+        <svg class="h-3.5 w-3.5 min-[480px]:h-4 min-[480px]:w-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"></path>
           </svg>
-          <span class="hidden lg:inline">GitHub</span>
-        </span>
-        <span class="flex h-full items-center gap-1 border-l border-rule bg-paper-3 px-2 text-ink sm:px-2.5">
-          <svg class="h-3.5 w-3.5 text-amber" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <span class="flex items-center gap-1 text-ink">
+          <svg class="hidden h-3 w-3 text-amber min-[480px]:block" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
             <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25z"></path>
           </svg>
           <span data-gh-stars>Star</span>
         </span>
       </a>
+      <!-- these two are hidden where the bar has no room for them; the footer has the same links -->
+      <a
+        href={`https://x.com/${X_HANDLE}`}
+        target="_blank"
+        rel="noopener"
+        class="ml-1 hidden h-8 w-8 shrink-0 place-items-center rounded-full border border-rule text-ink-soft transition-colors hover:border-ink hover:text-ink min-[430px]:max-sm:grid min-[700px]:grid"
+        aria-label={`@${X_HANDLE} on X`}
+        title={`@${X_HANDLE} on X`}
+      >
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path>
+        </svg>
+      </a>
+      <CoffeeLink class="ml-1 hidden min-[540px]:max-sm:grid min-[768px]:grid" />
       <button
         id="theme-toggle"
         type="button"
@@ -113,5 +134,24 @@ const links = [
     document.documentElement.dataset.theme = next;
     localStorage.setItem('theme', next);
     window.dispatchEvent(new CustomEvent('themechange', { detail: next }));
+  });
+</script>
+
+<style>
+  .site-header[data-theme='dark'] { border-bottom: 1px solid rgb(255 255 255 / 0.08); background-color: rgb(3 4 7 / 0.72); }
+</style>
+
+<script>
+  let stop = new AbortController();
+  document.addEventListener('astro:page-load', () => {
+    stop.abort();
+    stop = new AbortController();
+    const header = document.querySelector<HTMLElement>('.site-header')!, scene = document.querySelector('[data-dark-top]');
+    const follow = () => {
+      const over = !!scene && scene.getBoundingClientRect().bottom > header.offsetHeight / 2;
+      if (over !== (header.dataset.theme === 'dark')) { if (over) header.dataset.theme = 'dark'; else delete header.dataset.theme; }
+    };
+    follow();
+    if (scene) addEventListener('scroll', follow, { passive: true, signal: stop.signal });
   });
 </script>

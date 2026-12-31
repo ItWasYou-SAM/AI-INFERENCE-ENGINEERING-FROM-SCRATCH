@@ -1,0 +1,344 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "list",
+ "plan": {
+  "popleft": [
+   "Find the block after the fake head",
+   "None left? Raise an error",
+   "Link the head to the block behind it",
+   "Clear the block's own links",
+   "Count one block less"
+  ],
+  "popleft_n": [
+   "Walk n blocks from the head",
+   "Clear each block's own links",
+   "Link the head to the block that comes next",
+   "Count n blocks less"
+  ],
+  "remove": [
+   "Find the neighbours on both sides",
+   "Link the neighbours to each other",
+   "Clear the block's own links",
+   "Count one block less"
+  ],
+  "append": [
+   "Find the last block, before the fake tail",
+   "Link it to the new block, both ways",
+   "Link the new block to the tail, both ways",
+   "Count one block more"
+  ],
+  "append_n": [
+   "Start at the last block, before the fake tail",
+   "Link each new block behind the one before",
+   "Link the final one to the tail, both ways",
+   "Count n blocks more"
+  ],
+  "prepend_n": [
+   "Remember the first block",
+   "Link each new block behind the head, in order",
+   "Link the final one to the old first block",
+   "Count n blocks more"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before anything",
+   "say": "Six free blocks in a row. Each one knows the block before it and the block after it. A fake head and a fake tail mark the ends.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "forward": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "backward": [
+     6,
+     5,
+     4,
+     3,
+     2,
+     1
+    ],
+    "count": 6,
+    "out": [],
+    "links_left": []
+   },
+   "show": {
+    "hot": []
+   }
+  },
+  {
+   "call": "popleft()",
+   "say": "Block 1 leaves from the front. The head now points at block 2, and block 2 points back at the head.",
+   "fn": "popleft",
+   "ran": [
+    0,
+    2,
+    3,
+    4
+   ],
+   "ask": null,
+   "state": {
+    "forward": [
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "backward": [
+     6,
+     5,
+     4,
+     3,
+     2
+    ],
+    "count": 5,
+    "out": [
+     1
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     1
+    ]
+   }
+  },
+  {
+   "call": "popleft_n(2)",
+   "say": "Blocks 2 and 3 leave together. The head now points at block 4.",
+   "fn": "popleft_n",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "forward": [
+     4,
+     5,
+     6
+    ],
+    "backward": [
+     6,
+     5,
+     4
+    ],
+    "count": 3,
+    "out": [
+     1,
+     2,
+     3
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "call": "remove(block 5)",
+   "say": "Block 5 leaves from the middle. Its neighbours 4 and 6 now point at each other. No other block changes, however long the queue is.",
+   "fn": "remove",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "Block 5 sits between 4 and 6. When it leaves from the middle, which blocks must change their links?",
+    "options": [
+     "Only 4 and 6 (and 5 itself)",
+     "Every block behind it",
+     "The head and the tail"
+    ],
+    "answer": 0,
+    "no": "Each block only knows its two neighbours."
+   },
+   "state": {
+    "forward": [
+     4,
+     6
+    ],
+    "backward": [
+     6,
+     4
+    ],
+    "count": 2,
+    "out": [
+     1,
+     2,
+     3,
+     5
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     5
+    ]
+   }
+  },
+  {
+   "call": "append(block 1)",
+   "say": "Block 1 comes back, at the end of the queue. vLLM left this function in place for you, as an example.",
+   "fn": "append",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "forward": [
+     4,
+     6,
+     1
+    ],
+    "backward": [
+     1,
+     6,
+     4
+    ],
+    "count": 3,
+    "out": [
+     2,
+     3,
+     5
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     1
+    ]
+   }
+  },
+  {
+   "call": "append_n([2, 3])",
+   "say": "Blocks 2 and 3 join the end, in this order.",
+   "fn": "append_n",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "forward": [
+     4,
+     6,
+     1,
+     2,
+     3
+    ],
+    "backward": [
+     3,
+     2,
+     1,
+     6,
+     4
+    ],
+    "count": 5,
+    "out": [
+     5
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     2,
+     3
+    ]
+   }
+  },
+  {
+   "call": "prepend_n([5])",
+   "say": "Block 5 goes to the front, so it will be the next one out.",
+   "fn": "prepend_n",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "forward": [
+     5,
+     4,
+     6,
+     1,
+     2,
+     3
+    ],
+    "backward": [
+     3,
+     2,
+     1,
+     6,
+     4,
+     5
+    ],
+    "count": 6,
+    "out": [],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     5
+    ]
+   }
+  },
+  {
+   "call": "popleft_n(6)",
+   "say": "All six leave. The head and the tail point at each other, and the count is 0.",
+   "fn": "popleft_n",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "forward": [],
+    "backward": [],
+    "count": 0,
+    "out": [
+     5,
+     4,
+     6,
+     1,
+     2,
+     3
+    ],
+    "links_left": []
+   },
+   "show": {
+    "hot": [
+     5,
+     4,
+     6,
+     1,
+     2,
+     3
+    ]
+   }
+  }
+ ]
+}

@@ -1,0 +1,388 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "chain",
+ "plan": {
+  "hash_block_tokens": [
+   "Take the parent block's hash",
+   "First block? Use the fixed starting hash instead",
+   "Put parent, tokens and extra keys together",
+   "Hash them, and return the result"
+  ],
+  "request_block_hasher": [
+   "Skip the blocks that already have a hash",
+   "Is there another full block of tokens?",
+   "Yes: hash it, with the previous hash as its parent",
+   "No: stop, and return only the new hashes"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before any hashing",
+   "say": "Request A has 11 tokens. They are cut into blocks of 4, so there are two full blocks and one with room for one more.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": []
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": []
+   }
+  },
+  {
+   "call": "hash_block_tokens(no parent, block 1)",
+   "say": "The first block has no block before it, so its parent is a fixed starting hash.",
+   "fn": "hash_block_tokens",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      0
+     ]
+    ]
+   }
+  },
+  {
+   "call": "hash_block_tokens(block 1's hash, block 2)",
+   "say": "Block 2 mixes in the hash of block 1. So its hash stands for all 8 tokens up to here, not just its own 4.",
+   "fn": "hash_block_tokens",
+   "ran": [
+    0,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "bee96b"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      1
+     ]
+    ]
+   }
+  },
+  {
+   "call": "hasher(request A)",
+   "say": "The hasher does the same for a whole request. It gives two hashes. The last 3 tokens are not a full block, so they get none yet.",
+   "fn": "request_block_hasher",
+   "ran": [
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "bee96b"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      0
+     ],
+     [
+      "A",
+      1
+     ]
+    ]
+   }
+  },
+  {
+   "call": "hasher(request A) after one new token",
+   "say": "A writes one more token, and block 3 is now full. The hasher skips the two blocks it already did, and returns only the new hash.",
+   "fn": "request_block_hasher",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "bee96b",
+      "8e1b61"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?",
+      "A"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "A",
+      2
+     ]
+    ]
+   }
+  },
+  {
+   "call": "hasher(request B)",
+   "say": "B starts with the same 4 tokens, so its first hash is the same as A's. Its second block has a different token, so that hash differs.",
+   "fn": "request_block_hasher",
+   "ran": [
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "bee96b",
+      "8e1b61"
+     ],
+     "B": [
+      "52a7f1",
+      "5ed4f4"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?",
+      "A"
+     ],
+     "B": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "Tell",
+      "me",
+      "a",
+      "joke",
+      "now"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "B",
+      0
+     ],
+     [
+      "B",
+      1
+     ]
+    ]
+   }
+  },
+  {
+   "call": "hasher(request C)",
+   "say": "C differs from A in one word only, the first. But every later hash has the first one inside it, so none of C's hashes match A's.",
+   "fn": "request_block_hasher",
+   "ran": [
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "Request C is the same as A, except for its very first word. How many of C's hashes will match A's?",
+    "options": [
+     "None",
+     "One",
+     "Two"
+    ],
+    "answer": 0,
+    "no": "Each hash has the hash before it mixed in. What does that do to block 2?"
+   },
+   "state": {
+    "hashes": {
+     "A": [
+      "52a7f1",
+      "bee96b",
+      "8e1b61"
+     ],
+     "B": [
+      "52a7f1",
+      "5ed4f4"
+     ],
+     "C": [
+      "c6ba1f",
+      "736192"
+     ]
+    }
+   },
+   "show": {
+    "tokens": {
+     "A": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?",
+      "A"
+     ],
+     "B": [
+      "You",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "Tell",
+      "me",
+      "a",
+      "joke",
+      "now"
+     ],
+     "C": [
+      "We",
+      "are",
+      "a",
+      "helpful",
+      "bot",
+      ".",
+      "What",
+      "is",
+      "a",
+      "GPU",
+      "?"
+     ]
+    },
+    "size": 4,
+    "hot": [
+     [
+      "C",
+      0
+     ],
+     [
+      "C",
+      1
+     ]
+    ]
+   }
+  }
+ ]
+}

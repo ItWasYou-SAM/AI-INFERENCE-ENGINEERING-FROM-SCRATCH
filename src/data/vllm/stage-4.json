@@ -1,0 +1,778 @@
+{
+ "vllm": "v0.36.0",
+ "kind": "pool",
+ "plan": {
+  "get_new_blocks": [
+   "Not enough free blocks? Raise an error",
+   "Take n blocks from the front of the free queue",
+   "Does a block still have a label? Remove the label",
+   "Set each count to 1"
+  ],
+  "touch": [
+   "For each block:",
+   "Is its count 0? Take it out of the free queue",
+   "Add 1 to its count"
+  ],
+  "free_blocks": [
+   "Take 1 off each block's count",
+   "Count still above 0? Leave the block alone",
+   "No label: put it at the front of the free queue",
+   "Labelled: put it at the back of the free queue"
+  ]
+ },
+ "steps": [
+  {
+   "call": "Before any request",
+   "say": "Eight free blocks wait in the free queue. New blocks always come from the front.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "",
+    "hot": [],
+    "used_by": {
+     "1": [],
+     "2": [],
+     "3": [],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 0,
+     "2": 0,
+     "3": 0,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "get_new_blocks(3) for A",
+   "say": "Request A arrives and needs 3 blocks. They come off the front, each now used by one request.",
+   "fn": "get_new_blocks",
+   "ran": [
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {},
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     1,
+     2,
+     3
+    ],
+    "used_by": {
+     "1": [
+      "A"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "cache_full_blocks() for A",
+   "say": "A's first two blocks are full, so vLLM labels them. Later requests can find them by label. Block 3 is only half full, so it gets none.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A"
+    },
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     1,
+     2
+    ],
+    "used_by": {
+     "1": [
+      "A"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "touch([1]) for B",
+   "say": "Request B starts with the same system prompt, so it shares block 1. Two requests use it now, and nothing is recomputed.",
+   "fn": "touch",
+   "ran": [
+    0,
+    2
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 2,
+     "2": 1,
+     "3": 1,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A"
+    },
+    "free": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     1
+    ],
+    "used_by": {
+     "1": [
+      "A",
+      "B"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [],
+     "5": [],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 0,
+     "5": 0,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "get_new_blocks(2) for B",
+   "say": "B takes 2 new blocks for the part of its prompt that differs.",
+   "fn": "get_new_blocks",
+   "ran": [
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 2,
+     "2": 1,
+     "3": 1,
+     "4": 1,
+     "5": 1,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A"
+    },
+    "free": [
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     4,
+     5
+    ],
+    "used_by": {
+     "1": [
+      "A",
+      "B"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 4,
+     "5": 3,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "cache_full_blocks() for B",
+   "say": "B's full block gets a label too.",
+   "fn": "",
+   "ran": [],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 2,
+     "2": 1,
+     "3": 1,
+     "4": 1,
+     "5": 1,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A",
+     "4": "ask-B"
+    },
+    "free": [
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "B",
+    "hot": [
+     4
+    ],
+    "used_by": {
+     "1": [
+      "A",
+      "B"
+     ],
+     "2": [
+      "A"
+     ],
+     "3": [
+      "A"
+     ],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 4,
+     "5": 3,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "free_blocks([3, 2, 1]) from A",
+   "say": "A is done. Block 1 stays, because B still uses it. Unlabelled block 3 goes to the front to be reused first. Labelled block 2 goes to the back, to be kept longest.",
+   "fn": "free_blocks",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "A finishes and gives back blocks 3, 2 and 1. Which one stays in use?",
+    "options": [
+     "Block 1",
+     "Block 2",
+     "Block 3"
+    ],
+    "answer": 0,
+    "no": "Check who else is using that block."
+   },
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 0,
+     "3": 0,
+     "4": 1,
+     "5": 1,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A",
+     "4": "ask-B"
+    },
+    "free": [
+     3,
+     6,
+     7,
+     8,
+     2
+    ]
+   },
+   "show": {
+    "request": "A",
+    "hot": [
+     3,
+     2,
+     1
+    ],
+    "used_by": {
+     "1": [
+      "B"
+     ],
+     "2": [],
+     "3": [],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 4,
+     "5": 3,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "touch([1, 2]) for C",
+   "say": "Request C sends A's prompt again. Block 2 is free but still labelled, so C pulls it out of the queue and reuses it.",
+   "fn": "touch",
+   "ran": [
+    0,
+    1,
+    2
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 2,
+     "2": 1,
+     "3": 0,
+     "4": 1,
+     "5": 1,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A",
+     "4": "ask-B"
+    },
+    "free": [
+     3,
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "C",
+    "hot": [
+     1,
+     2
+    ],
+    "used_by": {
+     "1": [
+      "B",
+      "C"
+     ],
+     "2": [
+      "C"
+     ],
+     "3": [],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 4,
+     "5": 3,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "get_new_blocks(1) for C",
+   "say": "C takes one new block from the front of the queue.",
+   "fn": "get_new_blocks",
+   "ran": [
+    1,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 2,
+     "2": 1,
+     "3": 1,
+     "4": 1,
+     "5": 1,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A",
+     "4": "ask-B"
+    },
+    "free": [
+     6,
+     7,
+     8
+    ]
+   },
+   "show": {
+    "request": "C",
+    "hot": [
+     3
+    ],
+    "used_by": {
+     "1": [
+      "B",
+      "C"
+     ],
+     "2": [
+      "C"
+     ],
+     "3": [
+      "C"
+     ],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 4,
+     "5": 3,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "free_blocks([3, 2, 1]) from C",
+   "say": "C is done. Its blocks go back exactly where they were after A left.",
+   "fn": "free_blocks",
+   "ran": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ask": null,
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 0,
+     "3": 0,
+     "4": 1,
+     "5": 1,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    },
+    "labels": {
+     "1": "sys",
+     "2": "ask-A",
+     "4": "ask-B"
+    },
+    "free": [
+     3,
+     6,
+     7,
+     8,
+     2
+    ]
+   },
+   "show": {
+    "request": "C",
+    "hot": [
+     3,
+     2,
+     1
+    ],
+    "used_by": {
+     "1": [
+      "B"
+     ],
+     "2": [],
+     "3": [],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [],
+     "7": [],
+     "8": []
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 2,
+     "4": 4,
+     "5": 3,
+     "6": 0,
+     "7": 0,
+     "8": 0
+    }
+   }
+  },
+  {
+   "call": "get_new_blocks(5) for D",
+   "say": "D takes the whole queue. Block 2 was last, so it survived longest, but now its label is removed. A's prompt must be computed again next time.",
+   "fn": "get_new_blocks",
+   "ran": [
+    1,
+    2,
+    3
+   ],
+   "ask": {
+    "q": "D needs 5 blocks. Which label will be lost?",
+    "options": [
+     "sys",
+     "ask-A",
+     "ask-B"
+    ],
+    "answer": 1,
+    "no": "Only blocks waiting in the free queue can be taken. Is that one in it?"
+   },
+   "state": {
+    "refs": {
+     "1": 1,
+     "2": 1,
+     "3": 1,
+     "4": 1,
+     "5": 1,
+     "6": 1,
+     "7": 1,
+     "8": 1
+    },
+    "labels": {
+     "1": "sys",
+     "4": "ask-B"
+    },
+    "free": []
+   },
+   "show": {
+    "request": "D",
+    "hot": [
+     3,
+     6,
+     7,
+     8,
+     2
+    ],
+    "used_by": {
+     "1": [
+      "B"
+     ],
+     "2": [
+      "D"
+     ],
+     "3": [
+      "D"
+     ],
+     "4": [
+      "B"
+     ],
+     "5": [
+      "B"
+     ],
+     "6": [
+      "D"
+     ],
+     "7": [
+      "D"
+     ],
+     "8": [
+      "D"
+     ]
+    },
+    "tokens": {
+     "1": 4,
+     "2": 4,
+     "3": 4,
+     "4": 4,
+     "5": 3,
+     "6": 4,
+     "7": 4,
+     "8": 4
+    }
+   }
+  }
+ ]
+}

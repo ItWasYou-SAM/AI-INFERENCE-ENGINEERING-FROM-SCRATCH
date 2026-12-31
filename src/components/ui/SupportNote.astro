@@ -1,0 +1,18 @@
+---
+// Asks for support at the end of every page.
+import CoffeeLink from './CoffeeLink.astro';
+import Kivi from './Kivi.astro';
+import { COFFEE_URL } from '../../data/roadmap';
+---
+
+<div class="mt-6 flex max-w-md items-end gap-3">
+  <Kivi id="note" class="h-[6.6rem] w-[6rem] sm:h-[8.4rem] sm:w-[7.6rem]" />
+  <div class="bubble relative mb-4 flex items-center gap-2 rounded-2xl border border-rule bg-paper-2 py-3 pr-2.5 pl-3.5 sm:gap-3 sm:pr-3 sm:pl-4">
+    <p class="text-[0.92rem] leading-snug text-ink">Was this helpful? Please <a href={COFFEE_URL} target="_blank" rel="noopener" class="underline decoration-amber decoration-2 underline-offset-4">support me here</a>. It means a lot!</p>
+    <CoffeeLink class="grid h-10 w-10" />
+  </div>
+</div>
+
+<style>
+  .bubble::before { content: ''; position: absolute; left: -0.45rem; bottom: 1.3rem; width: 0.8rem; height: 0.8rem; rotate: 45deg; background: inherit; border: solid var(--color-rule); border-width: 0 0 1px 1px; }
+</style>

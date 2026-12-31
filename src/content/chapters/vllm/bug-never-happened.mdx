@@ -1,0 +1,84 @@
+---
+summary: "Very rarely, an answer makes no sense. This is the hardest bug of the track. It needs priorities, the prompt cache and a bad moment, all at once. It is still in the vLLM release that you have on your computer."
+duration: 90 min
+objectives:
+  - Follow one block of memory through three files
+  - Undo everything that was done, not only what is easy to see
+  - Decide where in the code a fix belongs
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+A user writes:
+
+> We run a busy server with priorities and the prompt cache. Very rarely, an answer makes no sense, as if the model had read a different prompt. If
+> I send the same prompt to a quiet server, the answer is fine. Every bad answer has two things in common. A part of its prompt came from the
+> cache. And a little earlier, a request with the same prompt had lost its memory to a more important one, in the very step in which it had
+> been scheduled.
+
+We did not put this one back. **It is in the release you installed.** The fix was merged just too late to get into it. Bugs like this are hard to find, because the place where you
+see them is far away from the place where they happen, and there is no error message.
+
+## Plan and reality
+
+The scheduler makes a plan, and then the model runs. Some notes are written down while the plan is made, because the model will run in a moment
+anyway. Usually that is fine. But sometimes the plan changes at the last moment.
+
+<StageFigure stage="b4" caption="What should happen when a request is scheduled, and then loses its memory in the same step." />
+
+Look at block 5 in step 3. Only half of it was ever computed. A label on it would be a lie, and C would believe it.
+
+## Your turn 🔴
+
+```bash
+python lab.py start b4     # needs the internet once, to fetch the merged fix for later
+python lab.py watch b4
+```
+
+`make_scheduler()` in your test file gives you a small world: 8 blocks with room for 4 tokens each. One step may compute 12 tokens, and if several
+requests run, at most 6 for each. Find a prompt length for A and one for B, so that B needs a block at the right moment. In your test, ask
+`cached_tokens()` how much a third request would find, and compare that with what was really computed.
+
+You need what you learned in stages [4](/learn/vllm/block-pool), [5](/learn/vllm/cached-prefix), [7](/learn/vllm/preemption) and
+[8](/learn/vllm/running-requests).
+
+```bash
+python lab.py check b4
+python lab.py hint b4
+python lab.py diff b4
+```
+
+When it passes, compare carefully. vLLM's fix is spread over three files. Yours may be in one place. Which one would you rather find in
+two years, when the code around it has changed?
+
+<Callout type="try" title="Explain it in your own words">
+  Another way to fix this: write the labels only after the model has run. Then nothing has to be undone. What would be better about that, and what
+  would be worse? Think of two requests with the same prompt that come in at the same moment.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" note="scheduler.py, with the bug still in it." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What does a label on a block promise?',
+      options: ['That the block is in use', 'That its contents were computed, for exactly these tokens', 'That it will not be reused', 'That the request is important'],
+      answer: 1,
+      explain: 'Everybody who finds the block by its label uses the contents without checking them.',
+    },
+    {
+      q: 'A had computed 18 tokens in earlier steps, and then loses its memory. Blocks hold 4 tokens. How many blocks may keep their label?',
+      options: ['None', '4', '5', 'All'],
+      answer: 1,
+      explain: '4 blocks are 16 tokens, and all of them were computed. The fifth block has only 2 of its 4.',
+    },
+  ]}
+/>

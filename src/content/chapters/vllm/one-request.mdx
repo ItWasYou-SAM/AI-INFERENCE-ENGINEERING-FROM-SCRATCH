@@ -1,0 +1,106 @@
+---
+summary: "In this track you rebuild parts of vLLM. Not a copy of it: the real code. You blank out a function, write it again, and vLLM's own tests tell you if it works. This first page sets everything up, then follows one request through the files you will be working in."
+duration: 30 min
+objectives:
+  - Install vLLM's CPU version from source and run its tests
+  - Name the files a request passes through, from the waiting queue to the free queue
+  - Know which part you will rebuild in each stage
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+You have read how an engine like vLLM works ([10.5](/learn/m10/vllm-v1-architecture)). Reading is one thing. Changing the code, and
+knowing that you did not break it, is another. That is what this track is for. When you finish it, you can find your way around the part
+of vLLM that manages memory, change it, and prove that your change is right.
+
+New here? The [overview](/vllm) shows the whole track on one page.
+
+You need to be comfortable with Python and a little git. You do **not** need a GPU.
+
+## How a stage works
+
+1. **Read** the page. Each one has a figure that plays a recording of real vLLM.
+2. **Start** the stage. The tool blanks out a few functions in your own copy of vLLM.
+3. **Write** them again, with the live view open next to your editor.
+4. **Check** your work with vLLM's own tests.
+5. **Compare** your version with vLLM's.
+
+You can do the stages in any order. Each one starts from a clean vLLM where only its own functions are missing.
+
+## Set up 🟢
+
+You need Linux, Python 3.11 or newer, [git](https://git-scm.com/) and [uv](https://docs.astral.sh/uv/), and about 6 GB of free disk. On
+Windows, WSL2 should work, but we have not tested it.
+
+```bash
+cd labs/vllm
+python lab.py setup
+```
+
+This downloads vLLM and installs its CPU version with prebuilt files, so nothing has to be compiled. It ends by running a few of vLLM's
+tests, to prove that everything works. The downloads take most of the time.
+
+Everything goes into `labs/vllm/.work/`. To undo the setup, delete that folder.
+
+```bash
+python lab.py status      # the stages, and which ones you have passed
+```
+
+## Follow one request
+
+Here is one small request: a prompt of 10 tokens, and 2 tokens to write. The blocks are tiny too, 4 tokens each. The figure shows the
+functions that vLLM calls, in the order it calls them. A function that is further to the right is called by the nearest one above it that is less far to the right. We leave out the small helpers in between.
+
+<StageFigure stage={1} caption="One request, from the waiting queue to the free queue." />
+
+Notice how little of this is about the model. The scheduler decides **who runs**. The KV cache manager decides **where their memory
+is**. The model only appears between two steps, when it hands back a token.
+
+## What you will rebuild
+
+| Stage | You write | In the file |
+|:--|:--|:--|
+| [2](/learn/vllm/block-hashing) | The hashes that give each block a name | `kv_cache_utils.py` |
+| [3](/learn/vllm/free-queue) | The queue of free blocks | `kv_cache_utils.py` |
+| [4](/learn/vllm/block-pool) | The pool that hands out blocks and takes them back | `block_pool.py` |
+| [5](/learn/vllm/cached-prefix) | The search for a prompt that was already computed | `kv_cache_manager.py` and one more |
+| [6](/learn/vllm/request-queues) | The queues where requests wait | `request_queue.py` |
+| [7](/learn/vllm/preemption) | What happens when memory runs out | `scheduler.py` |
+| [8](/learn/vllm/running-requests) | How many tokens each running request gets | `scheduler.py` |
+| [9](/learn/vllm/waiting-requests) | Letting waiting requests in | `scheduler.py` |
+| [10](/learn/vllm/all-together) | Nothing new: all your code runs together | |
+
+Each stage uses what the one before it explains, so going in order is easiest.
+
+<Callout type="try" title="Before you go on">
+  Open `labs/vllm/.work/vllm/vllm/v1/core/sched/scheduler.py` and find `def schedule`. It is more than a thousand lines long. Do not read
+  it all. Search it for `get_computed_blocks` and `allocate_slots`, the two calls you saw in the figure. That is how people read big
+  code: they look for the few lines they already know.
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" note="The scheduler, at the release this track uses." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What does the scheduler ask first about a new request?',
+      options: ['How many tokens it will write', 'Whether the start of its prompt is already in the cache', 'Which GPU is free', 'Who sent it'],
+      answer: 1,
+      explain: 'get_computed_blocks comes before allocate_slots. Tokens found in the cache need no new computing, so vLLM checks that first.',
+    },
+    {
+      q: 'The request has 10 tokens and blocks hold 4. How many blocks does it need, and how many get a label?',
+      options: ['3 blocks, 3 labels', '3 blocks, 2 labels', '2 blocks, 2 labels', '10 blocks, 10 labels'],
+      answer: 1,
+      explain: '10 tokens fill two blocks and half of a third. Only full blocks are labelled, because only they can be shared.',
+    },
+  ]}
+/>

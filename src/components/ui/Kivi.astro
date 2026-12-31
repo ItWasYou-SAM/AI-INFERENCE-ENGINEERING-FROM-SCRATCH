@@ -1,0 +1,110 @@
+---
+// Kivi (from "KV cache"), an original student in ink and dots: asleep over the laptop, awake with a start, then offering a
+// coffee. Plays once each time the reader arrives or points at it. With "less motion" nothing moves.
+interface Props { class?: string; id: string }
+const tone = `tone-${Astro.props.id}`;
+---
+
+<kivi-student class="block shrink-0">
+  <svg class:list={['student overflow-visible', Astro.props.class]} viewBox="0 0 154 170" aria-hidden="true">
+    <defs>
+      <pattern id={tone} width="4.4" height="4.4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="4.4" height="4.4" fill="#3fb3a4"></rect><circle cx="2.2" cy="2.2" r="1.05" fill="#1f7a70"></circle></pattern>
+    </defs>
+    <g class="all" stroke="#17181f" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <g class="body">
+        <path d="M45 112C27 118 20 136 17 168H135C132 136 125 118 107 112Z" fill={`url(#${tone})`}></path>
+        <path d="M46 114C54 131 98 131 106 114L98 104H54Z" fill="#fffdf6"></path>
+        <path d="M66 126v15M86 126v13" fill="none" stroke-width="2"></path><path d="M66 141v4M86 139v4" stroke-width="3.6"></path>
+      </g>
+      <g class="head">
+        <path d="M43 60C36 82 40 100 52 106H101C113 100 117 82 110 60Z" fill="#1c2850"></path>
+        <path d="M46 60C42 98 54 114 76.5 114S111 98 107 60Z" fill="#fff3e6"></path>
+        <g class="face open" stroke="none"><ellipse cx="62" cy="86" rx="4.6" ry="6.2" fill="#17181f"></ellipse><ellipse cx="91" cy="86" rx="4.6" ry="6.2" fill="#17181f"></ellipse><circle cx="63.7" cy="83.4" r="1.8" fill="#fff"></circle><circle cx="92.7" cy="83.4" r="1.8" fill="#fff"></circle></g>
+        <g class="face sleepy" fill="none"><path d="M57 87c3 2.5 7 2.5 10 0M86 87c3 2.5 7 2.5 10 0"></path></g>
+        <g class="face happy" fill="none"><path d="M57 88c2-5 8-5 10 0M86 88c2-5 8-5 10 0"></path></g>
+        <g fill="#fff" fill-opacity="0" stroke-width="2"><circle cx="62" cy="86" r="11.5"></circle><circle cx="91" cy="86" r="11.5"></circle><path d="M73.5 85c2-1.5 4-1.5 6 0M50.5 84l-5-2M102.5 84l5-2" fill="none"></path></g>
+        <path d="M52 100l2-3M56 100.500l2-3M96 100.500l2-3M100 100l2-3" stroke="#ff7f90" stroke-width="1.8"></path>
+        <path class="face open sleepy" d="M73.5 102.500c2 1.6 4 1.6 6 0" fill="none" stroke-width="2"></path>
+        <path class="face happy" d="M71 100.500c1 8 10 8 11 0Z" fill="#d9475f" stroke-width="2"></path>
+        <ellipse class="face shock" cx="76.5" cy="103" rx="2.6" ry="3.4" fill="#d9475f" stroke-width="1.8"></ellipse>
+        <path d="M54 71c3-2 7-2 9 0M90 71c3-2 7-2 9 0" fill="none" stroke-width="2"></path>
+        <path d="M43 82C34 44 54 23 79 23S121 46 111 82C109 73 106 67 101 61 85 67 66 64 56 52 56 64 50 74 43 82Z" fill="#2b3b73"></path>
+        <path d="M56 52C64 38 82 34 95 41M101 61C104 55 103 49 99 45" fill="none" stroke-width="1.8"></path>
+        <path d="M66 32c9-4 20-3 28 2" fill="none" stroke="#8fb0ff" stroke-width="3.4"></path>
+        <path d="M42 80C32 34 56 13 76.5 13S121 34 111 80" fill="none" stroke-width="9"></path><path d="M42 80C32 34 56 13 76.5 13S121 34 111 80" fill="none" stroke="#ff8a5c" stroke-width="4"></path>
+        <rect x="32" y="74" width="14" height="25" rx="6.5" fill="#ff8a5c"></rect><rect x="107" y="74" width="14" height="25" rx="6.5" fill="#ff8a5c"></rect>
+        <g class="face sleepy" fill="none" stroke="#2f5fc4" stroke-width="2.4"><path class="zed" style="--i:0" d="M119 45h8l-8 9h8"></path><path class="zed" style="--i:1" d="M131 27h10l-10 11h10"></path></g>
+        <path class="face shock" d="M124 48l5-22 8 2-8 21ZM121.5 54l7 2-2 6.5-7-2Z" fill="#ffdd00" stroke-width="2.2"></path>
+      </g>
+      <g class="laptop"><path d="M30 134h72c3 0 4 2 4.5 4l4.5 30H21l4.5-30c.5-2 1.5-4 4.5-4Z" fill="#fffdf6"></path><rect x="58" y="144" width="15" height="15" rx="4.5" fill="#5f8ff0" stroke-width="2.2"></rect><path d="M12 168.500h128" stroke-width="3.6"></path></g>
+      <g class="offer">
+        <path d="M118 158c-2-9 1-18 7-23l10 7c-3 8-4 15-10 21Z" fill={`url(#${tone})`}></path>
+        <path class="steam" d="M127 92c-3-3 2-6 0-10M135 92c-3-3 2-6 0-10" fill="none" stroke="currentColor" stroke-width="2" opacity="0.45"></path>
+        <path d="M120 104h22l-3.5 30h-15Z" fill="#ffdd00"></path><path d="M117.5 104h27M121.5 98.500h19l2 5.500h-23Z" fill="#fff"></path>
+        <path d="M131 124c-6-4-4-9 0-6 4-3 6 2 0 6Z" fill="#17181f" stroke="none"></path>
+        <path d="M122 129c-3 4-2 10 3 12 6 2 12-1 13-6 0-3-3-4-5-3-2-3-8-5-11-3Z" fill="#fff3e6" stroke-width="2.2"></path>
+      </g>
+    </g>
+    <g stroke="#17181f" stroke-width="2" stroke-linejoin="round">
+      {[[131, 64, 1.2, 0, 'heart'], [146, 44, 1, 1, 'token'], [22, 60, 1, 1, 'bean'], [10, 38, 1, 2, 'heart'], [30, 26, 0.9, 3, 'token'], [122, 26, 0.9, 3, 'bean']].map(([x, y, k, i, kind]) => (
+        <g transform={`translate(${x} ${y}) scale(${k})`}><g class="treat" style={`--i:${i}`}>
+          {kind === 'heart' && <path d="M0 5C-9-1-6-9 0-5 6-9 9-1 0 5Z" fill="#ff6f7d"></path>}
+          {kind === 'token' && <rect x="-5.5" y="-5.5" width="11" height="11" rx="3.2" fill="#5f8ff0"></rect>}
+          {kind === 'bean' && <><ellipse rx="4.6" ry="6.4" transform="rotate(28)" fill="#a8683c"></ellipse><path d="M2-5C-2-1 2 1-2 5" fill="none" stroke-width="1.5"></path></>}
+        </g></g>
+      ))}
+    </g>
+  </svg>
+</kivi-student>
+
+<style>
+  :global([data-theme='dark']) .student { filter: drop-shadow(0 0 0.8px #f4efe4) drop-shadow(0 0 0.8px #f4efe4); }
+  .treat, .face { opacity: 0; }
+  .face.open { opacity: 1; }
+  @media (prefers-reduced-motion: no-preference) {
+    .face.open:not(.sleepy) { transform-origin: 76px 86px; animation: blink 4.3s 1s infinite; }
+    /* asleep, awake with a start, then happy */
+    .go .face.open:not(.sleepy) { animation: awake 6s both; }
+    .go .face.sleepy:not(.open) { animation: asleep 6s both; }
+    .go .face.shock { animation: shock 6s both; }
+    .go .face.happy { animation: happy 6s both; }
+    .go .face.open.sleepy { animation: quiet 6s both; }
+    .go .head { transform-origin: 76px 112px; animation: head 6s both; }
+    .go .body { transform-origin: 76px 168px; animation: breathe 6s both; }
+    .go .offer { transform-origin: 122px 166px; animation: offer 6s both; }
+    .go .zed { animation: zed 1.1s calc(var(--i) * 0.35s) 2 both; }
+    .go .steam { animation: steam 1.2s 5 ease-in-out both; }
+    .go .treat { animation: treat 1.9s calc(2.9s + var(--i) * 0.16s) ease-out both; }
+  }
+  @keyframes blink { 0%, 94%, 100% { transform: none; } 97% { transform: scaleY(0.08); } }
+  @keyframes asleep { 0%, 28% { opacity: 1; } 28.1%, 100% { opacity: 0; } }
+  @keyframes awake { 0%, 28% { opacity: 0; } 28.1%, 48% { opacity: 1; } 48.1%, 88% { opacity: 0; } 88.1%, 100% { opacity: 1; } }
+  @keyframes shock { 0%, 28% { opacity: 0; transform: translateY(5px); } 28.1% { opacity: 1; transform: translateY(5px); } 32%, 44% { opacity: 1; transform: none; } 44.1%, 100% { opacity: 0; transform: none; } }
+  @keyframes happy { 0%, 48% { opacity: 0; } 48.1%, 88% { opacity: 1; } 88.1%, 100% { opacity: 0; } }
+  @keyframes quiet { 0%, 28% { opacity: 1; } 28.1%, 44% { opacity: 0; } 44.1%, 48% { opacity: 1; } 48.1%, 88% { opacity: 0; } 88.1%, 100% { opacity: 1; } }
+  @keyframes head { 0% { transform: rotate(-3deg); } 12% { transform: rotate(-9deg) translateY(4px); } 16% { transform: rotate(-4deg); } 27% { transform: rotate(-10deg) translateY(5px); } 31% { transform: translateY(-8px) scale(0.97, 1.04); } 36%, 47% { transform: none; } 50%, 59% { transform: translateY(3px) scale(1.03, 0.96); } 54% { transform: translateY(-7px) rotate(4deg); } 63% { transform: translateY(-7px) rotate(-4deg); } 67% { transform: translateY(2px); } 74%, 82% { transform: rotate(6deg); } 93%, 100% { transform: none; } }
+  @keyframes breathe { 0%, 14%, 28% { transform: none; } 7%, 21% { transform: scaleY(1.02); } 31% { transform: scaleY(1.05); } 36%, 100% { transform: none; } }
+  @keyframes offer { 0%, 27% { transform: translateY(7px); } 31% { transform: translateY(-3px); } 36%, 48% { transform: none; } 55%, 80% { transform: translateY(-9px) rotate(5deg); } 67% { transform: translateY(-6px) rotate(2deg); } 92%, 100% { transform: none; } }
+  @keyframes zed { 0% { opacity: 0; transform: translate(-5px, 6px); } 40%, 70% { opacity: 1; } 100% { opacity: 0; transform: translate(3px, -6px); } }
+  @keyframes steam { from { transform: translateY(3px); opacity: 0; } 50% { opacity: 0.55; } to { transform: translateY(-5px); opacity: 0; } }
+  @keyframes treat { 0% { opacity: 0; transform: translateY(14px) scale(0.2) rotate(-30deg); } 22% { opacity: 1; transform: scale(1.2) rotate(8deg); } 32%, 70% { opacity: 1; transform: translateY(-2px); } 100% { opacity: 0; transform: translateY(-14px) scale(0.9) rotate(10deg); } }
+</style>
+
+<script>
+  class KiviStudent extends HTMLElement {
+    #seen?: IntersectionObserver;
+    #busy = 0;
+    connectedCallback() {
+      this.#seen = new IntersectionObserver(([e]) => e.isIntersecting && this.#play(), { threshold: 0.6 });
+      this.#seen.observe(this);
+      this.addEventListener('pointerenter', () => this.#play());
+    }
+    disconnectedCallback() { this.#seen?.disconnect(); clearTimeout(this.#busy); }
+    #play() {
+      if (this.classList.contains('go')) return;
+      this.classList.add('go');
+      this.#busy = window.setTimeout(() => this.classList.remove('go'), 6200);
+    }
+  }
+  if (!customElements.get('kivi-student')) customElements.define('kivi-student', KiviStudent);
+</script>

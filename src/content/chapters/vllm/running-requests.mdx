@@ -1,0 +1,101 @@
+---
+summary: "The scheduler is more than a thousand lines long, but at its heart are a few small decisions. In this stage you make three of them, for the requests that are already running: how many tokens each one gets, who loses when memory runs out, and what to write down."
+duration: 60 min
+objectives:
+  - Explain the token budget of a step, and who takes from it first
+  - Write three small decisions inside vLLM's schedule()
+  - Find your way in a very long function
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+vLLM works in **steps**. In each step the model runs once, for many requests together. Before each step, the scheduler makes a list: which
+requests, and how many tokens for each.
+
+## One number per request
+
+You may have read about two phases, reading the prompt and writing the answer ([3.4](/learn/m03/prefill-vs-decode)). vLLM's scheduler does not
+know them. It only knows how many tokens a request **has**, and how many of them are already **computed**. The rest still needs to be done.
+
+- A request that is writing has 1 token left to compute: the last one it wrote.
+- A request that is still reading its prompt can have thousands left.
+
+One rule covers both. This is a very elegant idea, and it is the reason why the code in the middle of the scheduler is so short.
+
+## The budget
+
+If one step had to compute a prompt of 50,000 tokens, everybody else would wait for it. So each step has a **budget**: the most tokens it may
+compute in total. Running requests take from it first. A long prompt gets what is left, and goes on in the next step. This is called
+**chunked prefill** ([10.3](/learn/m10/chunked-prefill)).
+
+## Watch it work
+
+<StageFigure stage={8} caption="Sharing the budget, and choosing who loses." />
+
+In the first example, B's long prompt never holds A up. A gets its token in every step.
+
+## Your turn 🟢
+
+```bash
+cd labs/vllm
+python lab.py start 8
+python lab.py watch 8     # keep this open next to your editor
+```
+
+This time you do not write whole functions. `schedule()` stays, and three small places in it are blank. Search the file for
+`>>> stage 8` to find them. Write your code between the two comment lines, and keep those lines: `diff` needs them.
+
+| Place | What you decide |
+|:--|:--|
+| **how many tokens** | Set `num_new_tokens`. What does the request still need, and what may it have? |
+| **who loses** | No memory is left. Set `preempted_req` to the request that must give its memory back. |
+| **write it down** | The request will run. Note its tokens, take them off the budgets, and go to the next request. |
+
+For **who loses**, look at `self.policy`. When the queue is first come, first served, the last request that came in loses. With priorities, it
+is the least important one. If two are equal, the one that came later loses.
+
+There are two budgets, `token_budget` and `input_budget`. In a normal setup they are the same. Respect both, and take the tokens off both.
+`long_prefill_token_threshold` is the most that one request may get in a step. If it is 0, there is no such limit.
+
+<Callout type="note" title="What you can ignore">
+  Everything outside the three places. You will also see `num_output_placeholders` and `draft_slots` around them, and in vLLM's answer. They
+  are for speculative decoding and for starting a step early, and here they are 0.
+</Callout>
+
+```bash
+python lab.py hint 8      # one hint at a time
+python lab.py check 8
+python lab.py diff 8
+```
+
+<Callout type="try" title="Explain it in your own words">
+  Make the budget very small, and very large, in your head. What gets better and what gets worse for a user who is waiting for the next word?
+  And for a user who has just sent a long prompt?
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py" note="scheduler.py, at the release this track uses. The long comment at the start of schedule() is worth reading." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'The budget is 100 tokens. Ten requests are writing, and one has 500 tokens of its prompt left to read. It comes last. How many tokens does it get in this step?',
+      options: ['500', '100', '90', '0'],
+      answer: 2,
+      explain: 'The ten writing requests take one token each. 90 are left.',
+    },
+    {
+      q: 'With first come, first served: which running request gives its memory back?',
+      options: ['The oldest one', 'The last one that came in', 'The longest one', 'A random one'],
+      answer: 1,
+      explain: 'The last one that came in has usually done the least work, and it was the last in line anyway.',
+    },
+  ]}
+/>

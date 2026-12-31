@@ -1,4 +1,4 @@
-export type SourceId = 'BGE' | 'TTFT' | 'CUDA100' | 'ROUTER' | 'MOHITH' | 'XPOST' | 'ICP' | 'FREGLY' | 'AIR' | 'WAFER';
+export type SourceId = 'VLLM' | 'BGE' | 'TTFT' | 'CUDA100' | 'ROUTER' | 'MOHITH' | 'XPOST' | 'ICP' | 'FREGLY' | 'AIR' | 'WAFER';
 
 export interface Source {
   id: SourceId;
@@ -81,6 +81,15 @@ export const sources: Record<SourceId, Source> = {
     kind: 'book',
     description:
       'Optimizing training and inference workloads with GPUs, CUDA and PyTorch: GPU architecture, memory access, occupancy, pipelining, PyTorch profiling, torch.compile/Triton, and disaggregated multinode inference.',
+  },
+  VLLM: {
+    id: 'VLLM',
+    title: 'vLLM',
+    author: 'The vLLM project',
+    kind: 'repo',
+    url: 'https://github.com/vllm-project/vllm',
+    description:
+      'The open-source inference engine itself (Apache-2.0). The "Inside vLLM" track blanks out functions of its scheduler and KV cache, and grades your version with its own tests.',
   },
   AIR: {
     id: 'AIR',

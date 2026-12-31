@@ -1,0 +1,86 @@
+---
+summary: "Two requests that have nothing to do with each other get the same hash, and one is served the work of the other. A small bug with a big effect: wrong answers, and a hole in the wall between customers."
+duration: 45 min
+objectives:
+  - Explain what a cache key must contain
+  - Test that two things are different, and that two others are the same
+  - Say why this kind of bug is a security problem
+---
+import Callout from '../../../components/ui/Callout.astro';
+import Quiz from '../../../components/ui/Quiz.tsx';
+import SourceCard from '../../../components/ui/SourceCard.astro';
+import Sources from '../../../components/ui/Sources.astro';
+import StageFigure from '../../../components/vllm/StageFigure.astro';
+
+A company writes:
+
+> We offer one vLLM server to many customers. To keep them apart, each customer's requests carry a secret word, the cache salt: only requests
+> with the same salt may share cached prompts. The server also has adapters, small add-ons that change how the model answers. One of them is
+> called "blue". Then we saw this: a request with the salt "blue" and no adapter can get cached results from a request that used the adapter "blue".
+
+In [stage 2](/learn/vllm/block-hashing) you put three things into a hash: the parent, the tokens and the **extra keys**. The extra keys are for
+everything else that changes the result. The adapter is one of them. The salt is another.
+
+## What should happen
+
+<StageFigure stage="b3" caption="Four requests with the same tokens. Only C and D may share." />
+
+A cache answers one question: "have I seen this before?". Two things that are not the same must never look the same. If they do, the cache gives
+a wrong answer very fast, and nobody sees an error.
+
+Good to know: in vLLM's code, an adapter is called **LoRA**. That is the most common kind.
+
+## Your turn 🟢
+
+```bash
+python lab.py start b3
+python lab.py watch b3
+```
+
+`request(cache_salt="...")` and `request(adapter="...")` are in your test file. Test what must be different. Then think about what must stay **the
+same**, and test that too. Otherwise a "fix" that gives every request a random hash would pass.
+
+```bash
+python lab.py check b3
+python lab.py hint b3
+python lab.py diff b3
+```
+
+Your fix may look different from vLLM's. That is fine, as long as the tests pass. In vLLM's version you will see that the name of an adapter is
+not enough. What happens if somebody puts another adapter under the same name?
+
+<Callout type="note" title="We made this one a little smaller">
+  The real fix also changed how images and ready-made embeddings are handled. In your copy, that part is already done.
+
+  One thing must stay as it is. vLLM also tells other programs which adapter and which salt a block belongs to, and they read the plain words.
+  The function `to_event_extra_keys` prepares that list.
+</Callout>
+
+<Callout type="warning" title="If you find a bug like this yourself">
+  Then do not write a public issue. A bug that lets one customer reach the data of another is a security problem. vLLM has a private way to
+  [report those](https://github.com/vllm-project/vllm/blob/main/SECURITY.md).
+</Callout>
+
+## Sources
+
+<Sources>
+  <SourceCard id="VLLM" href="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_utils.py" note="kv_cache_utils.py, without the bug. Open it after you have found it." />
+</Sources>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'What has to go into the key of a cache?',
+      options: ['Only the tokens', 'Everything that can change the result', 'As little as possible', 'The time'],
+      answer: 1,
+      explain: 'If something changes the result but is not in the key, two different results get the same key.',
+    },
+    {
+      q: 'You join the user name and the file name into one key, without anything between them. What can go wrong?',
+      options: ['Nothing', 'The key gets too long', "User 'ab' with file 'c' gets the same key as user 'a' with file 'bc'", 'The key cannot be hashed'],
+      answer: 2,
+      explain: 'It is the same mistake: the key does not say where each part comes from.',
+    },
+  ]}
+/>
