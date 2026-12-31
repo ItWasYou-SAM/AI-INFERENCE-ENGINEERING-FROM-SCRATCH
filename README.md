@@ -1,145 +1,174 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="Inference Engineering, from Scratch: an open field guide, beginner to expert. How LLMs are served, from GPU memory to KV caches, batching and routing. 4 levels, 18 modules, 126 chapters, CPU-first labs." />
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app"><img src="./assets/readme/banner.gif" width="100%" alt="Inference engineering, from scratch. See how a GPU answers a prompt, write the code that does it, and run it for many people at once. Requests travel between cities on a dark globe." /></a>
 </p>
 
 <p align="center">
-  <a href="./ROADMAP.md"><b>Roadmap</b></a> &nbsp;·&nbsp;
-  <a href="./src/content/chapters/m00/what-is-inference-engineering.mdx"><b>Chapter 0.1</b></a> &nbsp;·&nbsp;
-  <a href="./labs"><b>Labs</b></a> &nbsp;·&nbsp;
-  <a href="#-built-on"><b>Sources</b></a>
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app"><b>Open the course</b></a> &nbsp;·&nbsp;
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m00/what-is-inference-engineering"><b>Start chapter 0.1</b></a> &nbsp;·&nbsp;
+  <a href="./ROADMAP.md"><b>All 126 chapters</b></a> &nbsp;·&nbsp;
+  <a href="./labs"><b>Labs</b></a>
 </p>
 
-<p align="center"><i>Why does a chatbot write one word at a time, and why is that the whole engineering problem?</i><br/>This course answers that, starting from zero.</p>
+You type a question. A GPU answers, one word at a time, for you and for many other people at once.
 
-## License
+**This free course shows you how that works, and has you build it.** You start with what a token is. You end by running a model for many people, on many GPUs.
 
-[MIT](./LICENSE). Each chapter credits the open resources it builds on.
+| 126 chapters | 48 moving figures | 80 chapters with a lab | 1 quiz per chapter |
+|:-:|:-:|:-:|:-:|
+| from first token to many GPUs | you can play with each one | 33 of them need no GPU | to check you got it |
 
-<p align="center">❦</p>
-
-## ✎ See it
-
-Every idea comes with something you can play with. This is chapter 0.2, which follows one request through a real inference server:
+## One GPU. How many people?
 
 <p align="center">
-  <img src="./assets/readme/request-lifecycle.gif" width="720" alt="Animated step-through of one request: tokenize, schedule, prefill, then decode one token at a time while the KV cache grows, ending with TTFT and TPOT on a timeline." />
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m09/kv-cache-size"><img src="./assets/readme/memory.gif" width="100%" alt="An 80 GB GPU drawn as blocks of memory. With 4K tokens each, 107 people fit. With 8K, 53. With 16K, 26. With 32K, 13." /></a>
 </p>
+
+A model keeps notes on every token of your chat. This is the **KV cache**. Double the length of the chats, and half as many people fit. [Chapter 9.1](https://ai-inference-engineering-from-scrat.vercel.app/learn/m09/kv-cache-size) works it out with you, step by step.
+
+## Figures you can play with
+
+They start when you scroll to them. Press a button or drag a slider, and you are in control.
 
 <table>
   <tr>
-    <td width="50%" valign="top">
-      <img src="./assets/readme/kv-calculator.gif" alt="KV-cache calculator: concurrent users increase until the GPU runs out of memory, then switching the KV cache to FP8 makes it fit again." />
-      <p><b>9.1 · How big is the KV cache?</b><br/>Add users until the GPU runs out of memory.</p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="./assets/readme/roofline.jpg" alt="Interactive roofline plot: decode at batch 8 sits on the memory-bound slope, prefill of 2048 tokens sits on the compute roof." />
-      <p><b>3.3 · The roofline model</b><br/>Drag decode and prefill to see which one is memory-bound.</p>
-    </td>
+    <td width="50%" valign="top"><a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m10/continuous-batching"><img src="./assets/readme/batching.gif" alt="Two timelines of twelve requests. With a static batch, slots sit empty until the longest request ends. With continuous batching, a new request takes a free slot at once." /></a><br/><b>10.1 · Continuous batching</b><br/>Nobody waits for the slowest request.</td>
+    <td width="50%" valign="top"><a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m03/roofline"><img src="./assets/readme/roofline.gif" alt="A roofline plot. As the batch grows, decode climbs the memory slope until it reaches the compute roof." /></a><br/><b>3.3 · The roofline model</b><br/>Is it the memory or the math that holds you back?</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m06/tiled-matmul"><img src="./assets/readme/matmul.gif" alt="A matrix product computed tile by tile, with a count of the loads from memory." /></a><br/><b>6.1 · Tiled matmul</b><br/>The same result, with fewer trips to memory.</td>
+    <td width="50%" valign="top"><a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m10/prefix-caching-radix"><img src="./assets/readme/radix.gif" alt="A tree of prompts grows with every request. Green words were already in the cache and are not computed again." /></a><br/><b>10.4 · Prefix caching</b><br/>Two prompts start the same? Compute it once.</td>
   </tr>
 </table>
 
-## ✎ What you'll learn
+## Coming soon: go inside vLLM
 
 <p align="center">
-  <img src="./assets/readme/roadmap.svg" width="100%" alt="The learning path in four levels. Beginner: orientation, LLM forward pass, GPU first principles, roofline. Intermediate: CUDA, parallel patterns, GEMM, profiling, transformer kernels. Advanced: KV cache, engine internals, decoding, quantization, benchmarking. Expert: multi-GPU, distributed serving, economics, capstone." />
+  <img src="./assets/readme/editor.gif" width="86%" alt="A first look. A vLLM function is blanked out in a code editor, a live view shows where the learner's code differs from vLLM, and then vLLM's own tests pass." />
 </p>
 
-By the end you can:
+Most people use vLLM. Few have opened it. In the next part of the course, you take real functions out of vLLM and write them again yourself.
 
-- **Explain** why decode is limited by memory bandwidth, not FLOPs, and do the arithmetic on paper.
-- **Write** the GPU kernels an LLM runs: reductions, tiled matmul, attention, in CUDA and Triton.
-- **Build and tune** a serving engine: PagedAttention, continuous batching, quantization, speculative decoding.
-- **Scale** it out with prefill/decode disaggregation, KV-aware routing and cost-per-token math.
+- **Rebuild its core.** Ten stages, from block hashing to the scheduler. vLLM's own tests grade you.
+- **See your mistake.** A live view runs your code next to vLLM's and stops at the first difference.
+- **Fix four bugs it really had,** then prepare your own contribution.
 
-Full chapter list: **[ROADMAP.md](./ROADMAP.md)**
+It is not open on the site yet. Star or watch the project to hear when it is. This part is independent and not made by the vLLM project.
 
-## ✎ How every chapter works
+## The path
 
-**Concept** → **Animation** → **Code lab** → **Sources** → **Quiz**
-
-| Lab badge | Runs on |
+| Level | Modules <sub>(and how many chapters)</sub> |
 |:--|:--|
-| 🟢 CPU | Any laptop: Python + NumPy |
-| 🟡 GPU optional | Laptop, or faster on a GPU |
-| 🔴 GPU required | Your NVIDIA GPU, Colab/Kaggle (free T4), or a rented GPU |
+| **1 · Beginner**<br/><sub>What is inference, and why is it hard?</sub> | [Orientation](https://ai-inference-engineering-from-scrat.vercel.app/learn/m00/what-is-inference-engineering)&nbsp;<sub>3</sub><br/>[The LLM forward pass](https://ai-inference-engineering-from-scrat.vercel.app/learn/m01/tokens-embeddings-logits)&nbsp;<sub>6</sub><br/>[Why GPUs: hardware first principles](https://ai-inference-engineering-from-scrat.vercel.app/learn/m02/why-not-10000-cpu-cores)&nbsp;<sub>8</sub><br/>[The performance mental model](https://ai-inference-engineering-from-scrat.vercel.app/learn/m03/compute-vs-memory-bound)&nbsp;<sub>5</sub> |
+| **2 · Intermediate**<br/><sub>How do I write and optimize GPU code?</sub> | [CUDA programming fundamentals](https://ai-inference-engineering-from-scrat.vercel.app/learn/m04/kernels-are-not-functions)&nbsp;<sub>8</sub><br/>[Parallel patterns](https://ai-inference-engineering-from-scrat.vercel.app/learn/m05/reduction-trees)&nbsp;<sub>7</sub><br/>[GEMM and memory optimization](https://ai-inference-engineering-from-scrat.vercel.app/learn/m06/tiled-matmul)&nbsp;<sub>9</sub><br/>[Profiling: measure, don't guess](https://ai-inference-engineering-from-scrat.vercel.app/learn/m07/top-down-profiling)&nbsp;<sub>6</sub><br/>[Transformer kernels and compilers](https://ai-inference-engineering-from-scrat.vercel.app/learn/m08/norms-fused-residual)&nbsp;<sub>10</sub> |
+| **3 · Advanced**<br/><sub>How do I build and tune a serving engine?</sub> | [KV cache engineering](https://ai-inference-engineering-from-scrat.vercel.app/learn/m09/kv-cache-size)&nbsp;<sub>10</sub><br/>[Serving engine internals](https://ai-inference-engineering-from-scrat.vercel.app/learn/m10/continuous-batching)&nbsp;<sub>10</sub><br/>[Decoding and sampling](https://ai-inference-engineering-from-scrat.vercel.app/learn/m11/sampling-strategies)&nbsp;<sub>7</sub><br/>[Quantization for inference](https://ai-inference-engineering-from-scrat.vercel.app/learn/m12/number-formats)&nbsp;<sub>7</sub><br/>[Measurement and benchmarking](https://ai-inference-engineering-from-scrat.vercel.app/learn/m13/serving-metrics)&nbsp;<sub>7</sub> |
+| **4 · Expert**<br/><sub>How do I run inference at scale?</sub> | [Multi-GPU inference and parallelism](https://ai-inference-engineering-from-scrat.vercel.app/learn/m14/collectives-nccl)&nbsp;<sub>7</sub><br/>[Distributed serving and routing](https://ai-inference-engineering-from-scrat.vercel.app/learn/m15/why-disaggregate)&nbsp;<sub>6</sub><br/>[Economics and the inference control plane](https://ai-inference-engineering-from-scrat.vercel.app/learn/m16/cost-per-million-tokens)&nbsp;<sub>7</sub><br/>[Capstone: ship one service](https://ai-inference-engineering-from-scrat.vercel.app/learn/capstone/deploy-and-instrument)&nbsp;<sub>3</sub> |
 
-All of Level 1 works without a GPU.
+You can start anywhere. If you are new, begin at the top: all of Level 1 works without a GPU.
 
-## ✎ Start in two minutes
+**When you finish, you can**
 
-Clone this repository, then:
+- say why writing an answer is limited by memory speed and not by math, and show it on paper
+- write the GPU kernels an LLM runs, in CUDA and Triton
+- build and tune a serving engine: paged memory, batching, quantization, speculative decoding
+- run it on many GPUs, and work out what a million tokens cost you
+
+## What is in a chapter
+
+**An idea** → **a figure you can play with** → **a lab** → **the sources** → **a quiz**
+
+| Lab | Runs on | Chapters |
+|:--|:--|:-:|
+| 🟢 CPU | Any laptop, with Python and NumPy | 18 |
+| 🟡 GPU optional | Your laptop, or faster on a GPU | 15 |
+| 🔴 GPU required | Your NVIDIA GPU, a free one on Colab or Kaggle, or a rented one | 47 |
+
+The labs were measured on a laptop with a 6 GB RTX 3050. What needs a bigger GPU is marked in the chapter and listed in the [open issues](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/labels/help%20wanted). If you have the hardware, your numbers are welcome.
+
+## Run it yourself
 
 ```bash
+git clone https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH.git
+cd AI-INFERENCE-ENGINEERING-FROM-SCRATCH
 npm install
-npm run dev                            # → http://localhost:4321
+npm run dev                            # opens on http://localhost:4321
 ```
 
-Check what your machine can run:
+See which labs work on your machine:
 
 ```bash
 pip install numpy
-python labs/m00/0.3/check_env.py       # tells you which labs (🟢 🟡 🔴) work here
+python labs/m00/0.3/check_env.py
 ```
 
-## ✎ Where it stands
+## Help the course
 
-Every chapter on the roadmap is written. Measurements that need larger hardware are open [help-wanted issues](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/labels/help%20wanted):
-
-- ✅ **Written:** Module 0 (0.1–0.3) · Module 1, the LLM forward pass (1.1–1.6) · Module 2, GPU hardware first principles (2.1–2.8) · Module 3, the performance mental model (3.1–3.5) · Module 4, CUDA fundamentals (4.1–4.8) · Module 5, parallel patterns (5.1–5.7) · Module 6, GEMM and memory optimization (6.1–6.9) · Module 7, profiling (7.1–7.6) · Module 8, transformer kernels and compilers (8.1–8.10) · Module 9, KV cache engineering (9.1–9.10) · Module 10, serving engine internals (10.1–10.10) · Module 11, decoding and sampling (11.1–11.7) · Module 12, quantization (12.1–12.7) · Module 13, measurement and benchmarking (13.1–13.7) · Module 14, multi-GPU inference (14.1–14.7) · Module 15, distributed serving and routing (15.1–15.6) · Module 16, economics and the control plane (16.1–16.7) · Capstone, ship one service (C.1–C.3) · Inside vLLM, rebuild the core with vLLM's own tests as the judge (V.1–V.10)
-
-## ✎ Built on
-
-The course stands on these open resources and credits them in every chapter:
-
-| | Source | Strongest at |
-|:--|:--|:--|
-| ⌥ | [BEFORE-GPU-ENGINEERING](https://github.com/BEFORE-GPU-ENGINEERING/BEFORE-GPU-ENGINEERING) | GPU architecture from first principles |
-| ❖ | [100 Days of CUDA](https://pavelsimo.github.io/100-days-of-cuda/) | Kernels, from vector add to paged attention |
-| ❖ | [time-to-first-token](https://github.com/patchy631/time-to-first-token) | Shipping and measuring a real vLLM service |
-| ✎ | [LLM Inference at Scale](https://www.mohith.xyz/blog/llm-inference-at-scale) | KV-cache math and serving intuition |
-| ✎ | [vLLM Router release](https://vllm.ai/blog/2025-12-13-vllm-router-release) | Routing and prefill/decode disaggregation |
-| § | [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) | The control layer: vLLM + llm-d |
-| ❡ | *AI Systems Performance Engineering* (Chris Fregly) | GPU, CUDA and PyTorch performance |
-| ✳ | [Akshay Pachaar on X](https://x.com/akshay_pachaar/status/2020840784782913605) | *(to be added)* |
-| ⌥ | [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) (AER Labs community) | The per-chapter further-reading lists |
-| ⌥ | [AI Performance Engineering](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Wafer) | Primary sources on kernels, engines and current hardware |
-
-## ✎ Write a chapter
-
-1. Find the chapter's `module.id` and `slug` in [`src/data/roadmap.ts`](./src/data/roadmap.ts).
-2. Create `src/content/chapters/<module>/<slug>.mdx`, using [`m09/kv-cache-size.mdx`](./src/content/chapters/m09/kv-cache-size.mdx) as the template.
-3. Follow the arc: concept, then an interactive `<Figure>`, then a lab in `labs/`, then `<Sources>` and a `<Quiz>`.
+- **Found a mistake?** [Open an issue](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/issues). Small ones count too.
+- **Have a bigger GPU?** Run one of the [help-wanted labs](https://github.com/ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH/labels/help%20wanted) and share your numbers.
+- **Want to write a chapter?** The steps are below.
 
 <details>
-<summary><b>Project layout</b></summary>
+<summary><b>Write a chapter</b></summary>
+
+1. Find the chapter's `module.id` and `slug` in [`src/data/roadmap.ts`](./src/data/roadmap.ts).
+2. Create `src/content/chapters/<module>/<slug>.mdx`. Use [`m09/kv-cache-size.mdx`](./src/content/chapters/m09/kv-cache-size.mdx) as the example.
+3. Keep the order: the idea, a `<Figure>`, a lab in `labs/`, then `<Sources>` and a `<Quiz>`.
+
+</details>
+
+<details>
+<summary><b>Where things are</b></summary>
 
 | Path | What |
 |:--|:--|
-| `src/data/roadmap.ts` | Single source of truth: levels → modules → chapters |
-| `src/data/reading.ts` | Further reading per chapter (curation rules at the top of the file) |
-| `src/content/chapters/` | Chapter text (MDX) |
-| `src/components/viz/` | Interactive figures |
-| `labs/` | Runnable lab code, by module and chapter |
-| `npm run roadmap` | Regenerates `ROADMAP.md` |
-| `npm run check-links` | Checks every source and reading URL |
+| `src/data/roadmap.ts` | Levels, modules and chapters. Everything else reads from here |
+| `src/content/chapters/` | The text of the chapters (MDX) |
+| `src/components/viz/` | The figures |
+| `src/data/reading.ts` | Further reading for each chapter |
+| `labs/` | The lab code, by module and chapter |
+| `npm run roadmap` | Writes `ROADMAP.md` again |
+| `npm run check-links` | Checks every source and reading link |
 
 Built with Astro, React, Tailwind, Three.js, Motion and KaTeX.
+
 </details>
 
-## ✦ Star history
+## Built on
+
+The course stands on open work, and every chapter names its sources. These helped the most:
+
+| Source | Best at |
+|:--|:--|
+| [BEFORE-GPU-ENGINEERING](https://github.com/BEFORE-GPU-ENGINEERING/BEFORE-GPU-ENGINEERING) | GPU architecture from first principles |
+| [100 Days of CUDA](https://pavelsimo.github.io/100-days-of-cuda/) | Kernels, from vector add to paged attention |
+| [time-to-first-token](https://github.com/patchy631/time-to-first-token) | Shipping and measuring a real vLLM service |
+| [LLM Inference at Scale](https://www.mohith.xyz/blog/llm-inference-at-scale) | KV cache math and serving |
+| [vLLM Router release](https://vllm.ai/blog/2025-12-13-vllm-router-release) | Routing, and splitting prefill from decode |
+| [From Inference Engine to Inference Control Plane](https://arxiv.org/abs/2609.23130v1) | The layer above the engine |
+| *AI Systems Performance Engineering* (Chris Fregly) | GPU, CUDA and PyTorch performance |
+| [AI Inference Resources](https://github.com/aerlabsAI/ai-inference-resources) (AER Labs) | Further reading for each chapter |
+| [AI Performance Engineering](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Wafer) | Primary sources on kernels, engines and hardware |
+
+## Was this helpful?
+
+<p align="center">
+  <a href="https://buymeacoffee.com/shivamsingi"><img src="./assets/readme/kivi.gif" width="430" alt="Kivi, the student of this course, dozes over a laptop, wakes up and offers a coffee. Was this helpful? Please support me here. It means a lot!" /></a>
+</p>
+
+<p align="center">
+  ⭐ Star this repository &nbsp;·&nbsp;
+  <a href="https://buymeacoffee.com/shivamsingi"><b>Buy me a coffee</b></a> &nbsp;·&nbsp;
+  <a href="https://x.com/ItWasYou_SAM"><b>Follow @ItWasYou_SAM on X</b></a>
+</p>
 
 <p align="center">
   <a href="https://star-history.com/#ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&Date">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date" />
-      <img alt="Star history chart for AI-INFERENCE-ENGINEERING-FROM-SCRATCH" src="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date" width="600" />
+      <img alt="How the stars of this repository grew over time" src="https://api.star-history.com/svg?repos=ItWasYou-SAM/AI-INFERENCE-ENGINEERING-FROM-SCRATCH&type=Date" width="560" />
     </picture>
   </a>
 </p>
 
-<p align="center">❦</p>
+## License
 
-<p align="center"><img src="./assets/readme/home.jpg" width="720" alt="The course home page: paper-styled hero with an animated 3D GPU showing weights streaming from memory into compute cores." /></p>
-
-<p align="center"><sub>Ink on paper · made for students who want to know what actually happens after you press Enter.</sub></p>
+[MIT](./LICENSE). Each chapter credits the open work it builds on.
