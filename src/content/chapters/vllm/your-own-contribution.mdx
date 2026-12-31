@@ -43,8 +43,8 @@ You have something better: a part of the code that you know. Some places to look
   small test that shows the problem helps a lot, even if you do not know the fix.
 - **Write down what confused you.** If the documentation said something else than the code did, others will trip over it too.
 
-Leave out single typos and small cleanups. vLLM asks people not to send
-[one-off "busywork"](https://docs.vllm.ai/en/latest/contributing/), because every pull request costs a reviewer time.
+Leave out single typos and small cleanups. Every pull request costs a reviewer time. For work done with AI, vLLM
+[forbids this "busywork"](https://docs.vllm.ai/en/latest/contributing/).
 
 ## 3. Make sure it is real, and free
 
@@ -83,21 +83,27 @@ vLLM has [clear rules](https://docs.vllm.ai/en/latest/contributing/) for this:
 
 - **No "pure agent" pull requests.** You have to read every changed line yourself, and run the tests yourself.
 - **Say it.** If AI made or changed a real part of the code, write that in the pull request, and add a line like `Co-authored-by:` to the commit.
+- **Show your homework.** Write why your pull request does not repeat somebody else's, which test command you ran, and its last line.
+
+Take this seriously. The [rules for AI agents](https://github.com/vllm-project/vllm/blob/main/AGENTS.md) say that breaking them can get you banned
+automatically.
 
 There is a simple check that is stricter than the rule. Close everything, and explain to a friend what was wrong and why your change is right. If
 you cannot, you are not ready to send it. A reviewer will ask the same questions.
 
 ## 6. Open the pull request
 
-The title starts with tags, like `[Bugfix][Core]`. The template asks for three things. Keep them short:
+The title starts with tags, like `[Bugfix][Core]`. The template has three main parts. Keep them short:
 
 | Part | What to write |
 |:--|:--|
 | **Motivation** | What goes wrong, for whom, and why it happens |
 | **Modifications** | What you changed, and where |
-| **Result** | How you know that it works: the test, the command you ran, and its last line |
+| **Result** | How you know that it works: the test, the command you ran, its last line, and the commit you ran it on |
 
-Write it in your own words. If you did not test something, say so. "I have no GPU, so I ran only the CPU tests" is a good sentence.
+Below them is a checklist. One of its boxes says that AI was used. Tick only what is true.
+
+Write everything in your own words. If you did not test something, say so. "I have no GPU, so I ran only the CPU tests" is a good sentence.
 
 ## 7. After that
 

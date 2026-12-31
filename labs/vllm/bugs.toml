@@ -1,5 +1,6 @@
 # Real bugs that vLLM had. Each one is put back into the release with small edits, or, for b4, is still in it.
 # "answer" is our own short fix, which differs from vLLM's. verify.py uses it to check that another good fix passes.
+# "wrong" are fixes that look right and are not. verify.py checks that the tests notice them.
 # Spoilers below: do not read on if you want to find the bugs yourself.
 
 [b1]
@@ -31,6 +32,20 @@ file = "vllm/v1/core/block_pool.py"
 within = "BlockPool.free_blocks"
 old = "if (block.block_hash is None and self.enable_caching) or evict_first:"
 new = "if evict_first or not (self.enable_caching and block.block_hash is not None):"
+[[b1.wrong]]
+name = "only right with caching off"
+[[b1.wrong.edits]]
+file = "vllm/v1/core/block_pool.py"
+within = "BlockPool.free_blocks"
+old = "if (block.block_hash is None and self.enable_caching) or evict_first:"
+new = "if not self.enable_caching or evict_first:"
+[[b1.wrong]]
+name = "always to the front"
+[[b1.wrong.edits]]
+file = "vllm/v1/core/block_pool.py"
+within = "BlockPool.free_blocks"
+old = "if (block.block_hash is None and self.enable_caching) or evict_first:"
+new = "if True:"
 
 [b2]
 title = "The important request that has to wait"
@@ -44,7 +59,7 @@ a report has to give its memory back, and that is fine. But in the same moment, 
 is enough memory for them, and enough budget. They just do not get their turn.
 Without priorities, this never happens."""
 expect = "A request that gives its memory back makes room for the others. The more important ones should go on in the same step."
-hidden = ["bugs/test_b2_hidden.py"]
+hidden = ["bugs/test_b2_hidden.py", "tests/v1/core/test_deferred_block_free.py::test_allocation_retry_waits_for_fence_then_succeeds"]
 strip = []
 hints = [
   "It happens in schedule(), in the part for running requests, when allocate_slots finds no memory. Follow what happens if the request that loses is the same one that is being scheduled right now.",
@@ -81,6 +96,45 @@ new = """
                     continue
                 break
 """
+[[b2.wrong]]
+name = "always go on"
+[[b2.wrong.edits]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+old = """
+                # Cannot schedule this request.
+                break
+"""
+new = """
+                continue
+"""
+[[b2.wrong]]
+name = "always go on with priorities"
+[[b2.wrong.edits]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+old = """
+                # Cannot schedule this request.
+                break
+"""
+new = """
+                if self.policy == SchedulingPolicy.PRIORITY:
+                    continue
+                break
+"""
+[[b2.wrong]]
+name = "go on, but skip one"
+[[b2.wrong.edits]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+old = """
+                # Cannot schedule this request.
+                break
+"""
+new = """
+                req_index += 1
+                continue
+"""
 
 [b3]
 title = "Two strangers, one hash"
@@ -95,7 +149,8 @@ of them is called "blue".
 Then somebody notices this: a request with the salt "blue" and no adapter can get cached results from a request that used the adapter
 "blue". The two have nothing to do with each other. The answers are wrong, and the wall between customers has a hole."""
 expect = "Where a value comes from is part of its meaning. A salt and an adapter name must never give the same hash, even if they are the same word."
-hidden = ["tests/v1/core/test_kv_cache_utils.py::test_lora_name_and_cache_salt_block_hashes_do_not_collide"]
+note = "# The path of the adapter (lora_path) is not from this pull request. A later change added it.\n"
+hidden = ["bugs/test_b3_hidden.py"]
 strip = [
   "tests/v1/core/test_kv_cache_utils.py::test_lora_name_and_cache_salt_block_hashes_do_not_collide",
   "tests/v1/core/test_kv_cache_utils.py::test_generate_block_hash_extra_keys_cache_salt",
@@ -107,7 +162,7 @@ strip = [
 hints = [
   "In stage 2, three things went into a hash: the parent, the tokens and the extra keys. The two requests have the same tokens and no parent. So look at the extra keys.",
   "generate_block_hash_extra_keys collects values from different places into one list. Write down the list for a request with only the salt 'blue', and for one with only the adapter 'blue'. Can you tell them apart?",
-  "Give each value a tag that says where it came from, for example ('cache_salt', value). Do that for the salt and for the adapter name. In the code, adapters are called LoRA.",
+  "Give each value a tag that says where it came from, for example ('cache_salt', value). Do that for the salt and for the adapter name. In the code, adapters are called LoRA. Then look at to_event_extra_keys: other programs still need the plain name and salt, and it finds them in second place, after a tag.",
 ]
 [[b3.edits]]
 file = "vllm/v1/core/kv_cache_utils.py"
@@ -164,6 +219,41 @@ file = "vllm/v1/core/kv_cache_utils.py"
 within = "generate_block_hash_extra_keys"
 old = "[request.cache_salt]"
 new = '[("salt", request.cache_salt)]'
+[[b3.wrong]]
+name = "drop the salt"
+[[b3.wrong.edits]]
+file = "vllm/v1/core/kv_cache_utils.py"
+within = "generate_block_hash_extra_keys"
+old = "[request.cache_salt]"
+new = "[]"
+[[b3.wrong]]
+name = "drop the adapter"
+[[b3.wrong.edits]]
+file = "vllm/v1/core/kv_cache_utils.py"
+within = "_gen_lora_extra_hash_keys"
+old = "return [lora_request.lora_name]"
+new = "return []"
+[[b3.wrong]]
+name = "a different hash for every request"
+[[b3.wrong.edits]]
+file = "vllm/v1/core/kv_cache_utils.py"
+within = "generate_block_hash_extra_keys"
+old = "[request.cache_salt]"
+new = '[("salt", request.cache_salt, id(request))]'
+[[b3.wrong]]
+name = "only a prefix for the adapter"
+[[b3.wrong.edits]]
+file = "vllm/v1/core/kv_cache_utils.py"
+within = "_gen_lora_extra_hash_keys"
+old = "return [lora_request.lora_name]"
+new = 'return ["lora:" + lora_request.lora_name]'
+[[b3.wrong]]
+name = "the tag on the wrong side"
+[[b3.wrong.edits]]
+file = "vllm/v1/core/kv_cache_utils.py"
+within = "_gen_lora_extra_hash_keys"
+old = "return [lora_request.lora_name]"
+new = 'return [(lora_request.lora_name, "lora")]'
 
 [b4]
 title = "Remembering what never happened"
@@ -198,4 +288,32 @@ new = """
                                     b.block_id for b in m.req_to_blocks.get(preempted_req_id, ())
                                     if not b.is_null and b.block_hash is not None
                                     and (b.block_hash_num_tokens or 0) > preempted_req.num_computed_tokens})
+"""
+[[b4.wrong]]
+name = "only the half-done block"
+[[b4.wrong.edits]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+old = """
+                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+"""
+new = """
+                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            for m in self.kv_cache_manager.coordinator.single_type_managers:
+                                m.block_pool.evict_blocks({b.block_id for i, b in enumerate(m.req_to_blocks.get(preempted_req_id, ()))
+                                                           if i == preempted_req.num_computed_tokens // 4})
+"""
+[[b4.wrong]]
+name = "take away all labels"
+[[b4.wrong.edits]]
+file = "vllm/v1/core/sched/scheduler.py"
+within = "Scheduler.schedule"
+old = """
+                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+"""
+new = """
+                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            for m in self.kv_cache_manager.coordinator.single_type_managers:
+                                m.block_pool.evict_blocks({b.block_id for i, b in enumerate(m.req_to_blocks.get(preempted_req_id, ()))
+                                                           if True})
 """

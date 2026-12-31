@@ -6,7 +6,7 @@
 
 For each stage: vLLM's own code passes every test, blanking each function alone makes at least one test fail, and our
 simple answer in answers/ passes. For each bug: the hidden test fails with the bug and passes with vLLM's fix, and so does
-our own, different fix. It also checks that the website's figures still show what vLLM does. Runs in throwaway copies, so your own files are never touched.
+our own, different fix. Fixes that only look right must fail. It also checks that the website's figures still show what vLLM does. Runs in throwaway copies, so your own files are never touched.
 """
 import json
 import sys
@@ -112,9 +112,18 @@ def verify_bug(track: dict, bug: str) -> tuple[bool, list[str]]:
         good = not r.failed if passes else any("assert" in w for w in r.failed.values())      # a crash would prove nothing
         return name, good, f"{r.passed} of {r.passed + len(r.failed)} pass" + (f" ({why[0][:90]})" if why else "")
 
+    def play_wrong(w):
+        with lab.scratch_vllm(track) as root:
+            for f, text in bugs.edited(broken, w["edits"]).items():
+                (root / f).write_text(text)
+            r = run_tests("", [*bugs.add_tests(root, bug), *bugs.area_tests(track, bug)], tests_root=root, stop_early=True, limit=300)
+        return f"wrong fix: {w['name']}", bool(r.failed), f"caught by {next(iter(r.failed))}" if r.failed else "not caught"
+
     with ThreadPoolExecutor(3) as pool:
         for result in pool.map(play, [("hidden test, with the bug", broken, False, False), ("hidden test, with vLLM's fix", fixed, False, True),
                                       ("hidden test and tests around it, with our own fix", ours, True, True)]):
+            note(*result)
+        for result in pool.map(play_wrong, b["wrong"]):
             note(*result)
     return good, lines
 

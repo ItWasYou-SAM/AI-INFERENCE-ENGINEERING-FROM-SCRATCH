@@ -20,6 +20,8 @@ class E {
   querySelector(q) { const c = q.split(' ')[0].slice(1); const box = this.all().find((e) => e.className.split(' ').includes(c));
     return q.includes(' ') ? box?.kids[0] ?? null : box ?? null; }
 }
+globalThis.matchMedia = () => ({ matches: false });
+globalThis.IntersectionObserver = class { observe() {} disconnect() {} };
 globalThis.document = { createElement: (t) => new E(t), activeElement: null };
 const { mount } = await import(process.argv[1]);
 const step = (n, ask = null) => ({ call: `call ${n}`, say: `text ${n}`, fn: '', ran: [], ask, state: {}, show: { name: 'f', file: 'x', depth: 0 } });

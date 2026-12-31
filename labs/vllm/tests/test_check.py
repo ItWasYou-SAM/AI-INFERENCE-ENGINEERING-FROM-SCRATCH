@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import unittest
@@ -135,6 +136,19 @@ class RunTest(WorkCase):
             r = lab.run_tests("t.py", ["test_a"])
         self.assertEqual(r.passed, 0)
         self.assertIn("never ends", r.failed["test_a"])
+
+
+class ScratchTest(WorkCase):
+    def test_folders_of_dead_runs_are_removed_and_others_stay(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        for name in (f"scratch-{dead.pid}-x", f"scratch-{os.getppid()}-x", "tmp-notes"):
+            (self.work / name).mkdir()
+        with lab.scratch_folder() as d:
+            self.assertTrue(d.is_dir())
+            left = {p.name for p in self.work.iterdir()} - {d.name}
+        self.assertEqual(left, {f"scratch-{os.getppid()}-x", "tmp-notes"})
+        self.assertFalse(d.exists())
 
 
 if __name__ == "__main__":

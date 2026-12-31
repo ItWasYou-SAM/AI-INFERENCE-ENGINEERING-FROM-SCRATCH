@@ -5,6 +5,7 @@ export function mount(root, { kind, plan, steps }) {
   const answered = new Set();
   const label = (fn) => (fn.includes(' ') ? fn : `${fn}()`);          // some stages are about a part of a function
   let at = 0, timer = null;
+  let wanted = !matchMedia('(prefers-reduced-motion: reduce)').matches, seen = false;     // plays by itself until the reader takes over
   const say = el('div', 'v-say'), picture = el('div'), title = el('h4'), list = el('ol', 'v-plan'), note = el('p');
   const back = el('button', '', 'Back'), next = el('button', 'v-primary', 'Next step'), play = el('button', 'v-link', 'Play');
   const line = el('ol', 'v-steps'), total = el('span', 'v-total');
@@ -35,7 +36,7 @@ export function mount(root, { kind, plan, steps }) {
         const b = el('button', '', text);
         b.type = 'button';
         b.onclick = () => {
-          if (i === ask.answer) { answered.add(at + 1); at++; show({ correct: true }); (next.disabled ? back : next).focus({ preventScroll: true }); }
+          if (i === ask.answer) { answered.add(at + 1); at++; show({ correct: true }); (next.disabled ? back : next).focus({ preventScroll: true }); follow(); }
           else { b.className = 'v-no'; reply.textContent = `Not that one. ${ask.no}`; }
         };
         return b;
@@ -61,24 +62,31 @@ export function mount(root, { kind, plan, steps }) {
       b.disabled = i >= wall();
       if (i === at) b.setAttribute('aria-current', 'step');
       b.setAttribute('aria-label', `Step ${i}: ${s.call}${b.disabled ? ', opens after the question' : ''}`);
-      b.onclick = () => { stop(); at = i; show(); };
+      b.onclick = () => { wanted = false; stop(); at = i; show(); };
       return el('li', '', b);
     }));
     if (focused) line.querySelector('[aria-current]').focus({ preventScroll: true });
   }
-  back.onclick = () => { stop(); at--; show(); };
+  const run = () => {
+    if (timer || next.disabled) return;
+    play.textContent = 'Pause';
+    timer = setInterval(() => { forward(); if (next.disabled) stop(); }, 3400);
+  };
+  const follow = () => { if (wanted && seen) run(); else stop(); };
+  back.onclick = () => { wanted = false; stop(); at--; show(); };
   next.onclick = () => {
-    stop(); forward();
+    wanted = false; stop(); forward();
     // Next switches itself off at a question and at the end. Keyboard users should land on what comes next
     if (next.disabled) (say.querySelector('.v-options button') ?? back).focus({ preventScroll: true });
   };
   play.onclick = () => {
-    if (timer) return stop();
+    if (timer) { wanted = false; return stop(); }
+    wanted = true;
     if (at === steps.length - 1) { at = 0; show(); }
-    if (next.disabled) return;
-    play.textContent = 'Pause';
-    timer = setInterval(() => { forward(); if (next.disabled) stop(); }, 2800);
+    run();
   };
   show();
-  return stop;
+  const eye = new IntersectionObserver(([e]) => { seen = e.intersectionRatio > 0.55 || e.intersectionRect.height > innerHeight * 0.5; follow(); }, { threshold: [0, 0.2, 0.4, 0.56, 0.8, 1] });
+  eye.observe(root);
+  return () => { eye.disconnect(); stop(); };
 }

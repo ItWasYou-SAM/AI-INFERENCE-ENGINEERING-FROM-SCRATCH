@@ -159,11 +159,31 @@ def ensure_pristine(track: dict):
     partial.rename(PRISTINE)                       # only a complete copy ever gets this name
 
 
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+@contextlib.contextmanager
+def scratch_folder():
+    """A throwaway folder. Its name says who made it, so that those of runs that were killed can be removed here."""
+    for old in WORK.glob("scratch-*-*"):
+        if not is_running(int(old.name.split("-")[1])):
+            shutil.rmtree(old, ignore_errors=True)
+    with tempfile.TemporaryDirectory(dir=WORK, prefix=f"scratch-{os.getpid()}-") as d:
+        yield Path(d)
+
+
 @contextlib.contextmanager
 def scratch_vllm(track: dict):
     """A throwaway folder with the released vLLM and its tests. Tests run from here use this copy, not the learner's."""
-    with tempfile.TemporaryDirectory(dir=WORK) as d:
-        root = Path(d) / "vllm-copy"
+    with scratch_folder() as d:
+        root = d / "vllm-copy"
         shutil.copytree(PRISTINE, root)
         extract(track, root, "vllm")
         for name in git("ls-files", "-o", "-i", "--exclude-standard", "vllm").splitlines():
@@ -374,7 +394,8 @@ def run_tests(test_file: str, tests: list[str], stop_early: bool = False, tests_
         p = subprocess.run([str(c) for c in cmd], cwd=tests_root or PRISTINE, env=ENV, capture_output=True, text=True,
                            timeout=limit, preexec_fn=limit_memory)
     except subprocess.TimeoutExpired:
-        why = "Your code did not finish. Look for a loop that never ends."
+        why = (f"Your code did not finish in {limit} seconds. Look for a loop that never ends. "
+               "If there is none, the computer was too busy: try again.")
         return Result(failed={t: why for t in tests}, seconds=time.time() - t0)
     if not report.exists():
         out = p.stdout + p.stderr                  # a long chain of imports, then the reason on lines that start with E

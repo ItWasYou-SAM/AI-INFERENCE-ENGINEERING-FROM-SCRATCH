@@ -62,3 +62,16 @@ def test_blocks_that_were_computed_stay_cached():
     scheduler.add_request(request("A", prompt, priority=9))
     step(scheduler)
     assert cached_tokens(scheduler, request("C", [*prompt, 1], priority=0)) == 8
+
+
+def test_all_labels_after_the_computed_part_are_gone():
+    scheduler, long_prompt = make_scheduler(), list(range(100, 126))
+    a = request("A", long_prompt, priority=9)
+    scheduler.add_request(a)
+    step(scheduler)
+    scheduler.add_request(request("B", list(range(500, 512)), priority=0))
+    step(scheduler)
+    assert step(scheduler) == {"B": 6}                 # A was to fill two more blocks in this step
+    pool = scheduler.kv_cache_manager.block_pool
+    labelled = [pool.get_cached_block(h, [0]) is not None for h in a.block_hashes]
+    assert labelled == [True] * 4 + [False] * 2        # cached_tokens() would stop at the first gap, and miss the last one

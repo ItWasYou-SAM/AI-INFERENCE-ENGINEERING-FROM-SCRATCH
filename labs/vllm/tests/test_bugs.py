@@ -114,6 +114,20 @@ class StartTest(BugCase):
         lab.download.side_effect = SystemExit("offline")                           # it was saved, so the rest works offline
         self.assertIn("return 3", bugs.fixed(self.track, LIVE)["vllm/f.py"])
 
+    def test_stopped_in_the_middle_leaves_no_half_made_bug(self):
+        real = lab.run
+        for word in ("read-tree", "hash-object", "write-tree", "commit-tree", "update-ref", "switch"):
+            def stops(cmd, **kw):
+                if word in cmd:
+                    raise KeyboardInterrupt
+                return real(cmd, **kw)
+            with self.subTest(word), mock.patch.object(lab, "run", stops), self.assertRaises(KeyboardInterrupt):
+                self.do("start", OLD)
+            self.assertEqual((self.git("status", "--porcelain"), self.git("branch", "--show-current")), ("", ""), word)
+        self.do("start", OLD)
+        self.assertIn("return 2", self.f.read_text())
+        self.assertEqual(len(self.git("log", "--format=%H").split()), 1)
+
     def test_unknown_bug(self):
         self.assertIn("There is no bug b9", self.do("start", "b9"))
 
@@ -159,6 +173,21 @@ class CheckTest(BugCase):
         self.mine(OLD).write_text("def test_x(:\n")
         self.assertIn("line 1", self.play())
 
+    def test_tests_in_a_class_count(self):
+        self.mine(OLD).write_text("class TestMine:\n    def helper(self):\n        pass\n\n    def test_inside(self):\n        pass\n")
+        self.assertEqual(bugs.my_tests(OLD), ["TestMine::test_inside"])
+        self.play(broken=("test_inside",))
+        self.assertTrue(self.passed())
+
+    def test_async_tests_are_explained(self):
+        self.mine(OLD).write_text("async def test_a():\n    pass\n")
+        self.assertIn("without async", self.play())
+
+    def test_a_skipped_test_is_called_skipped(self):
+        out = self.play(broken=("test_mine",), fixed=("test_mine",), why="skipped: later")
+        self.assertIn("was skipped", out)
+        self.assertNotIn("another reason", out)
+
     def test_a_deleted_test_file(self):
         self.mine(OLD).unlink()
         self.assertIn("is gone", self.play())
@@ -178,7 +207,7 @@ class CheckTest(BugCase):
         self.assertFalse(self.passed())
 
     def test_fix_is_not_complete(self):
-        self.assertIn("not all of the bug", self.play(hidden=("test_hidden",)))
+        self.assertIn("your fix is not complete", self.play(hidden=("test_hidden",)))
         self.assertFalse(self.passed())
 
     def test_fix_breaks_something_else(self):

@@ -46,11 +46,14 @@ python lab.py hint b3
 python lab.py diff b3
 ```
 
-Your fix may look different from vLLM's. That is fine, as long as the tests pass.
+Your fix may look different from vLLM's. That is fine, as long as the tests pass. In vLLM's version you will see that the name of an adapter is
+not enough. What happens if somebody puts another adapter under the same name?
 
 <Callout type="note" title="We made this one a little smaller">
-  The real fix also tagged the keys for images and for ready-made embeddings. In your copy, that part is already done. In vLLM's version you will also
-  see that the name of an adapter is not enough. What happens if somebody puts another adapter under the same name?
+  The real fix also changed how images and ready-made embeddings are handled. In your copy, that part is already done.
+
+  One thing must stay as it is. vLLM also tells other programs which adapter and which salt a block belongs to, and they read the plain words.
+  The function `to_event_extra_keys` prepares that list.
 </Callout>
 
 <Callout type="warning" title="If you find a bug like this yourself">

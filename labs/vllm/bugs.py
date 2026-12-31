@@ -9,7 +9,6 @@ import difflib
 import os
 import shutil
 import subprocess
-import tempfile
 import textwrap
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -60,13 +59,13 @@ def fixed(track: dict, bug: str) -> dict[str, str]:
         change, _ = lab.split_diff(lab.download(f"https://github.com/{track['vllm']['repo']}/pull/{b['fix']}.diff"))
         saved.parent.mkdir(exist_ok=True)
         saved.write_text(change)
-    with tempfile.TemporaryDirectory(dir=lab.WORK) as d:
+    with lab.scratch_folder() as d:
         for f, text in sources.items():
-            (Path(d) / f).parent.mkdir(parents=True, exist_ok=True)
-            (Path(d) / f).write_text(text)
+            (d / f).parent.mkdir(parents=True, exist_ok=True)
+            (d / f).write_text(text)
         # this folder sits inside the course's own git repository, so tell git not to look for that one
         lab.run(["git", "apply", saved.resolve()], cwd=d, env={**lab.ENV, "GIT_CEILING_DIRECTORIES": str(lab.WORK)}, capture_output=True, text=True)
-        return {f: (Path(d) / f).read_text() for f in sources}
+        return {f: (d / f).read_text() for f in sources}
 
 
 def change(before: dict[str, str], after: dict[str, str]) -> str:
@@ -75,6 +74,23 @@ def change(before: dict[str, str], after: dict[str, str]) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------- start
+def make_branch(track: dict, branch: str, message: str, files: dict[str, str]):
+    """A new branch with the release and these files. It touches none of the learner's files, so it may stop at any moment.
+
+    Its one commit has no parent. Otherwise 'git show' would print the bug."""
+    with lab.scratch_folder() as d:
+        env = {**lab.ENV, "GIT_INDEX_FILE": str(d.resolve() / "index")}
+
+        def git(*args, text=None):
+            return lab.run(["git", "-C", lab.CLONE, *args], env=env, input=text, capture_output=True, text=True).stdout.strip()
+
+        git("read-tree", track["vllm"]["tag"])
+        for f, text in files.items():
+            git("update-index", "--add", "--cacheinfo", f"100644,{git('hash-object', '-w', '--stdin', text=text)},{f}")
+        commit = git("-c", "user.name=lab", "-c", "user.email=lab@localhost", "-c", "commit.gpgsign=false", "commit-tree", "-m", message, git("write-tree"))
+        git("update-ref", f"refs/heads/{branch}", commit)
+
+
 def start(track: dict, bug: str):
     b, branch, mine = get_bug(bug), f"bug-{bug}", lab.CLONE / my_test(bug)
     if lab.git("status", "--porcelain", "--untracked-files=no").strip():
@@ -91,17 +107,10 @@ def start(track: dict, bug: str):
         for test in b["strip"]:                                    # vLLM's own test for this bug would give it away
             f, name = test.split("::")
             sources[f] = put(sources.get(f) or lab.released(track, f), name, "")
+        sources[my_test(bug)] = (BUGS / f"test_{bug}_start.py").read_text()
         lab.keep_commits(track)
-        lab.git("switch", "-q", "-c", branch, track["vllm"]["tag"])
-        for f, text in sources.items():
-            (lab.CLONE / f).write_text(text)
-        mine.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(BUGS / f"test_{bug}_start.py", mine)
-        lab.git("add", "--", *sources, my_test(bug))
-        # a commit without a parent. Otherwise 'git show' would print the bug
-        commit = lab.git("-c", "user.name=lab", "-c", "user.email=lab@localhost", "-c", "commit.gpgsign=false", "commit-tree", "-m",
-                         f"Bug {bug}: start", lab.git("write-tree").strip()).strip()
-        lab.git("update-ref", f"refs/heads/{branch}", commit)
+        make_branch(track, branch, f"Bug {bug}: start", sources)
+        lab.git("switch", "-q", branch)
     print(f"Bug {bug}: {b['title']}\n\n{b['report'].strip()}\n\n{textwrap.fill('What should happen: ' + b['expect'], 130)}\n\n"
           f"1. Write a test that fails because of the bug, in\n     {mine}\n"
           f"2. Find the bug and fix it. It is somewhere in\n     {lab.CLONE / 'vllm/v1/core'}\n"
@@ -118,7 +127,12 @@ def my_tests(bug: str) -> list[str]:
         tree = ast.parse(f.read_text())
     except SyntaxError as e:
         raise SystemExit(f"Python cannot read your test file: {e.msg} (line {e.lineno}).\n  {f}")
-    names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    places = [("", tree.body), *((f"{c.name}::", c.body) for c in tree.body if isinstance(c, ast.ClassDef) and c.name.startswith("Test"))]
+    found = [(where + n.name, n) for where, body in places for n in body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")]
+    if waits := [name for name, n in found if isinstance(n, ast.AsyncFunctionDef)]:
+        raise SystemExit(f"Write {waits[0]} without async. Nothing in this test has to wait.\n  {f}")
+    names = [name for name, _ in found]
     if not names:
         raise SystemExit(f"There is no test yet. Write a function whose name starts with test_ in\n  {f}")
     return names
@@ -127,8 +141,8 @@ def my_tests(bug: str) -> list[str]:
 @contextmanager
 def tests_only(track: dict):
     """vLLM's tests without vLLM, so that they run on the learner's copy."""
-    with tempfile.TemporaryDirectory(dir=lab.WORK) as d:
-        root = Path(d) / "tests-copy"
+    with lab.scratch_folder() as d:
+        root = d / "tests-copy"
         shutil.copytree(lab.PRISTINE, root)
         yield root
 
@@ -175,12 +189,14 @@ def check(track: dict, bug: str):
             for f, text in sources.items():
                 (root / f).write_text(text)
             add_tests(root, bug)
-            return lab.run_tests("", mine, tests_root=root)
+            return lab.run_tests("", mine, tests_root=root, limit=240)       # Python compiles this whole copy of vLLM first
 
     print("Running your test on vLLM with the bug, and on vLLM without it. This takes a moment.", flush=True)
     with ThreadPoolExecutor(2) as pool:
         with_bug, without = pool.map(on, (broken(track, bug), fixed(track, bug)))
     blind = [t for t in mine if t.split("::")[-1] not in {n.split("::")[-1] for n in with_bug.failed}]
+    if skipped := [t for t, why in without.failed.items() if why.startswith("skipped:")]:
+        raise SystemExit(f"  ✕ {skipped[0].split('::')[-1]} was skipped, so it says nothing about the bug. It has to run.")
     if without.failed:
         raise SystemExit(f"  ✕ Your test also fails when the bug is fixed, so it fails for another reason:\n{reason(without)}")
     if len(blind) == len(mine):
@@ -195,7 +211,7 @@ def check(track: dict, bug: str):
                          f"    Stuck? python lab.py hint {bug}")
     print("  ✓ It passes on your vLLM.")
     if other.failed:
-        raise SystemExit(f"  ✕ But not all of the bug is gone. Another test still fails:\n{reason(other)}")
+        raise SystemExit(f"  ✕ But your fix is not complete. Another test fails:\n{reason(other)}")
     print("  ✓ A hidden test for the same bug passes too.")
     if around.failed:
         raise SystemExit(f"  ✕ But your change breaks something else:\n{reason(around)}")
@@ -214,7 +230,7 @@ def hint(track: dict, bug: str):
 def solution(track: dict, bug: str, anyway: bool = False):
     b = get_bug(bug)
     lab.require_passed(bug, anyway, "solution")
-    print(f"# vLLM's fix: https://github.com/{track['vllm']['repo']}/pull/{b['fix']} (Apache-2.0)\n{change(broken(track, bug), fixed(track, bug))}")
+    print(f"# vLLM's fix: https://github.com/{track['vllm']['repo']}/pull/{b['fix']} (Apache-2.0)\n{b.get('note', '')}{change(broken(track, bug), fixed(track, bug))}")
 
 
 def diff(track: dict, bug: str, anyway: bool = False):
