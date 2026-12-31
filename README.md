@@ -62,8 +62,8 @@ Most people use vLLM. Few have opened it. Here you take real functions out of vL
 cd labs/vllm
 python lab.py setup       # vLLM's CPU version, about 3.5 GB
 python lab.py start 2     # blank out the code for stage 2
-python lab.py watch 2     # see your code run next to vLLM's
-python lab.py check 2     # let vLLM's tests decide
+python lab.py watch 2     # keep this open while you write the code again
+python lab.py check 2     # in a second terminal: let vLLM's tests decide
 ```
 
 No GPU needed. You do need Linux and 6 GB of free disk. This track is independent and not made by the vLLM project.
@@ -93,7 +93,7 @@ You can start anywhere. If you are new, begin at the top: all of Level 1 works w
 
 | Lab | Runs on | Chapters |
 |:--|:--|:-:|
-| 🟢 CPU | Any laptop, with Python and NumPy | 32 |
+| 🟢 CPU | Any laptop, with Python and NumPy. The 14 vLLM labs need Linux | 32 |
 | 🟡 GPU optional | Your laptop, or faster on a GPU | 15 |
 | 🔴 GPU required | Your NVIDIA GPU, a free one on Colab or Kaggle, or a rented one | 47 |
 
