@@ -6,19 +6,20 @@ import { VLLM_OPEN } from '../../data/roadmap';
 
 interface Props { chapters: number }
 const { chapters } = Astro.props;
+// the first one plays when the page opens
 const scenes = [
+  { id: 'routing', name: 'Routing', line: 'Each request travels to the server that remembers it.', hint: 'Move over a city to send the traffic there.', href: '/learn/m15/load-balancing-policies', ch: '15.3' },
   { id: 'kv', name: 'KV cache', line: 'What the model remembers, one column for each conversation.', hint: 'Click a column to end that conversation.', href: '/learn/m09/kv-cache-size', ch: '9.1' },
   { id: 'kernels', name: 'Kernels', line: 'The same matrix, computed one tile at a time.', hint: 'Move over the matrix to choose the tile.', href: '/learn/m06/tiled-matmul', ch: '6.1' },
   { id: 'attention', name: 'Attention', line: 'Every new token looks back at all the others.', hint: 'Move along the horizon to choose the token.', href: '/learn/m01/attention-step-by-step', ch: '1.3' },
   { id: 'batching', name: 'Batching', line: 'Many requests share each step, and none waits for the slowest.', hint: 'Move right to send more traffic.', href: '/learn/m10/continuous-batching', ch: '10.1' },
   { id: 'sampling', name: 'Sampling', line: 'Thousands of candidates, and one is drawn.', hint: 'Move over the field to light it up.', href: '/learn/m11/sampling-strategies', ch: '11.1' },
   { id: 'quantization', name: 'Quantization', line: 'Fewer bits for every weight. How few before you notice?', hint: 'Move right to take bits away.', href: '/learn/m12/number-formats', ch: '12.1' },
-  { id: 'routing', name: 'Routing', line: 'Each request travels to the server that remembers it.', hint: 'Move over a city to send the traffic there.', href: '/learn/m15/load-balancing-policies', ch: '15.3' },
 ];
 ---
 
 <home-entrance data-dark-top class="relative block overflow-hidden bg-[#030407] text-[#f4f2ec]">
-  <HorizonScene top={0.635} />
+  <HorizonScene scene={scenes[0].id} top={0.635} />
   <div class="veil pointer-events-none relative flex flex-col items-center px-5 text-center">
     <a href="/vllm" class="up pointer-events-auto mt-[clamp(1.2rem,4.4svh,3.2rem)] flex items-center gap-1 rounded-full border border-white/20 bg-[#030407]/60 py-0.5 pr-4 pl-1 text-sm text-[#d6d4cd] transition-colors hover:border-white/50 hover:text-white">
       <img src="/brand/vllm-logo-dark.svg" width="384" height="192" alt="vLLM" class="h-8 w-auto" /> {VLLM_OPEN ? 'New: rebuild it yourself' : 'Coming soon: rebuild it yourself'} <span aria-hidden="true">→</span>
