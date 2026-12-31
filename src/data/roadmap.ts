@@ -41,7 +41,7 @@ const c = (id: string, slug: string, title: string, extra: Partial<Chapter> = {}
 });
 
 /** The vLLM track. While this is false, /vllm says "coming soon", its chapters are not built, and nothing links to them. */
-export const VLLM_OPEN: boolean = false;
+export const VLLM_OPEN: boolean = true;
 
 const everything: Level[] = [
   {

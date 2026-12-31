@@ -5,17 +5,18 @@
 <p align="center">
   <a href="https://ai-inference-engineering-from-scrat.vercel.app"><b>Open the course</b></a> &nbsp;·&nbsp;
   <a href="https://ai-inference-engineering-from-scrat.vercel.app/learn/m00/what-is-inference-engineering"><b>Start chapter 0.1</b></a> &nbsp;·&nbsp;
-  <a href="./ROADMAP.md"><b>All 126 chapters</b></a> &nbsp;·&nbsp;
+  <a href="./ROADMAP.md"><b>All 141 chapters</b></a> &nbsp;·&nbsp;
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app/vllm"><b>Inside vLLM</b></a> &nbsp;·&nbsp;
   <a href="./labs"><b>Labs</b></a>
 </p>
 
 You type a question. A GPU answers, one word at a time, for you and for many other people at once.
 
-**This free course shows you how that works, and has you build it.** You start with what a token is. You end by running a model for many people, on many GPUs.
+**This free course shows you how that works, and has you build it.** You start with what a token is. You end inside vLLM, writing parts of its scheduler yourself.
 
-| 126 chapters | 48 moving figures | 80 chapters with a lab | 1 quiz per chapter |
+| 141 chapters | 62 moving figures | 94 chapters with a lab | 1 quiz per chapter |
 |:-:|:-:|:-:|:-:|
-| from first token to many GPUs | you can play with each one | 33 of them need no GPU | to check you got it |
+| from first token to many GPUs | they play, you take over | 47 of them need no GPU | to check you got it |
 
 ## One GPU. How many people?
 
@@ -25,7 +26,7 @@ You type a question. A GPU answers, one word at a time, for you and for many oth
 
 A model keeps notes on every token of your chat. This is the **KV cache**. Double the length of the chats, and half as many people fit. [Chapter 9.1](https://ai-inference-engineering-from-scrat.vercel.app/learn/m09/kv-cache-size) works it out with you, step by step.
 
-## Figures you can play with
+## Figures that play
 
 They start when you scroll to them. Press a button or drag a slider, and you are in control.
 
@@ -40,19 +41,32 @@ They start when you scroll to them. Press a button or drag a slider, and you are
   </tr>
 </table>
 
-## Coming soon: go inside vLLM
+## New: go inside vLLM
 
 <p align="center">
-  <img src="./assets/readme/editor.gif" width="86%" alt="A first look. A vLLM function is blanked out in a code editor, a live view shows where the learner's code differs from vLLM, and then vLLM's own tests pass." />
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app/vllm"><img src="./assets/readme/editor.gif" width="86%" alt="A code editor. A vLLM function is blanked out, a live view shows where the learner's code differs from vLLM, and then vLLM's own tests pass." /></a>
 </p>
 
-Most people use vLLM. Few have opened it. In the next part of the course, you take real functions out of vLLM and write them again yourself.
+Most people use vLLM. Few have opened it. Here you take real functions out of vLLM and write them again yourself.
 
-- **Rebuild its core.** Ten stages, from block hashing to the scheduler. vLLM's own tests grade you.
-- **See your mistake.** A live view runs your code next to vLLM's and stops at the first difference.
-- **Fix four bugs it really had,** then prepare your own contribution.
+1. **Rebuild its core.** Ten stages, from block hashing to the scheduler. vLLM's own tests grade you.
+2. **See your mistake.** A live view runs your code next to vLLM's and stops at the first difference.
+3. **Fix four bugs it really had.** Write a failing test, fix the bug, then compare with vLLM's own fix.
+4. **Prepare your first contribution.** How to find a bug, check that nobody else is on it, and follow vLLM's rules.
 
-It is not open on the site yet. Star or watch the project to hear when it is. This part is independent and not made by the vLLM project.
+<p align="center">
+  <a href="https://ai-inference-engineering-from-scrat.vercel.app/vllm"><img src="./assets/readme/board.gif" width="86%" alt="The fifteen steps of the vLLM track, lighting up one after the other: rebuild it, fix real bugs, contribute." /></a>
+</p>
+
+```bash
+cd labs/vllm
+python lab.py setup       # vLLM's CPU version, about 3.5 GB
+python lab.py start 2     # blank out the code for stage 2
+python lab.py watch 2     # see your code run next to vLLM's
+python lab.py check 2     # let vLLM's tests decide
+```
+
+No GPU needed. You do need Linux and 6 GB of free disk. This track is independent and not made by the vLLM project.
 
 ## The path
 
@@ -61,7 +75,7 @@ It is not open on the site yet. Star or watch the project to hear when it is. Th
 | **1 · Beginner**<br/><sub>What is inference, and why is it hard?</sub> | [Orientation](https://ai-inference-engineering-from-scrat.vercel.app/learn/m00/what-is-inference-engineering)&nbsp;<sub>3</sub><br/>[The LLM forward pass](https://ai-inference-engineering-from-scrat.vercel.app/learn/m01/tokens-embeddings-logits)&nbsp;<sub>6</sub><br/>[Why GPUs: hardware first principles](https://ai-inference-engineering-from-scrat.vercel.app/learn/m02/why-not-10000-cpu-cores)&nbsp;<sub>8</sub><br/>[The performance mental model](https://ai-inference-engineering-from-scrat.vercel.app/learn/m03/compute-vs-memory-bound)&nbsp;<sub>5</sub> |
 | **2 · Intermediate**<br/><sub>How do I write and optimize GPU code?</sub> | [CUDA programming fundamentals](https://ai-inference-engineering-from-scrat.vercel.app/learn/m04/kernels-are-not-functions)&nbsp;<sub>8</sub><br/>[Parallel patterns](https://ai-inference-engineering-from-scrat.vercel.app/learn/m05/reduction-trees)&nbsp;<sub>7</sub><br/>[GEMM and memory optimization](https://ai-inference-engineering-from-scrat.vercel.app/learn/m06/tiled-matmul)&nbsp;<sub>9</sub><br/>[Profiling: measure, don't guess](https://ai-inference-engineering-from-scrat.vercel.app/learn/m07/top-down-profiling)&nbsp;<sub>6</sub><br/>[Transformer kernels and compilers](https://ai-inference-engineering-from-scrat.vercel.app/learn/m08/norms-fused-residual)&nbsp;<sub>10</sub> |
 | **3 · Advanced**<br/><sub>How do I build and tune a serving engine?</sub> | [KV cache engineering](https://ai-inference-engineering-from-scrat.vercel.app/learn/m09/kv-cache-size)&nbsp;<sub>10</sub><br/>[Serving engine internals](https://ai-inference-engineering-from-scrat.vercel.app/learn/m10/continuous-batching)&nbsp;<sub>10</sub><br/>[Decoding and sampling](https://ai-inference-engineering-from-scrat.vercel.app/learn/m11/sampling-strategies)&nbsp;<sub>7</sub><br/>[Quantization for inference](https://ai-inference-engineering-from-scrat.vercel.app/learn/m12/number-formats)&nbsp;<sub>7</sub><br/>[Measurement and benchmarking](https://ai-inference-engineering-from-scrat.vercel.app/learn/m13/serving-metrics)&nbsp;<sub>7</sub> |
-| **4 · Expert**<br/><sub>How do I run inference at scale?</sub> | [Multi-GPU inference and parallelism](https://ai-inference-engineering-from-scrat.vercel.app/learn/m14/collectives-nccl)&nbsp;<sub>7</sub><br/>[Distributed serving and routing](https://ai-inference-engineering-from-scrat.vercel.app/learn/m15/why-disaggregate)&nbsp;<sub>6</sub><br/>[Economics and the inference control plane](https://ai-inference-engineering-from-scrat.vercel.app/learn/m16/cost-per-million-tokens)&nbsp;<sub>7</sub><br/>[Capstone: ship one service](https://ai-inference-engineering-from-scrat.vercel.app/learn/capstone/deploy-and-instrument)&nbsp;<sub>3</sub> |
+| **4 · Expert**<br/><sub>How do I run inference at scale?</sub> | [Multi-GPU inference and parallelism](https://ai-inference-engineering-from-scrat.vercel.app/learn/m14/collectives-nccl)&nbsp;<sub>7</sub><br/>[Distributed serving and routing](https://ai-inference-engineering-from-scrat.vercel.app/learn/m15/why-disaggregate)&nbsp;<sub>6</sub><br/>[Economics and the inference control plane](https://ai-inference-engineering-from-scrat.vercel.app/learn/m16/cost-per-million-tokens)&nbsp;<sub>7</sub><br/>[Capstone: ship one service](https://ai-inference-engineering-from-scrat.vercel.app/learn/capstone/deploy-and-instrument)&nbsp;<sub>3</sub><br/>[Inside vLLM](https://ai-inference-engineering-from-scrat.vercel.app/learn/vllm/one-request)&nbsp;<sub>15</sub> |
 
 You can start anywhere. If you are new, begin at the top: all of Level 1 works without a GPU.
 
@@ -71,6 +85,7 @@ You can start anywhere. If you are new, begin at the top: all of Level 1 works w
 - write the GPU kernels an LLM runs, in CUDA and Triton
 - build and tune a serving engine: paged memory, batching, quantization, speculative decoding
 - run it on many GPUs, and work out what a million tokens cost you
+- open vLLM's code and know where you are
 
 ## What is in a chapter
 
@@ -78,7 +93,7 @@ You can start anywhere. If you are new, begin at the top: all of Level 1 works w
 
 | Lab | Runs on | Chapters |
 |:--|:--|:-:|
-| 🟢 CPU | Any laptop, with Python and NumPy | 18 |
+| 🟢 CPU | Any laptop, with Python and NumPy | 32 |
 | 🟡 GPU optional | Your laptop, or faster on a GPU | 15 |
 | 🔴 GPU required | Your NVIDIA GPU, a free one on Colab or Kaggle, or a rented one | 47 |
 
@@ -123,8 +138,11 @@ python labs/m00/0.3/check_env.py
 | `src/data/roadmap.ts` | Levels, modules and chapters. Everything else reads from here |
 | `src/content/chapters/` | The text of the chapters (MDX) |
 | `src/components/viz/` | The figures |
+| `src/data/tours.ts` | What each figure plays by itself |
 | `src/data/reading.ts` | Further reading for each chapter |
 | `labs/` | The lab code, by module and chapter |
+| `labs/vllm/` | The tool of the vLLM track |
+| `video/readme/film.mjs` | Films the pictures of this page from the built site |
 | `npm run roadmap` | Writes `ROADMAP.md` again |
 | `npm run check-links` | Checks every source and reading link |
 
